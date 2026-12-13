@@ -1,0 +1,1020 @@
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use fern::{
+    Ambient, BackendConfig, BoxFuture, CalculatorTool, ContextProvider, Dynamic, FastRoute,
+    FernConfig, FernError, FnTool, HotkeyCombo, LlmBackend, MemoryEntry, MemoryStore, MemoryTier,
+    MemoryTool, Message, MessageRef, Model, ModifierFlags, Needle, NeedleConfig, Role,
+    SentenceChunker, ShellTool, SlashCommand, TimerTool, Tool, ToolCall, ToolOutput, ToolSchema,
+    VadConfig, VadDetector, VadEvent, WakeWordDetector, build_whisper_multipart_body,
+    clean_whisper_transcript, dispatch_http_request, fuzzy_match_title,
+    model::backend::{SseEvent, parse_sse_data_line},
+    parse_slash_command, sanitize_for_speech,
+    tools::{
+        dev::is_blocked_command,
+        needle::{is_trivial_query, parse_tool_calls},
+        productivity::{format_duration, parse_datetime_from},
+    },
+    try_fast_route,
+    voice::keycode,
+    write_wav_i16,
+};
+use serde_json::{Value, json};
+
+/// Recording mock backend for testing prompt assembly, history management, and error handling.
+struct MockBackend {
+    calls: Mutex<Vec<Vec<Message>>>,
+    warmups: Mutex<Vec<String>>,
+    fail_next: Mutex<bool>,
+    reply: String,
+}
+
+impl MockBackend {
+    fn new(reply: impl Into<String>) -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            warmups: Mutex::new(Vec::new()),
+            fail_next: Mutex::new(false),
+            reply: reply.into(),
+        }
+    }
+
+    fn set_fail_next(&self, fail: bool) {
+        *self.fail_next.lock().unwrap() = fail;
+    }
+
+    fn captured_calls(&self) -> Vec<Vec<Message>> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn captured_warmups(&self) -> Vec<String> {
+        self.warmups.lock().unwrap().clone()
+    }
+}
+
+impl LlmBackend for MockBackend {
+    fn complete<'a>(
+        &'a self,
+        messages: &'a [MessageRef<'a>],
+    ) -> BoxFuture<'a, Result<String, FernError>> {
+        let snapshot: Vec<Message> = messages
+            .iter()
+            .map(|m| Message {
+                role: m.role,
+                content: m.content.as_ref().to_owned(),
+            })
+            .collect();
+        self.calls.lock().unwrap().push(snapshot);
+
+        let should_fail = {
+            let mut flag = self.fail_next.lock().unwrap();
+            let prev = *flag;
+            *flag = false;
+            prev
+        };
+
+        let reply = self.reply.clone();
+        Box::pin(async move {
+            if should_fail {
+                Err(FernError::ApiStatus {
+                    status: 503,
+                    body: "server unavailable".to_owned(),
+                })
+            } else {
+                Ok(reply)
+            }
+        })
+    }
+
+    fn warmup_prefix<'a>(&'a self, system_prompt: &'a str) -> BoxFuture<'a, Result<(), FernError>> {
+        self.warmups.lock().unwrap().push(system_prompt.to_owned());
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[test]
+fn ambient_shared_reads_and_refresh() {
+    let amb = Ambient::new("user", "alex");
+    let handle = amb.clone();
+    assert_eq!(amb.alias(), "user");
+    assert_eq!(amb.read(), "alex");
+
+    // Refresh via shared &self reference through a cloned handle.
+    handle.refresh("alex smith");
+    assert_eq!(amb.read(), "alex smith");
+}
+
+#[tokio::test]
+async fn dynamic_sync_async_and_ttl_caching() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let c1 = Arc::clone(&counter);
+
+    let cached = Dynamic::new("ticks", move || {
+        let n = c1.fetch_add(1, Ordering::SeqCst) + 1;
+        format!("tick-{n}")
+    })
+    .with_ttl(Duration::from_secs(60));
+
+    assert_eq!(cached.alias(), "ticks");
+    assert_eq!(cached.fetch().await, "tick-1");
+    assert_eq!(cached.fetch().await, "tick-1");
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+    let async_provider = Dynamic::new_async("async_val", || async { "live-ok".to_owned() });
+    assert_eq!(async_provider.fetch().await, "live-ok");
+}
+
+#[tokio::test]
+async fn calculator_tool_eval_and_modes() {
+    let calc = CalculatorTool::new();
+    let res = calc
+        .execute(json!({ "expression": "2 + 2 * 10" }))
+        .await
+        .unwrap();
+    assert_eq!(
+        res,
+        ToolOutput::Context("eval result: 2 + 2 * 10 = 22".to_owned())
+    );
+
+    let direct_calc = CalculatorTool::new().with_direct_response(true);
+    let direct_res = direct_calc
+        .execute(json!({ "expression": "100 + 23" }))
+        .await
+        .unwrap();
+    assert_eq!(direct_res, ToolOutput::Direct("123".to_owned()));
+
+    let empty_err = calc.execute(json!({ "expression": "   " })).await;
+    assert!(empty_err.is_err());
+}
+
+#[test]
+fn needle_schema_is_deterministic_and_cached() {
+    let mut needle = Needle::without_engine();
+    needle.register_tool(FnTool::new(
+        "zeta",
+        ToolSchema::new("zeta", "last alphabetically", json!({"type": "object"})),
+        |_| Ok(ToolOutput::Context("z".to_owned())),
+    ));
+    needle.register_tool(FnTool::new(
+        "alpha",
+        ToolSchema::new("alpha", "first alphabetically", json!({"type": "object"})),
+        |_| Ok(ToolOutput::Context("a".to_owned())),
+    ));
+
+    let s1 = needle.schema_json();
+    let s2 = needle.schema_json();
+    // Same Arc allocation returned from cache.
+    assert!(Arc::ptr_eq(&s1, &s2));
+
+    let parsed: Vec<Value> = serde_json::from_str(&s1).unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0]["name"], "alpha");
+    assert_eq!(parsed[1]["name"], "zeta");
+}
+
+#[test]
+fn parse_tool_calls_handles_array_single_and_malformed() {
+    assert!(parse_tool_calls("").is_empty());
+    assert!(parse_tool_calls("[]").is_empty());
+    assert!(parse_tool_calls("not json").is_empty());
+
+    let single = parse_tool_calls(r#"{"name":"calculator","arguments":{"expression":"1+1"}}"#);
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].name, "calculator");
+
+    let multi = parse_tool_calls(
+        r#"[{"name":"calculator","arguments":{"expression":"1+1"}},{"name":"calculator","arguments":{"expression":"2+2"}}]"#,
+    );
+    assert_eq!(multi.len(), 2);
+    assert_eq!(multi[1].arguments["expression"], "2+2");
+}
+
+#[tokio::test]
+async fn needle_executes_multiple_tools_concurrently_in_order() {
+    let mut needle = Needle::without_engine();
+    needle.register_tool(CalculatorTool::new().with_direct_response(true));
+
+    let calls = vec![
+        ToolCall {
+            name: "calculator".to_owned(),
+            arguments: json!({ "expression": "10 + 5" }),
+        },
+        ToolCall {
+            name: "calculator".to_owned(),
+            arguments: json!({ "expression": "3 * 7" }),
+        },
+    ];
+
+    let results = needle.execute_calls(calls).await.unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].output, ToolOutput::Direct("15".to_owned()));
+    assert_eq!(results[1].output, ToolOutput::Direct("21".to_owned()));
+}
+
+#[test]
+fn needle_load_fails_fast_on_missing_weights() {
+    let err = Needle::load("weights/does_not_exist.cact")
+        .err()
+        .expect("missing weights should return an error");
+    assert!(matches!(err, FernError::NeedleLoad { .. }));
+}
+
+#[tokio::test]
+async fn model_builds_kv_cache_friendly_messages_and_avoids_noise() {
+    let backend = Arc::new(MockBackend::new("hey there"));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "you are fern",
+        Needle::without_engine(),
+    );
+
+    // Insert out of alphabetical order to verify deterministic BTreeMap sorting.
+    model.add_ambient(Ambient::new("location", "toronto"));
+    model.add_ambient(Ambient::new("name", "alex"));
+    model.add_dynamic(Dynamic::new("time", || "2026-12-13".to_owned()));
+
+    let reply = model.prompt("hello").await.unwrap();
+    assert_eq!(reply, "hey there");
+
+    let calls = backend.captured_calls();
+    assert_eq!(calls.len(), 1);
+    let msgs = &calls[0];
+
+    // Strict [System, User] alternation — no trailing System messages and no "no tool found" noise.
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0].role, Role::System);
+    assert_eq!(
+        msgs[0].content,
+        "you are fern\n\n[ambient context]\nlocation: toronto\nname: alex"
+    );
+    assert_eq!(msgs[1].role, Role::User);
+    assert_eq!(msgs[1].content, "[live context]\ntime: 2026-12-13\n\nhello");
+    assert!(!msgs[1].content.contains("no tool found"));
+}
+
+#[tokio::test]
+async fn model_history_is_transactional_and_trimmed_by_sliding_window() {
+    let backend = Arc::new(MockBackend::new("ok"));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    )
+    .with_max_history(4);
+
+    // Turn 1 succeeds.
+    model.prompt("turn 1").await.unwrap();
+    assert_eq!(model.history().len(), 2);
+
+    // Turn 2 fails — history must remain clean with no orphaned User message.
+    backend.set_fail_next(true);
+    let err = model.prompt("turn 2 failed").await;
+    assert!(matches!(err, Err(FernError::ApiStatus { status: 503, .. })));
+    assert_eq!(model.history().len(), 2);
+    assert_eq!(model.history()[0].content, "turn 1");
+
+    // Turn 2 & Turn 3 succeed — sliding window caps history at 4 messages (2 pairs).
+    model.prompt("turn 2").await.unwrap();
+    model.prompt("turn 3").await.unwrap();
+    assert_eq!(model.history().len(), 4);
+    assert_eq!(model.history()[0].role, Role::User);
+    assert_eq!(model.history()[0].content, "turn 2");
+    assert_eq!(model.history()[2].content, "turn 3");
+}
+
+#[test]
+fn trivial_query_prefilter_skips_greetings_only() {
+    assert!(is_trivial_query("hello"));
+    assert!(is_trivial_query("  Hey! "));
+    assert!(is_trivial_query("Thanks."));
+    assert!(!is_trivial_query("calculate 2+2"));
+    assert!(!is_trivial_query("what time is it"));
+    assert!(!is_trivial_query("hello, set a timer for 5 minutes"));
+}
+
+#[test]
+fn sse_parser_handles_deltas_done_and_noise() {
+    assert_eq!(parse_sse_data_line(""), None);
+    assert_eq!(parse_sse_data_line(": keep-alive"), None);
+    assert_eq!(parse_sse_data_line("data: [DONE]"), Some(SseEvent::Done));
+    assert_eq!(
+        parse_sse_data_line(r#"data: {"choices":[{"delta":{"content":"hey"}}]}"#),
+        Some(SseEvent::Delta("hey".to_owned()))
+    );
+    assert_eq!(
+        parse_sse_data_line(r#"data: {"choices":[{"delta":{"content":""}}]}"#),
+        None
+    );
+    assert_eq!(parse_sse_data_line("data: {malformed"), None);
+}
+
+#[tokio::test]
+async fn model_streaming_warmup_and_token_budget() {
+    let backend = Arc::new(MockBackend::new("short reply"));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    )
+    .with_max_history_tokens(35);
+
+    model.add_ambient(Ambient::new("name", "alex"));
+    model.warmup().await.unwrap();
+    let warmups = backend.captured_warmups();
+    assert_eq!(warmups.len(), 1);
+    assert!(warmups[0].contains("name: alex"));
+
+    let mut streamed = String::new();
+    let reply = model
+        .prompt_stream("first question", |delta| streamed.push_str(delta))
+        .await
+        .unwrap();
+    assert_eq!(reply, "short reply");
+    assert_eq!(streamed, "short reply");
+
+    // A long second turn should evict the first pair to stay under the 30-token budget.
+    let long_prompt = "a".repeat(80);
+    model.prompt(&long_prompt).await.unwrap();
+    assert_eq!(model.history().len(), 2);
+    assert_eq!(model.history()[0].content, long_prompt);
+
+    // Verify BackendConfig low/mid-end defaults.
+    let cfg = BackendConfig::local("test-model");
+    assert!(cfg.cache_prompt);
+    assert_eq!(cfg.max_tokens, Some(384));
+}
+
+#[test]
+fn config_parses_toml_and_builds_backend_and_needle_configs() {
+    let raw = r#"
+        # Fern config
+        [backend]
+        endpoint = "http://127.0.0.1:8080/v1/chat/completions" # inline comment
+        model = 'local-gemma-q4'
+        api_key = "secret-token"
+        max_tokens = 256
+        cache_prompt = false
+
+        [needle]
+        needle_max_new_tokens = 64
+        needle_top_k_tools = 3
+        tts_enabled = true
+        tts_voice = "Samantha"
+    "#;
+
+    let cfg = FernConfig::from_toml_str(raw);
+    assert_eq!(cfg.endpoint, "http://127.0.0.1:8080/v1/chat/completions");
+    assert_eq!(cfg.model, "local-gemma-q4");
+    assert_eq!(cfg.api_key.as_deref(), Some("secret-token"));
+    assert_eq!(cfg.max_tokens, Some(256));
+    assert!(!cfg.cache_prompt);
+    assert_eq!(cfg.needle_max_new_tokens, 64);
+    assert_eq!(cfg.needle_top_k_tools, Some(3));
+    assert!(cfg.tts_enabled);
+    assert_eq!(cfg.tts_voice.as_deref(), Some("Samantha"));
+
+    let backend_cfg = cfg.to_backend_config();
+    assert_eq!(backend_cfg.endpoint, cfg.endpoint);
+    assert_eq!(backend_cfg.api_key.as_deref(), Some("secret-token"));
+    assert_eq!(cfg.to_needle_config().max_new_tokens, 64);
+}
+
+#[tokio::test]
+async fn memory_store_persists_atomically_and_memory_tool_works() {
+    let tmp_path =
+        std::env::temp_dir().join(format!("fern_test_memory_{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let store = MemoryStore::load(&tmp_path).unwrap();
+    let tool = MemoryTool::new(store.clone());
+
+    let save_res = tool
+        .execute(json!({
+            "action": "save",
+            "key": "sister_birthday",
+            "value": "June 4"
+        }))
+        .await
+        .unwrap();
+    assert!(save_res.as_str().contains("sister_birthday"));
+
+    // Reload from disk to verify persistence.
+    let reloaded = MemoryStore::load(&tmp_path).unwrap();
+    assert_eq!(reloaded.get("sister_birthday").as_deref(), Some("June 4"));
+    assert_eq!(reloaded.to_ambient().len(), 1);
+
+    let list_res = tool.execute(json!({ "action": "list" })).await.unwrap();
+    assert!(list_res.as_str().contains("June 4"));
+
+    tool.execute(json!({
+        "action": "delete",
+        "key": "sister_birthday"
+    }))
+    .await
+    .unwrap();
+    assert!(
+        MemoryStore::load(&tmp_path)
+            .unwrap()
+            .get("sister_birthday")
+            .is_none()
+    );
+
+    let _ = std::fs::remove_file(&tmp_path);
+}
+
+#[test]
+fn speech_sanitizer_strips_urls_code_and_markdown_links() {
+    let raw = "check [the docs](https://example.com/docs) or visit https://rust-lang.org\n```rust\nfn main() {}\n```\nuse `cargo test` next.";
+    let cleaned = sanitize_for_speech(raw);
+    assert_eq!(cleaned, "check the docs or visit use cargo test next.");
+}
+
+#[test]
+fn slash_command_parser_covers_all_repl_commands() {
+    assert_eq!(parse_slash_command("hello"), None);
+    assert_eq!(parse_slash_command("/reset"), Some(SlashCommand::Reset));
+    assert_eq!(parse_slash_command("/context"), Some(SlashCommand::Context));
+    assert_eq!(parse_slash_command("/tools"), Some(SlashCommand::Tools));
+    assert_eq!(parse_slash_command("/speak"), Some(SlashCommand::Speak));
+    assert_eq!(parse_slash_command("/help"), Some(SlashCommand::Help));
+    assert_eq!(parse_slash_command("/exit"), Some(SlashCommand::Exit));
+    assert_eq!(
+        parse_slash_command("/remember city Toronto"),
+        Some(SlashCommand::Remember {
+            key: "city".to_owned(),
+            value: "Toronto".to_owned(),
+        })
+    );
+    assert_eq!(
+        parse_slash_command("/forget city"),
+        Some(SlashCommand::Forget {
+            key: "city".to_owned(),
+        })
+    );
+}
+
+#[test]
+fn duration_formatter() {
+    assert_eq!(format_duration(45), "45s");
+    assert_eq!(format_duration(600), "10m");
+    assert_eq!(format_duration(3930), "1h 5m 30s");
+}
+
+#[tokio::test]
+async fn timer_tool_sets_lists_and_cancels() {
+    let timer = TimerTool::new().with_os_notifications(false);
+    let set_res = timer
+        .execute(json!({ "action": "set", "seconds": 60, "label": "tea" }))
+        .await
+        .unwrap();
+    assert!(set_res.is_direct());
+    assert!(set_res.as_str().contains("tea"));
+    assert_eq!(timer.active_count(), 1);
+
+    let list_res = timer.execute(json!({ "action": "list" })).await.unwrap();
+    assert!(list_res.as_str().contains("#1 (tea)"));
+
+    let cancel_res = timer
+        .execute(json!({ "action": "cancel", "id": 1 }))
+        .await
+        .unwrap();
+    assert!(cancel_res.as_str().contains("cancelled timer #1"));
+    assert_eq!(timer.active_count(), 0);
+}
+
+#[tokio::test]
+async fn shell_tool_blocks_dangerous_and_honors_confirmation() {
+    assert!(is_blocked_command("rm -rf /"));
+    assert!(!is_blocked_command("echo hello"));
+
+    let deny_shell = ShellTool::with_confirm(Arc::new(|_| false));
+    let blocked = deny_shell.execute(json!({ "command": "rm -rf /" })).await;
+    assert!(blocked.is_err());
+
+    let declined = deny_shell
+        .execute(json!({ "command": "echo hi" }))
+        .await
+        .unwrap();
+    assert!(declined.as_str().contains("declined"));
+
+    let allow_shell = ShellTool::with_confirm(Arc::new(|_| true));
+    let ok = allow_shell
+        .execute(json!({ "command": "echo fern-ok" }))
+        .await
+        .unwrap();
+    assert_eq!(ok, ToolOutput::Context("fern-ok".to_owned()));
+}
+
+#[test]
+fn hotkey_combo_parsing_and_matching() {
+    let opt_space = HotkeyCombo::parse("option+space").unwrap();
+    assert_eq!(opt_space, HotkeyCombo::option_space());
+    assert!(opt_space.matches(keycode::SPACE, ModifierFlags::OPTION));
+    assert!(!opt_space.matches(keycode::SPACE, ModifierFlags::COMMAND));
+
+    let cmd_shift_f = HotkeyCombo::parse("cmd+shift+f").unwrap();
+    assert_eq!(cmd_shift_f, HotkeyCombo::cmd_shift_f());
+    assert!(cmd_shift_f.matches(keycode::F, ModifierFlags::COMMAND | ModifierFlags::SHIFT));
+    assert_eq!(HotkeyCombo::parse("invalid+key"), None);
+}
+
+#[test]
+fn vad_segments_speech_and_writes_valid_wav() {
+    let mut vad = VadDetector::new(VadConfig {
+        energy_threshold: 0.1,
+        min_speech_frames: 2,
+        silence_frames_to_end: 2,
+        max_utterance_samples: 10_000,
+    });
+
+    let silent = vec![0i16; 160];
+    let loud = vec![12_000i16; 160];
+
+    assert_eq!(vad.push_frame(&silent), VadEvent::None);
+    assert_eq!(vad.push_frame(&loud), VadEvent::None);
+    assert_eq!(vad.push_frame(&loud), VadEvent::SpeechStart);
+    assert_eq!(vad.push_frame(&silent), VadEvent::None);
+
+    let end = vad.push_frame(&silent);
+    let VadEvent::SpeechEnd(samples) = end else {
+        panic!("expected SpeechEnd");
+    };
+    assert_eq!(samples.len(), 160 * 4);
+
+    let wav_path = std::env::temp_dir().join(format!("fern_vad_test_{}.wav", std::process::id()));
+    write_wav_i16(&wav_path, &samples, 16_000).unwrap();
+    let bytes = std::fs::read(&wav_path).unwrap();
+    assert_eq!(&bytes[0..4], b"RIFF");
+    assert_eq!(&bytes[8..12], b"WAVE");
+    assert_eq!(bytes.len(), 44 + samples.len() * 2);
+    let _ = std::fs::remove_file(&wav_path);
+}
+
+#[test]
+fn wake_word_detector_and_whisper_transcript_cleanup() {
+    let wake = WakeWordDetector::default_fern();
+    assert_eq!(
+        wake.strip_wake_word("Hey Fern, what time is it?")
+            .as_deref(),
+        Some("what time is it?")
+    );
+    assert_eq!(
+        wake.strip_wake_word("fern: set a timer for 5 min")
+            .as_deref(),
+        Some("set a timer for 5 min")
+    );
+    assert_eq!(wake.strip_wake_word("ferns are green"), None);
+    assert_eq!(wake.strip_wake_word("what is 2 + 2"), None);
+
+    let cleaned =
+        clean_whisper_transcript("[BLANK_AUDIO]\n  hello world  \n[MUSIC]\n  how are you ");
+    assert_eq!(cleaned, "hello world how are you");
+    assert_eq!(parse_slash_command("/listen"), Some(SlashCommand::Listen));
+}
+
+#[test]
+fn natural_language_datetime_parser_handles_relative_and_colloquial_inputs() {
+    // Anchor: Sunday, 2026-12-13 15:00:00
+    let now = chrono::NaiveDate::from_ymd_opt(2026, 12, 13)
+        .unwrap()
+        .and_hms_opt(15, 0, 0)
+        .unwrap();
+
+    assert_eq!(
+        parse_datetime_from("in 20 minutes", now).unwrap(),
+        now + chrono::Duration::minutes(20)
+    );
+    assert_eq!(
+        parse_datetime_from("in 1 hour 30 mins", now).unwrap(),
+        now + chrono::Duration::minutes(90)
+    );
+    assert_eq!(
+        parse_datetime_from("tomorrow at 3pm", now).unwrap(),
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 14)
+            .unwrap()
+            .and_hms_opt(15, 0, 0)
+            .unwrap()
+    );
+    assert_eq!(
+        parse_datetime_from("tonight at 8:30pm", now).unwrap(),
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 13)
+            .unwrap()
+            .and_hms_opt(20, 30, 0)
+            .unwrap()
+    );
+    assert_eq!(
+        parse_datetime_from("friday at 10am", now).unwrap(),
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 18)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap()
+    );
+    assert_eq!(
+        parse_datetime_from("noon", now).unwrap(),
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 13)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+    );
+}
+
+#[test]
+fn sentence_chunker_pipelines_streamed_deltas_and_preserves_decimals() {
+    let mut chunker = SentenceChunker::new();
+    assert!(chunker.push("pi is 3.14").is_empty());
+    assert!(chunker.push(" approximately.").is_empty());
+    let first = chunker.push(" Next sentence! ");
+    assert_eq!(first, vec!["pi is 3.14 approximately.", "Next sentence!"]);
+    assert!(chunker.push("Final tail").is_empty());
+    assert_eq!(chunker.finish().as_deref(), Some("Final tail"));
+    assert_eq!(chunker.finish(), None);
+}
+
+#[test]
+fn needle3_defaults_and_whisper_multipart_builder() {
+    let cfg = NeedleConfig::default();
+    assert!(cfg.int8_kv);
+    assert!(cfg.inject_datetime);
+    assert_eq!(cfg.confidence_threshold, Some(0.55));
+    assert_eq!(Needle::without_engine().engine_version(), "none");
+
+    let body = build_whisper_multipart_body("testbound", b"RIFFDATA");
+    let as_str = String::from_utf8_lossy(&body);
+    assert!(as_str.contains("--testbound\r\n"));
+    assert!(as_str.contains("filename=\"audio.wav\""));
+    assert!(as_str.contains("RIFFDATA"));
+    assert!(as_str.contains("--testbound--\r\n"));
+}
+
+#[test]
+fn fuzzy_title_matching_handles_partial_and_case_insensitive_queries() {
+    let items = vec![
+        "Buy milk from Trader Joe's".to_owned(),
+        "Call dentist about cleaning".to_owned(),
+        "Quarterly tax filing".to_owned(),
+    ];
+
+    assert_eq!(
+        fuzzy_match_title("buy milk", &items),
+        Some("Buy milk from Trader Joe's")
+    );
+    assert_eq!(
+        fuzzy_match_title("dentist", &items),
+        Some("Call dentist about cleaning")
+    );
+    assert_eq!(
+        fuzzy_match_title("tax filing", &items),
+        Some("Quarterly tax filing")
+    );
+    assert_eq!(fuzzy_match_title("book flights", &items), None);
+}
+
+#[tokio::test]
+async fn zero_llm_fast_router_and_chained_tools_never_wake_llm() {
+    assert!(matches!(
+        try_fast_route("what time is it?"),
+        Some(FastRoute::InstantReply(_))
+    ));
+    assert!(matches!(
+        try_fast_route("set volume to 50% and set a timer for 5 minutes"),
+        Some(FastRoute::ToolCalls(calls)) if calls.len() == 2
+    ));
+
+    let backend = Arc::new(MockBackend::new("llm should not be called"));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    );
+    model.register_tool(CalculatorTool::new().with_direct_response(true));
+    model.register_tool(TimerTool::new().with_os_notifications(false));
+
+    // 1. Instant local time: 0 LLM calls.
+    let time_reply = model.prompt("what time is it").await.unwrap();
+    assert!(!time_reply.is_empty());
+
+    // 2. Pure math via fast-router + Direct Abacus: 0 LLM calls.
+    let math_reply = model.prompt("2 + 2 * 10").await.unwrap();
+    assert_eq!(math_reply, "22");
+
+    // 3. Chained multi-step command ("X then Y"): 0 LLM calls.
+    let chained = model
+        .prompt("set a timer for 10 minutes called pasta then list timers")
+        .await
+        .unwrap();
+    assert!(chained.contains("pasta"));
+    assert!(chained.contains("#1 (pasta)"));
+
+    // Confirm the LLM backend was never invoked for any of the three queries!
+    assert_eq!(backend.captured_calls().len(), 0);
+}
+
+#[tokio::test]
+async fn memory_tiers_ttl_expiry_staleness_and_retrieval() {
+    let tmp_path =
+        std::env::temp_dir().join(format!("fern_test_tiered_mem_{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_path);
+
+    // 1. Verify backward-compatible loading of legacy flat JSON ("key": "value").
+    std::fs::write(&tmp_path, r#"{"user_name": "alex"}"#).unwrap();
+    let store = MemoryStore::load(&tmp_path).unwrap();
+    assert_eq!(store.get("user_name").as_deref(), Some("alex"));
+    assert_eq!(store.core_ambient(10).len(), 1);
+
+    // 2. Add a Normal fact and an already-expired Ephemeral fact.
+    let now = chrono::Local::now().timestamp();
+    store
+        .set_with_options(
+            "wifi_guest",
+            "password is fern-guest-42",
+            MemoryTier::Normal,
+            None,
+        )
+        .unwrap();
+    store
+        .set_with_options(
+            "old_flight",
+            "flight to NYC at 6pm",
+            MemoryTier::Ephemeral,
+            Some(now - 60),
+        )
+        .unwrap();
+
+    // Expired fact is invisible and pruned on reload.
+    assert_eq!(store.get("old_flight"), None);
+    let reloaded = MemoryStore::load(&tmp_path).unwrap();
+    assert!(!reloaded.entries_snapshot().contains_key("old_flight"));
+
+    // 3. Model::with_memory_store pins Core in System and retrieves Normal into User only when relevant.
+    let backend = Arc::new(MockBackend::new("got it"));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "you are fern",
+        Needle::without_engine(),
+    )
+    .with_memory_store(reloaded.clone());
+
+    model
+        .prompt("what is the guest wifi password")
+        .await
+        .unwrap();
+    let calls = backend.captured_calls();
+    assert_eq!(calls[0][0].role, Role::System);
+    assert!(calls[0][0].content.contains("user_name: alex"));
+    assert!(!calls[0][0].content.contains("fern-guest-42"));
+    assert!(calls[0][1].content.contains("[relevant memory]"));
+    assert!(calls[0][1].content.contains("fern-guest-42"));
+
+    // 4. Stale pruning deletes old Normal entries while preserving Core entries.
+    let mut entries = reloaded.entries_snapshot();
+    entries.insert(
+        "ancient_note".to_owned(),
+        MemoryEntry {
+            value: "old dentist address".to_owned(),
+            tier: MemoryTier::Normal,
+            created_at: now - 200 * 86_400,
+            updated_at: now - 200 * 86_400,
+            last_accessed_at: now - 200 * 86_400,
+            expires_at: None,
+            access_count: 0,
+        },
+    );
+    std::fs::write(&tmp_path, serde_json::to_string_pretty(&entries).unwrap()).unwrap();
+    let stale_store = MemoryStore::load(&tmp_path).unwrap();
+    assert_eq!(stale_store.stale_entries(90).len(), 1);
+    assert_eq!(stale_store.prune_stale(90).unwrap(), 1);
+    assert!(stale_store.get("ancient_note").is_none());
+    assert_eq!(stale_store.get("user_name").as_deref(), Some("alex"));
+
+    assert_eq!(
+        parse_slash_command("/memory stale"),
+        Some(SlashCommand::MemoryStale)
+    );
+    assert_eq!(
+        parse_slash_command("/memory prune"),
+        Some(SlashCommand::MemoryPrune)
+    );
+
+    let _ = std::fs::remove_file(&tmp_path);
+}
+
+#[tokio::test]
+async fn macos_extras_fast_routes_telemetry_and_local_http_server() {
+    assert!(matches!(
+        try_fast_route("open Safari"),
+        Some(FastRoute::ToolCalls(c)) if c[0].name == "app_control" && c[0].arguments["app"] == "Safari"
+    ));
+    assert!(matches!(
+        try_fast_route("toggle dark mode"),
+        Some(FastRoute::ToolCalls(c)) if c[0].name == "app_control" && c[0].arguments["action"] == "dark_mode"
+    ));
+    assert!(matches!(
+        try_fast_route("run shortcut Morning Routine"),
+        Some(FastRoute::ToolCalls(c)) if c[0].name == "shortcuts" && c[0].arguments["name"] == "Morning Routine"
+    ));
+    assert!(matches!(
+        try_fast_route("find file lease.pdf"),
+        Some(FastRoute::ToolCalls(c)) if c[0].name == "file_search" && c[0].arguments["query"] == "lease.pdf"
+    ));
+    assert_eq!(parse_slash_command("/stats"), Some(SlashCommand::Stats));
+
+    let backend = Arc::new(MockBackend::new("llm reply"));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    );
+    model.register_tool(CalculatorTool::new().with_direct_response(true));
+
+    // Test local HTTP dispatch (/health, /prompt zero-LLM, /stats, 404).
+    let (status, body) = dispatch_http_request("GET /health HTTP/1.1\r\n\r\n", &mut model).await;
+    assert_eq!(status, "200 OK");
+    assert!(body.contains("\"ok\""));
+
+    let req =
+        "POST /prompt HTTP/1.1\r\nContent-Type: application/json\r\n\r\n{\"query\":\"10 * 5\"}";
+    let (status, body) = dispatch_http_request(req, &mut model).await;
+    assert_eq!(status, "200 OK");
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["reply"], "50");
+    assert_eq!(parsed["used_llm"], false);
+
+    let (status, stats_body) =
+        dispatch_http_request("GET /stats HTTP/1.1\r\n\r\n", &mut model).await;
+    assert_eq!(status, "200 OK");
+    let stats_json: Value = serde_json::from_str(&stats_body).unwrap();
+    assert_eq!(stats_json["total_turns"], 1);
+    assert_eq!(stats_json["zero_llm_turns"], 1);
+
+    let (status, _) = dispatch_http_request("GET /nope HTTP/1.1\r\n\r\n", &mut model).await;
+    assert_eq!(status, "404 Not Found");
+}
+
+#[test]
+fn config_selects_toolsets_and_backends() {
+    use fern::{AppleBackend, Toolset};
+
+    let cfg = FernConfig::from_toml_str(
+        r#"
+        toolsets = ["core", "web"]
+        disabled_tools = "weather, wikipedia"
+        calendar_backend = "applescript"
+        reminders_backend = "native"
+        "#,
+    );
+    assert_eq!(cfg.toolsets, vec!["core", "web"]);
+    assert_eq!(cfg.disabled_tools, vec!["weather", "wikipedia"]);
+    assert_eq!(cfg.calendar_backend, AppleBackend::AppleScript);
+    assert_eq!(cfg.reminders_backend, AppleBackend::Native);
+    assert!(!cfg.tool_enabled("weather"));
+    assert!(cfg.tool_enabled("calculator"));
+
+    assert_eq!(Toolset::parse("MacOS"), Some(Toolset::Apple));
+    assert_eq!(Toolset::parse("system"), Some(Toolset::System));
+    assert_eq!(Toolset::parse("nope"), None);
+    assert_eq!(Toolset::Apple.available(), cfg!(fern_macos));
+    assert!(Toolset::System.available());
+    assert!(FernConfig::default().toolsets.contains(&"core".to_owned()));
+
+    assert_eq!(AppleBackend::Auto.use_native(false), Ok(false));
+    assert_eq!(AppleBackend::Auto.use_native(true), Ok(true));
+    assert!(AppleBackend::Native.use_native(false).is_err());
+    assert_eq!(AppleBackend::AppleScript.use_native(true), Ok(false));
+}
+
+#[test]
+fn build_tools_honors_toolsets_and_disabled_tools() {
+    let tmp = std::env::temp_dir().join("fern_toolsets_test_mem.json");
+    let memory = MemoryStore::load(&tmp).unwrap();
+    let cfg = FernConfig::from_toml_str(
+        r#"
+        toolsets = ["core", "web", "bogus", "macos", "system"]
+        disabled_tools = ["web_search", "screen_ocr"]
+        "#,
+    );
+    let (tools, skipped) = fern::build_tools(&cfg, &memory, ".".into());
+    let ids: Vec<&str> = tools.iter().map(|t| t.id()).collect();
+
+    assert!(ids.contains(&"calculator"));
+    assert!(ids.contains(&"timer"));
+    assert!(ids.contains(&"weather"));
+    assert!(!ids.contains(&"web_search"));
+    assert!(!ids.contains(&"shell"));
+    assert_eq!(ids.contains(&"calendar"), cfg!(fern_macos));
+    assert!(ids.contains(&"volume"));
+    assert!(ids.contains(&"file_search"));
+    assert!(!ids.contains(&"screen_ocr"));
+
+    let mut expected_skipped = vec!["bogus".to_owned()];
+    if !cfg!(fern_macos) {
+        expected_skipped.push("macos".to_owned());
+    }
+    assert_eq!(skipped, expected_skipped);
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn system_output_parsers_and_helpers() {
+    use fern::{
+        platform::base64,
+        system::{parse_percent, parse_wpctl_volume, search::walk},
+    };
+
+    assert_eq!(parse_wpctl_volume("Volume: 0.45"), Some(45));
+    assert_eq!(parse_wpctl_volume("Volume: 1.00 [MUTED]"), Some(100));
+    assert_eq!(parse_wpctl_volume("garbage"), None);
+    assert_eq!(
+        parse_percent("Volume: front-left: 29491 /  45% / -20.81 dB"),
+        Some(45)
+    );
+    assert_eq!(
+        parse_percent("  Front Left: Playback 65536 [100%] [on]"),
+        Some(100)
+    );
+    assert_eq!(parse_percent("no percent here"), None);
+
+    assert_eq!(base64(b""), "");
+    assert_eq!(base64(b"f"), "Zg==");
+    assert_eq!(base64(b"fo"), "Zm8=");
+    assert_eq!(base64(b"foo"), "Zm9v");
+    assert_eq!(base64(b"hello world"), "aGVsbG8gd29ybGQ=");
+
+    let root = std::env::temp_dir().join(format!("fern_walk_test_{}", std::process::id()));
+    let nested = root.join("docs").join("taxes");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir_all(root.join(".hidden")).unwrap();
+    std::fs::create_dir_all(root.join("node_modules")).unwrap();
+    std::fs::write(nested.join("Tax-Return-2026.pdf"), b"").unwrap();
+    std::fs::write(root.join(".hidden").join("tax.pdf"), b"").unwrap();
+    std::fs::write(root.join("node_modules").join("tax.js"), b"").unwrap();
+    let found = walk(&root, "TAX", 10);
+    assert_eq!(found, vec![nested.join("Tax-Return-2026.pdf")]);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn ocr_backend_and_fast_routes_are_platform_neutral() {
+    use fern::OcrBackend;
+
+    assert_eq!(OcrBackend::parse("tesseract"), Some(OcrBackend::Tesseract));
+    assert_eq!(OcrBackend::parse("vision"), Some(OcrBackend::Vision));
+    assert_eq!(OcrBackend::parse("bogus"), None);
+    assert_eq!(OcrBackend::Tesseract.resolve(), OcrBackend::Tesseract);
+    let auto = OcrBackend::Auto.resolve();
+    assert_ne!(auto, OcrBackend::Auto);
+
+    let cfg = FernConfig::from_toml_str("ocr_backend = \"tesseract\"\nmedia_player = \"vlc\"");
+    assert_eq!(cfg.ocr_backend, OcrBackend::Tesseract);
+    assert_eq!(cfg.media_player.as_deref(), Some("vlc"));
+
+    // Media routes only name a player when the user did.
+    assert!(matches!(
+        try_fast_route("next song"),
+        Some(FastRoute::ToolCalls(c)) if c[0].name == "media_control" && c[0].arguments.get("app").is_none()
+    ));
+    assert!(matches!(
+        try_fast_route("next song on spotify"),
+        Some(FastRoute::ToolCalls(c)) if c[0].arguments["app"] == "Spotify"
+    ));
+    assert!(matches!(
+        try_fast_route("lock my computer"),
+        Some(FastRoute::ToolCalls(c)) if c[0].name == "system_state"
+    ));
+}
+
+#[test]
+fn doctor_report_lists_toolsets_and_platform() {
+    let cfg = FernConfig::from_toml_str("toolsets = [\"core\"]\ndisabled_tools = [\"timer\"]");
+    let report = fern::doctor_report(&cfg, Some(false));
+    assert!(report.contains(fern::Os::current().name()));
+    assert!(report.contains("core    enabled"));
+    assert!(report.contains("web     available, not enabled"));
+    assert!(report.contains("disabled tools: timer"));
+    assert!(report.contains("not reachable"));
+}
+
+#[tokio::test]
+async fn enter_trigger_selected_explicitly() {
+    let (_trigger, how) = fern::start_trigger(Some("enter"));
+    assert_eq!(how, "press Enter");
+}
+
+#[test]
+fn example_config_parses_to_documented_defaults() {
+    let cfg = FernConfig::from_toml_str(include_str!("../fern.example.toml"));
+    let defaults = FernConfig::default();
+    assert_eq!(cfg.toolsets, vec!["core", "web", "dev", "system", "apple"]);
+    assert!(cfg.disabled_tools.is_empty());
+    assert_eq!(cfg.endpoint, defaults.endpoint);
+    assert_eq!(cfg.model, defaults.model);
+    assert_eq!(cfg.max_tokens, defaults.max_tokens);
+    assert_eq!(cfg.ocr_backend, defaults.ocr_backend);
+    assert_eq!(cfg.calendar_backend, defaults.calendar_backend);
+    assert_eq!(cfg.media_player, None);
+    assert_eq!(cfg.hotkey, None);
+}
