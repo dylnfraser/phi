@@ -1,0 +1,164 @@
+//! `fern --doctor`: reports what Fern can do on this machine (compiled features,
+//! toolsets, OS helpers found on `PATH`, OCR/TTS/hotkey choices, LLM server).
+
+use std::{fmt::Write, time::Duration};
+
+use crate::{
+    FernConfig,
+    apple::{eventkit, vision},
+    platform::{Os, which},
+    system::default_backend,
+    toolsets::Toolset,
+};
+
+/// Optional external commands each OS backend can use, grouped by capability.
+fn helper_commands(os: Os) -> &'static [(&'static str, &'static [&'static str])] {
+    match os {
+        Os::MacOs => &[
+            ("notifications/apps", &["osascript", "open"]),
+            ("file search", &["mdfind"]),
+            ("screenshot", &["screencapture"]),
+            ("speech", &["say"]),
+            ("ocr fallback", &["tesseract"]),
+            ("microphone", &["rec", "ffmpeg"]),
+            ("speech-to-text", &["whisper-cli", "whisper-server"]),
+        ],
+        Os::Linux => &[
+            ("volume", &["wpctl", "pactl", "amixer"]),
+            ("media", &["playerctl"]),
+            ("lock/sleep", &["loginctl", "xdg-screensaver", "xset"]),
+            ("apps", &["gtk-launch", "pkill"]),
+            ("dark mode", &["gsettings"]),
+            ("file search", &["plocate", "locate"]),
+            (
+                "screenshot",
+                &["grim", "gnome-screenshot", "spectacle", "scrot", "import"],
+            ),
+            ("ocr", &["tesseract"]),
+            ("notifications", &["notify-send"]),
+            ("speech", &["espeak-ng", "espeak", "spd-say"]),
+            ("microphone", &["rec", "ffmpeg"]),
+            ("speech-to-text", &["whisper-cli", "whisper-server"]),
+        ],
+        Os::Windows => &[
+            ("system control", &["powershell"]),
+            ("ocr", &["tesseract"]),
+            ("microphone", &["rec", "ffmpeg"]),
+            ("speech-to-text", &["whisper-cli", "whisper-server"]),
+        ],
+        Os::Other => &[],
+    }
+}
+
+/// Builds the doctor report. `llm_reachable` is the result of probing the endpoint.
+pub fn doctor_report(config: &FernConfig, llm_reachable: Option<bool>) -> String {
+    let os = Os::current();
+    let mut out = String::new();
+    let mark = |ok: bool| if ok { "ok " } else { "-- " };
+
+    let _ = writeln!(out, "fern doctor ({})", os.name());
+    let _ = writeln!(out, "\nbuild features");
+    for (name, on) in [
+        ("macos", cfg!(fern_macos)),
+        ("eventkit", eventkit::AVAILABLE),
+        ("vision", vision::AVAILABLE),
+        ("hotkey", cfg!(feature = "hotkey")),
+    ] {
+        let _ = writeln!(out, "  {}{name}", mark(on));
+    }
+
+    let _ = writeln!(out, "\ntoolsets");
+    for set in Toolset::ALL {
+        let enabled = config
+            .toolsets
+            .iter()
+            .any(|t| Toolset::parse(t) == Some(set));
+        let status = match (set.available(), enabled) {
+            (true, true) => "enabled",
+            (true, false) => "available, not enabled",
+            (false, _) => "not available on this build/platform",
+        };
+        let _ = writeln!(
+            out,
+            "  {}{:<7} {} ({})",
+            mark(set.available() && enabled),
+            set.name(),
+            status,
+            set.description()
+        );
+    }
+    if !config.disabled_tools.is_empty() {
+        let _ = writeln!(
+            out,
+            "  disabled tools: {}",
+            config.disabled_tools.join(", ")
+        );
+    }
+
+    let _ = writeln!(out, "\nsystem backend: {}", default_backend().name());
+    let _ = writeln!(
+        out,
+        "ocr engine: {:?} (configured {:?})",
+        config.ocr_backend.resolve(),
+        config.ocr_backend
+    );
+    let hotkey = config.hotkey.clone().unwrap_or_else(|| {
+        if os == Os::MacOs {
+            "option+space".to_owned()
+        } else {
+            crate::voice::DEFAULT_PORTABLE_HOTKEY.to_owned()
+        }
+    });
+    let _ = writeln!(out, "daemon hotkey: {hotkey}");
+
+    let _ = writeln!(out, "\nhelper commands on PATH");
+    for (capability, commands) in helper_commands(os) {
+        let found: Vec<&str> = commands
+            .iter()
+            .copied()
+            .filter(|c| which(c).is_some())
+            .collect();
+        let detail = if found.is_empty() {
+            format!("none of {}", commands.join(", "))
+        } else {
+            found.join(", ")
+        };
+        let _ = writeln!(out, "  {}{capability}: {detail}", mark(!found.is_empty()));
+    }
+
+    let _ = writeln!(out, "\nllm server: {}", config.endpoint);
+    let _ = match llm_reachable {
+        Some(true) => writeln!(out, "  ok reachable"),
+        Some(false) => writeln!(out, "  -- not reachable (start it with `llama serve ...`)"),
+        None => writeln!(out, "  -- could not parse endpoint"),
+    };
+    let _ = writeln!(
+        out,
+        "needle weights: {} ({})",
+        config.weights_path.display(),
+        if config.weights_path.exists() {
+            "found"
+        } else {
+            "missing"
+        }
+    );
+    out
+}
+
+/// Probes whether the endpoint's host:port accepts TCP connections.
+pub async fn probe_endpoint(endpoint: &str) -> Option<bool> {
+    let rest = endpoint.split_once("://").map_or(endpoint, |(_, r)| r);
+    let authority = rest.split('/').next()?;
+    let addr = if authority.contains(':') {
+        authority.to_owned()
+    } else if endpoint.starts_with("https") {
+        format!("{authority}:443")
+    } else {
+        format!("{authority}:80")
+    };
+    let connect = tokio::net::TcpStream::connect(addr);
+    Some(matches!(
+        tokio::time::timeout(Duration::from_secs(2), connect).await,
+        Ok(Ok(_))
+    ))
+}
