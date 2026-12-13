@@ -1,0 +1,19 @@
+pub mod calculator;
+pub mod dev;
+pub mod fast_router;
+pub mod needle;
+pub mod productivity;
+pub mod system;
+pub mod tool;
+pub mod web;
+
+pub use calculator::CalculatorTool;
+pub use dev::{GitStatusTool, ShellTool};
+pub use fast_router::{FastRoute, try_fast_route};
+pub use needle::{Needle, NeedleConfig};
+pub use productivity::{TimerTool, fuzzy_match_title};
+pub use system::{
+    AppLauncherTool, FileSearchTool, MediaControlTool, ScreenOcrTool, SystemStateTool, VolumeTool,
+};
+pub use tool::{FnTool, Tool, ToolCall, ToolExecution, ToolOutput, ToolSchema};
+pub use web::{WeatherTool, WebSearchTool, WikipediaTool};
