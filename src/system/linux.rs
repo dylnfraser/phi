@@ -1,0 +1,244 @@
+//! Linux backend. Each capability tries the common tools in order and uses the
+//! first one installed:
+//!
+//! - volume: `wpctl` (PipeWire), `pactl` (PulseAudio), `amixer` (ALSA)
+//! - media: `playerctl` (any MPRIS player: Spotify, browsers, VLC, ...)
+//! - lock: `loginctl lock-session`, `xdg-screensaver lock`
+//! - display sleep: `xset dpms force off`
+//! - apps: `gtk-launch <desktop-id>`, else exec the binary; quit with `pkill`
+//! - dark mode: `gsettings` (GNOME and GTK desktops)
+//! - file search: `plocate` / `locate`, else a bounded home-directory walk
+//! - screenshot: `grim`, `gnome-screenshot`, `spectacle`, `scrot`, `import`
+
+use std::{path::PathBuf, process::Stdio};
+
+use tokio::process::Command;
+
+use super::{
+    MediaAction, PowerAction, SysResult, SystemBackend, parse_percent, parse_wpctl_volume, search,
+};
+use crate::{
+    BoxFuture,
+    platform::{run_cmd, which},
+};
+
+pub struct LinuxSystem;
+
+fn missing(what: &str, tools: &str) -> String {
+    format!("{what} needs one of: {tools}")
+}
+
+fn has(program: &str) -> bool {
+    which(program).is_some()
+}
+
+impl SystemBackend for LinuxSystem {
+    fn name(&self) -> &'static str {
+        "linux"
+    }
+
+    fn get_volume(&self) -> BoxFuture<'_, SysResult<u8>> {
+        Box::pin(async {
+            if has("wpctl") {
+                let out = run_cmd("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"]).await?;
+                return parse_wpctl_volume(&out).ok_or(format!("unexpected wpctl output: {out}"));
+            }
+            if has("pactl") {
+                let out = run_cmd("pactl", &["get-sink-volume", "@DEFAULT_SINK@"]).await?;
+                return parse_percent(&out).ok_or(format!("unexpected pactl output: {out}"));
+            }
+            if has("amixer") {
+                let out = run_cmd("amixer", &["get", "Master"]).await?;
+                return parse_percent(&out).ok_or(format!("unexpected amixer output: {out}"));
+            }
+            Err(missing("reading the volume", "wpctl, pactl, amixer"))
+        })
+    }
+
+    fn set_volume(&self, level: u8) -> BoxFuture<'_, SysResult<()>> {
+        Box::pin(async move {
+            let pct = format!("{}%", level.min(100));
+            if has("wpctl") {
+                run_cmd("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", &pct]).await?;
+            } else if has("pactl") {
+                run_cmd("pactl", &["set-sink-volume", "@DEFAULT_SINK@", &pct]).await?;
+            } else if has("amixer") {
+                run_cmd("amixer", &["-q", "set", "Master", &pct]).await?;
+            } else {
+                return Err(missing("setting the volume", "wpctl, pactl, amixer"));
+            }
+            Ok(())
+        })
+    }
+
+    fn set_muted(&self, muted: bool) -> BoxFuture<'_, SysResult<()>> {
+        Box::pin(async move {
+            let flag = if muted { "1" } else { "0" };
+            if has("wpctl") {
+                run_cmd("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", flag]).await?;
+            } else if has("pactl") {
+                run_cmd("pactl", &["set-sink-mute", "@DEFAULT_SINK@", flag]).await?;
+            } else if has("amixer") {
+                let state = if muted { "mute" } else { "unmute" };
+                run_cmd("amixer", &["-q", "set", "Master", state]).await?;
+            } else {
+                return Err(missing("muting audio", "wpctl, pactl, amixer"));
+            }
+            Ok(())
+        })
+    }
+
+    fn media(
+        &self,
+        action: MediaAction,
+        player: Option<String>,
+    ) -> BoxFuture<'_, SysResult<String>> {
+        Box::pin(async move {
+            if !has("playerctl") {
+                return Err(missing("media control", "playerctl"));
+            }
+            let player = player.map(|p| p.to_lowercase());
+            let mut args: Vec<&str> = Vec::new();
+            if let Some(p) = &player {
+                args.extend(["-p", p.as_str()]);
+            }
+            let target = player.as_deref().unwrap_or("the active player");
+            Ok(match action {
+                MediaAction::PlayPause => {
+                    args.push("play-pause");
+                    run_cmd("playerctl", &args).await?;
+                    format!("toggled playback in {target}")
+                }
+                MediaAction::Next => {
+                    args.push("next");
+                    run_cmd("playerctl", &args).await?;
+                    format!("skipped to next track in {target}")
+                }
+                MediaAction::Previous => {
+                    args.push("previous");
+                    run_cmd("playerctl", &args).await?;
+                    format!("went to previous track in {target}")
+                }
+                MediaAction::Current => {
+                    args.extend(["metadata", "--format", "{{ title }} by {{ artist }}"]);
+                    match run_cmd("playerctl", &args).await {
+                        Ok(track) if !track.trim().is_empty() && track.trim() != "by" => track,
+                        _ => format!("nothing playing in {target}"),
+                    }
+                }
+            })
+        })
+    }
+
+    fn power(&self, action: PowerAction) -> BoxFuture<'_, SysResult<()>> {
+        Box::pin(async move {
+            match action {
+                PowerAction::LockScreen => {
+                    if run_cmd("loginctl", &["lock-session"]).await.is_ok() {
+                        return Ok(());
+                    }
+                    run_cmd("xdg-screensaver", &["lock"])
+                        .await
+                        .map_err(|_| missing("locking the screen", "loginctl, xdg-screensaver"))?;
+                }
+                PowerAction::SleepDisplay => {
+                    run_cmd("xset", &["dpms", "force", "off"])
+                        .await
+                        .map_err(|_| missing("sleeping the display", "xset (X11)"))?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn open_app(&self, app: String) -> BoxFuture<'_, SysResult<()>> {
+        Box::pin(async move {
+            let id = app.to_lowercase().replace(' ', "-");
+            if has("gtk-launch") && run_cmd("gtk-launch", &[&id]).await.is_ok() {
+                return Ok(());
+            }
+            let program = which(&id)
+                .or_else(|| which(&app))
+                .ok_or_else(|| format!("couldn't find an app named '{app}'"))?;
+            Command::new(program)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("failed to launch '{app}': {e}"))?;
+            Ok(())
+        })
+    }
+
+    fn quit_app(&self, app: String) -> BoxFuture<'_, SysResult<()>> {
+        Box::pin(async move {
+            let name = app.to_lowercase().replace(' ', "-");
+            run_cmd("pkill", &["-i", "-x", &name])
+                .await
+                .map_err(|_| format!("no running app named '{app}'"))?;
+            Ok(())
+        })
+    }
+
+    fn set_dark_mode(&self, dark: Option<bool>) -> BoxFuture<'_, SysResult<()>> {
+        Box::pin(async move {
+            if !has("gsettings") {
+                return Err(missing("switching dark mode", "gsettings (GNOME/GTK)"));
+            }
+            const SCHEMA: &str = "org.gnome.desktop.interface";
+            let dark = match dark {
+                Some(d) => d,
+                None => {
+                    let current = run_cmd("gsettings", &["get", SCHEMA, "color-scheme"]).await?;
+                    !current.contains("dark")
+                }
+            };
+            let (scheme, theme) = if dark {
+                ("prefer-dark", "Adwaita-dark")
+            } else {
+                ("default", "Adwaita")
+            };
+            run_cmd("gsettings", &["set", SCHEMA, "color-scheme", scheme]).await?;
+            let _ = run_cmd("gsettings", &["set", SCHEMA, "gtk-theme", theme]).await;
+            Ok(())
+        })
+    }
+
+    fn search_files(&self, query: String, limit: usize) -> BoxFuture<'_, SysResult<Vec<PathBuf>>> {
+        Box::pin(async move {
+            for locate in ["plocate", "locate"] {
+                if has(locate) {
+                    let n = limit.to_string();
+                    if let Ok(out) = run_cmd(locate, &["-i", "-b", "-l", &n, &query]).await
+                        && !out.trim().is_empty()
+                    {
+                        return Ok(out.lines().map(PathBuf::from).collect());
+                    }
+                }
+            }
+            search::walk_home(query, limit).await
+        })
+    }
+
+    fn capture_screen(&self, path: PathBuf) -> BoxFuture<'_, SysResult<()>> {
+        Box::pin(async move {
+            let target = path.to_string_lossy().into_owned();
+            let attempts: [(&str, Vec<&str>); 5] = [
+                ("grim", vec![target.as_str()]),
+                ("gnome-screenshot", vec!["-f", target.as_str()]),
+                ("spectacle", vec!["-b", "-n", "-f", "-o", target.as_str()]),
+                ("scrot", vec!["-o", target.as_str()]),
+                ("import", vec!["-window", "root", target.as_str()]),
+            ];
+            for (tool, args) in attempts {
+                if has(tool) && run_cmd(tool, &args).await.is_ok() && path.exists() {
+                    return Ok(());
+                }
+            }
+            Err(missing(
+                "screen capture",
+                "grim, gnome-screenshot, spectacle, scrot, import",
+            ))
+        })
+    }
+}
