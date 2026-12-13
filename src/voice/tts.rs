@@ -1,0 +1,225 @@
+use std::sync::{Arc, Mutex};
+
+use tokio::{process::Child, sync::mpsc};
+
+use crate::error::FernError;
+
+/// Local Text-to-Speech synthesizer backed by the OS speech command
+/// (`say` on macOS, `espeak-ng`/`spd-say` on Linux, SAPI on Windows).
+///
+/// Supports both single-shot [`TtsEngine::speak`] and low-latency sentence-pipelined
+/// streaming via [`TtsEngine::enqueue`] + [`SentenceChunker`] so Fern starts speaking
+/// sentence 1 while sentence 2 is still generating.
+pub struct TtsEngine {
+    voice: Option<String>,
+    rate_wpm: Option<u32>,
+    active: Arc<Mutex<Option<Child>>>,
+    queue_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
+}
+
+impl TtsEngine {
+    pub fn new(voice: Option<String>) -> Self {
+        Self {
+            voice,
+            rate_wpm: None,
+            active: Arc::new(Mutex::new(None)),
+            queue_tx: Mutex::new(None),
+        }
+    }
+
+    pub fn with_rate(mut self, wpm: u32) -> Self {
+        self.rate_wpm = Some(wpm);
+        self
+    }
+
+    /// Cancels any currently playing speech and speaks `raw_text` asynchronously.
+    pub fn speak(&self, raw_text: &str) -> Result<(), FernError> {
+        self.stop();
+
+        let cleaned = sanitize_for_speech(raw_text);
+        if cleaned.is_empty() {
+            return Ok(());
+        }
+
+        let child = spawn_say(self.voice.as_deref(), self.rate_wpm, &cleaned)?;
+        *self.active.lock().unwrap_or_else(|p| p.into_inner()) = Some(child);
+        Ok(())
+    }
+
+    /// Enqueues a sentence for sequential background playback without interrupting
+    /// earlier sentences in the same response (used for sentence-pipelined streaming).
+    pub fn enqueue(&self, raw_sentence: &str) {
+        let cleaned = sanitize_for_speech(raw_sentence);
+        if cleaned.is_empty() {
+            return;
+        }
+
+        let mut guard = self.queue_tx.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(tx) = guard.as_ref()
+            && tx.send(cleaned.clone()).is_ok()
+        {
+            return;
+        }
+
+        // Start a lightweight sequential worker task for this speech stream.
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let voice = self.voice.clone();
+        let rate_wpm = self.rate_wpm;
+        let active = Arc::clone(&self.active);
+
+        tokio::spawn(async move {
+            while let Some(sentence) = rx.recv().await {
+                if let Ok(mut child) = spawn_say(voice.as_deref(), rate_wpm, &sentence) {
+                    let _ = child.wait().await;
+                    let _ = active.lock().map(|mut g| {
+                        let _ = g.take();
+                    });
+                }
+            }
+        });
+
+        let _ = tx.send(cleaned);
+        *guard = Some(tx);
+    }
+
+    /// Stops any in-progress speech and clears pending queued sentences immediately.
+    pub fn stop(&self) {
+        *self.queue_tx.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        if let Some(mut child) = self.active.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            let _ = child.start_kill();
+        }
+    }
+}
+
+fn spawn_say(voice: Option<&str>, rate_wpm: Option<u32>, text: &str) -> Result<Child, FernError> {
+    let mut cmd = crate::platform::speech_command(voice, rate_wpm, text).ok_or_else(|| {
+        FernError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "no text-to-speech command available (install espeak-ng or spd-say on Linux)",
+        ))
+    })?;
+    Ok(cmd.spawn()?)
+}
+
+/// Incrementally splits streamed LLM token deltas into complete speakable sentences
+/// so TTS can start speaking before the full response finishes generating.
+#[derive(Default)]
+pub struct SentenceChunker {
+    buf: String,
+}
+
+impl SentenceChunker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends a streamed token delta and returns any completed sentences ready to voice.
+    pub fn push(&mut self, delta: &str) -> Vec<String> {
+        self.buf.push_str(delta);
+        let mut ready = Vec::new();
+
+        loop {
+            let split_idx = find_sentence_boundary(&self.buf);
+            match split_idx {
+                Some(idx) => {
+                    let sentence = self.buf[..=idx].trim().to_owned();
+                    self.buf.drain(..=idx);
+                    if !sentence.is_empty() {
+                        ready.push(sentence);
+                    }
+                }
+                None => break,
+            }
+        }
+
+        ready
+    }
+
+    /// Flushes any remaining trailing text at the end of a stream.
+    pub fn finish(&mut self) -> Option<String> {
+        let rem = self.buf.trim().to_owned();
+        self.buf.clear();
+        (!rem.is_empty()).then_some(rem)
+    }
+}
+
+fn find_sentence_boundary(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'\n' => return Some(i),
+            b'!' | b'?' => {
+                // Emit once followed by whitespace or end-of-chunk with enough content.
+                if bytes.get(i + 1).is_some_and(|n| n.is_ascii_whitespace()) {
+                    return Some(i);
+                }
+            }
+            b'.' => {
+                // Avoid splitting inside numbers (e.g. "3.14") or mid-token abbreviations.
+                let prev_digit = i > 0 && bytes[i - 1].is_ascii_digit();
+                let next_is_ws = bytes.get(i + 1).is_some_and(|n| n.is_ascii_whitespace());
+                if next_is_ws && !(prev_digit && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Strips fenced code blocks, inline backticks, URLs, and markdown links from
+/// text before sending it to a TTS synthesizer.
+pub fn sanitize_for_speech(input: &str) -> String {
+    // 1. Remove fenced code blocks (```...```).
+    let mut without_fences = String::with_capacity(input.len());
+    let mut in_fence = false;
+    for line in input.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            without_fences.push_str(line);
+            without_fences.push(' ');
+        }
+    }
+
+    // 2. Replace markdown links [label](url) with just `label`.
+    let mut no_md_links = String::with_capacity(without_fences.len());
+    let mut rest = without_fences.as_str();
+    while let Some(open_bracket) = rest.find('[') {
+        no_md_links.push_str(&rest[..open_bracket]);
+        let after_open = &rest[open_bracket + 1..];
+        if let Some(close_bracket) = after_open.find("](") {
+            let label = &after_open[..close_bracket];
+            let after_mid = &after_open[close_bracket + 2..];
+            if let Some(close_paren) = after_mid.find(')') {
+                no_md_links.push_str(label);
+                rest = &after_mid[close_paren + 1..];
+                continue;
+            }
+        }
+        no_md_links.push('[');
+        rest = after_open;
+    }
+    no_md_links.push_str(rest);
+
+    // 3. Remove bare URLs (http://, https://, www.) and inline backticks.
+    let words: Vec<&str> = no_md_links
+        .split_whitespace()
+        .filter(|w| {
+            let clean = w.trim_matches(|c: char| matches!(c, '(' | ')' | '<' | '>' | ',' | '.'));
+            !(clean.starts_with("http://")
+                || clean.starts_with("https://")
+                || clean.starts_with("www."))
+        })
+        .collect();
+
+    words
+        .join(" ")
+        .replace('`', "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
