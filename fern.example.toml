@@ -1,0 +1,48 @@
+# Fern example configuration. Copy to ./fern.toml or your user config file:
+#   macOS/Linux: ~/.config/fern/config.toml   Windows: %APPDATA%\fern\config.toml
+# Every key is optional. FERN_* environment variables override these values.
+# Full reference: docs/configuration.md
+
+# --- LLM backend -------------------------------------------------------------
+endpoint = "http://localhost:9931/v1/chat/completions"
+model = "ggml-org/gemma-4-E2B-it-GGUF:Q8_0"
+# api_key = ""
+max_tokens = 384
+cache_prompt = true
+max_history_messages = 40
+max_history_tokens = 1200
+
+# --- Needle router -----------------------------------------------------------
+# weights_path = "weights/needle3.cact"
+needle_confidence_threshold = 0.55
+needle_top_k_tools = 5
+
+# --- Tools -------------------------------------------------------------------
+# Default: every toolset available on this platform.
+# core = calculator, memory, timer      web = weather, wikipedia, web_search
+# dev = git_status, shell               system = volume, media, lock/sleep, apps, files, screen OCR
+# apple = Shortcuts, Calendar, Reminders, Notes (macOS only)
+toolsets = ["core", "web", "dev", "system", "apple"]
+disabled_tools = []
+
+# Default player for media_control: "Music"/"Spotify" on macOS, an MPRIS name like "spotify" on Linux.
+# media_player = "Spotify"
+
+# auto = Apple Vision when compiled in, else Tesseract.
+ocr_backend = "auto"
+
+# macOS: auto = EventKit when compiled in, else AppleScript. Also: "native", "applescript".
+calendar_backend = "auto"
+reminders_backend = "auto"
+
+# --- Context & privacy -------------------------------------------------------
+clipboard_context = false
+
+# --- Voice -------------------------------------------------------------------
+# macOS: "option+space" or "cmd+shift+f". Linux (X11)/Windows: any combo, default "ctrl+alt+space".
+# "enter" uses the press-Enter fallback.
+# hotkey = "ctrl+alt+space"
+tts_enabled = false
+# tts_voice = "Samantha"
+# whisper_model_path = "weights/ggml-base.en.bin"
+# whisper_server_url = "http://127.0.0.1:8178/inference"

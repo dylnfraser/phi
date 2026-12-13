@@ -1,0 +1,248 @@
+# Fern 🌿
+
+**Fern** is a lightweight, local-first personal intelligence and Siri alternative built in Rust. It runs on **macOS, Linux, and Windows** and is **zero-LLM-first**: common commands resolve in under a millisecond without touching a model, and a fast local LLM streams replies only when language generation is actually needed.
+
+Everything is modular. Tools come in **toolsets** you switch on and off in `fern.toml`, OS integrations sit behind a pluggable `SystemBackend`, and Apple-specific features (EventKit, Vision, Shortcuts) are optional Cargo features that compile only on macOS. The only thing you run besides Fern is a local LLM server.
+
+---
+
+## How Fern Works
+
+Fern routes every query through a cascading, KV-cache-friendly pipeline:
+
+```
+                            User Prompt
+                                 │
+                                 ▼
+┌────────────────────────────────────────────────────────────────────┐
+│ Tier -1 / Tier 0: Zero-LLM Fast Router (try_fast_route, <1ms)      │
+│ • Instant local time/date, math, timers, volume, media, dark mode  │
+│ • Apps, file search, lock/sleep, Shortcuts, Calendar & Reminders   │
+│ • Compound "X and Y" & sequential "X then Y" chaining (≤3 hops)    │
+└───────────────────────────────┬────────────────────────────────────┘
+                                │ (if not handled deterministically)
+                                ▼
+┌────────────────────────────────────────────────────────────────────┐
+│ Needle 3 Intent Router (V3Engine, Int8 KV, spawn_blocking)         │
+│ • Skips trivial greetings ("hi", "thanks")                         │
+│ • Injects local date/time + 1-turn follow-up context               │
+│ • Constrained JSON decoding + confidence_for gating                │
+│ • Concurrent multi-tool execution (JoinSet)                        │
+└───────────────────────────────┬────────────────────────────────────┘
+                                │
+             ┌──────────────────┴──────────────────┐
+             │ All matched tools returned Direct?  │
+             ├── Yes ──▶ Instant Reply (0 LLM, skips dynamic ctx)
+             └── No
+                 │
+                 ▼
+┌────────────────────────────────────────────────────────────────────┐
+│ Prompt Assembly (KV-Cache Optimized, Zero-Clone History)           │
+│  ├─ [0]    System: Persona + Core Memory (BTreeMap, ≤15 facts)     │
+│  ├─ [1..N] History: Borrowed MessageRef (msg + token budget)       │
+│  └─ [N+1]  User: [live context] + [relevant memory] + [tools] + q  │
+└───────────────────────────────┬────────────────────────────────────┘
+                                │
+                                ▼
+┌────────────────────────────────────────────────────────────────────┐
+│ LlmBackend (OpenAiCompatBackend — SSE Streaming + cache_prompt)    │
+└───────────────────────────────┬────────────────────────────────────┘
+                                │
+                                ▼
+      Transactional History Commit + TurnMetrics + Sentence TTS
+```
+
+### Key Architectural Highlights
+
+- **Zero-LLM-First Battery Efficiency**: High-frequency commands (time, math, timers, volume, media, apps, dark mode, file search, shortcuts, calendar, reminders, memory) execute via `ToolOutput::Direct`, skipping dynamic context subprocesses and the LLM entirely.
+- **Needle 3 (`V3Engine`) with V2 Fallback**: Int8 KV cache, constrained JSON decoding, confidence gating (`confidence_threshold: 0.55`), local date/time injection, and 1-turn follow-up context. Falls back to `V2Engine` if only `weights/needle2.cact` is present.
+- **Tiered, TTL-Decaying Memory (`MemoryStore`)**:
+  - `Core` memories (≤15) stay pinned in the static leading `system` prompt (100% KV-cache reuse).
+  - `Normal` & `Ephemeral` memories support natural-language expiration (`"tomorrow at 6pm"`, `"in 2 hours"`), automatic expiry pruning, 30-day recency-decay retrieval, and `/memory stale` + `/memory prune`.
+- **Modular Toolsets**: `core`, `web`, `dev`, `system`, and `apple`. Pick them with `toolsets = [...]`, drop single tools with `disabled_tools`. Unloaded tools are skipped by the fast router, so nothing breaks when a toolset is off.
+- **Cross-Platform OS Control**: One `SystemBackend` trait with macOS, Linux, and Windows implementations drives volume, media, lock/sleep, apps, dark mode, file search, and screenshots. Implement the trait to support another desktop.
+- **Optional Apple Ecosystem Hooks**: On macOS, Calendar & Reminders use **EventKit** in-process (via [`eventkit-rs`](https://crates.io/crates/eventkit-rs)) and screen reading uses **Apple Vision OCR** (via [`objc2-vision`](https://crates.io/crates/objc2-vision)). No Swift, no helper binaries. Each can be compiled out or switched to AppleScript.
+- **Voice Pipeline**: Global push-to-talk hotkey on every desktop (`CGEventTap` on macOS, `global-hotkey` on Linux X11 and Windows, Enter-key fallback anywhere), RMS energy VAD + wake-word (`"Hey Fern"`), `whisper-server` or `whisper-cli` STT, and sentence-pipelined TTS (`say`, `espeak-ng`/`spd-say`, or Windows SAPI).
+- **Telemetry & Diagnostics**: Per-turn latency, TTFT, and zero-LLM hit rate (`/stats`, `GET /stats`), plus `fern --doctor` to see exactly which features and helper commands are available on your machine.
+
+---
+
+## Platform Support
+
+| Capability | macOS | Linux | Windows |
+|---|---|---|---|
+| REPL, single-shot, HTTP server | ✅ | ✅ | ✅ |
+| `core`, `web`, `dev` toolsets | ✅ | ✅ | ✅ |
+| Volume / mute | ✅ AppleScript | ✅ `wpctl` / `pactl` / `amixer` | ✅ Core Audio |
+| Media play/pause/next/previous | ✅ Music, Spotify | ✅ any MPRIS player (`playerctl`) | ✅ media keys |
+| "What's playing?" | ✅ | ✅ | ❌ |
+| Lock screen / sleep display | ✅ | ✅ `loginctl` / `xset` (X11) | ✅ |
+| Open / quit apps | ✅ | ✅ `gtk-launch` / `pkill` | ✅ |
+| Dark mode | ✅ | ✅ GNOME/GTK (`gsettings`) | ✅ |
+| File search | ✅ Spotlight | ✅ `plocate`/`locate` | ✅ Windows Search |
+| Screen OCR | ✅ Apple Vision or Tesseract | ✅ Tesseract | ✅ Tesseract |
+| Calendar, Reminders, Notes, Shortcuts | ✅ (`apple` toolset) | ❌ | ❌ |
+| Global hotkey daemon | ✅ | ✅ X11 (Enter fallback on Wayland) | ✅ |
+| Desktop notifications (timers) | ✅ | ✅ `notify-send` | ✅ |
+| Text-to-speech | ✅ `say` | ✅ `espeak-ng` / `spd-say` | ✅ SAPI |
+
+File search always falls back to a bounded home-directory walk when no OS index is available, so it works everywhere. See [docs/platforms.md](docs/platforms.md) for per-OS setup and the optional packages each feature uses.
+
+---
+
+## Quick Start
+
+1. **Install Rust** (2024 edition, 1.85+).
+2. **Needle weights**: place Needle 3 weights at `weights/needle3.cact` (or set `FERN_WEIGHTS`; `weights/needle2.cact` is used as a fallback).
+3. **Start the local LLM server**:
+   ```bash
+   llama serve -hf ggml-org/gemma-4-E2B-it-GGUF:Q8_0 --port 9931 -c 2048 -fa on -ctk q8_0 -ctv q8_0
+   ```
+   *(On 8 GB / lower-end devices, use `:Q4_K_M` and set `FERN_MODEL=ggml-org/gemma-4-E2B-it-GGUF:Q4_K_M` for ~1.6x–2x faster tok/s.)*
+4. **Check your setup**:
+   ```bash
+   cargo run --release -- --doctor
+   ```
+5. **Run Fern**:
+   ```bash
+   cargo run --release                  # Interactive REPL
+   cargo run --release -- "2 + 2 * 10"  # Single-shot query
+   cargo run --release -- --daemon      # Voice daemon (global hotkey or Enter)
+   cargo run --release -- --serve 9932  # Localhost HTTP API for scripts, launchers & Shortcuts
+   ```
+
+On macOS, the first Calendar/Reminders request shows the system permission prompt, the first screen read needs Screen Recording permission, and the hotkey daemon needs Accessibility permission.
+
+> **Persistent STT:** run `whisper-server -m weights/ggml-base.en.bin --port 8178` and set `FERN_WHISPER_URL=http://127.0.0.1:8178/inference` to avoid reloading the Whisper model per utterance.
+> **Portable builds:** [`.cargo/config.toml`](.cargo/config.toml) enables `-C target-cpu=native`. Use `RUSTFLAGS="" cargo build --release` for binaries that run on other CPUs.
+
+---
+
+## Toolsets & Built-In Tools
+
+| Toolset | Tools | Platforms | Mode |
+|---|---|---|---|
+| `core` | `calculator` (`abacus`), `memory` (tiers & TTL), `timer` (async timers + desktop notifications), instant clock/date | all | Direct |
+| `web` | `weather` (`wttr.in`), `wikipedia`, `web_search` (DuckDuckGo) | all | LLM context |
+| `dev` | `git_status`, `shell` (destructive blocklist + `[y/N]` confirmation) | all | LLM context |
+| `system` | `volume`, `media_control`, `system_state`, `app_control`, `file_search`, `screen_ocr` | macOS, Linux, Windows | Direct (`screen_ocr`: LLM context) |
+| `apple` | `shortcuts`, `calendar`, `reminders`, `notes` | macOS (`macos` feature) | Direct |
+
+Every toolset available on the current platform loads by default. `macos` is accepted as an alias for `apple`.
+
+```toml
+# fern.toml
+toolsets = ["core", "web", "system"]   # leave out dev and apple
+disabled_tools = ["screen_ocr"]
+```
+
+### Cargo Features
+
+| Feature | Default | Adds |
+|---|---|---|
+| `macos` | ✅ | The `apple` toolset and macOS context providers (battery, Wi-Fi, clipboard). No-op on other OSes. |
+| `eventkit` | ✅ | Native Calendar & Reminders via EventKit (implies `macos`). Without it, those tools use AppleScript. |
+| `vision` | ✅ | On-device screen OCR via Apple Vision (implies `macos`). Without it, OCR uses Tesseract. |
+| `hotkey` | ✅ | Global hotkey on Linux (X11) and Windows via `global-hotkey`. Without it, the daemon uses Enter. |
+
+```bash
+cargo build --release --no-default-features                 # minimal cross-platform core
+cargo build --release --no-default-features --features macos # Apple toolset via AppleScript only
+```
+
+---
+
+## Project Structure
+
+```
+src/
+├── lib.rs                 # Public library API & BoxFuture alias
+├── main.rs                # CLI entry point (REPL, single-shot, --daemon, --serve, --doctor)
+├── config.rs              # FernConfig (fern.toml / user config + FERN_* env)
+├── toolsets.rs            # Toolset registry (core/web/dev/system/apple) + build_tools
+├── platform.rs            # Os detection, notifications, speech commands, PowerShell, `which`
+├── error.rs               # Unified FernError enum
+├── cli/
+│   ├── repl.rs            # Interactive REPL & slash commands
+│   ├── server.rs          # Zero-dep localhost HTTP API (/health, /prompt, /stats)
+│   └── doctor.rs          # `fern --doctor` capability report
+├── context/               # Ambient facts, dynamic providers, tiered MemoryStore + MemoryTool
+├── system/                # Cross-platform OS control
+│   ├── mod.rs             # SystemBackend trait, default_backend, output parsers
+│   ├── macos.rs           # AppleScript, pmset, open, mdfind, screencapture
+│   ├── linux.rs           # wpctl/pactl/amixer, playerctl, loginctl, gsettings, locate, grim/scrot
+│   ├── windows.rs         # Core Audio, media keys, registry, Windows Search, CopyFromScreen
+│   ├── search.rs          # Portable bounded home-directory file walk
+│   └── ocr.rs             # OcrBackend (Apple Vision or Tesseract)
+├── tools/
+│   ├── tool.rs            # Async Tool trait, ToolSchema, ToolCall, ToolOutput, FnTool
+│   ├── fast_router.rs     # Zero-LLM deterministic pattern router (<1ms)
+│   ├── needle.rs          # Needle 3 + V2 fallback, confidence gating, follow-up context
+│   ├── system.rs          # volume, media_control, system_state, app_control, file_search, screen_ocr
+│   ├── calculator.rs, productivity.rs (timer, NL dates, fuzzy match), web.rs, dev.rs
+├── apple/                 # Apple ecosystem (tools/context compile only with cfg(fern_macos))
+│   ├── mod.rs             # AppleBackend (auto/native/applescript), osascript helpers
+│   ├── eventkit.rs        # Native Calendar & Reminders (eventkit-rs)
+│   ├── vision.rs          # Native OCR (objc2-vision)
+│   ├── context.rs         # Active app, battery, Wi-Fi, clipboard providers
+│   └── tools/             # shortcuts, calendar, reminders, notes
+├── model/                 # LlmBackend, OpenAiCompatBackend (SSE), Model orchestrator
+└── voice/
+    ├── hotkey.rs          # CGEventTap (macOS), global-hotkey (Linux/Windows), Enter fallback
+    ├── vad.rs, stt.rs     # VAD, WAV writer, wake word, Whisper STT
+    └── tts.rs             # TtsEngine (platform speech command), SentenceChunker
+build.rs                   # Emits cfg(fern_macos) for macOS + `macos` feature
+Info.plist                 # Calendar/Reminders usage strings embedded into the macOS binary
+docs/                      # platforms.md, configuration.md, extending.md
+tests/                     # core_tests.rs (all OSes), macos_tests.rs, needle_eval.rs
+```
+
+---
+
+## REPL Commands & Local HTTP API
+
+### REPL Commands
+| Command | Action |
+|---|---|
+| `/reset` | Clear conversation history |
+| `/context` | Show pinned ambient facts and history length |
+| `/tools` | List all registered tools |
+| `/remember <key> <fact>` | Save a permanent `Core` memory fact |
+| `/forget <key>` | Delete a persisted memory fact |
+| `/memory stale` / `/memory prune` | Inspect or delete expired & stale (>90d) non-core memories |
+| `/stats` | Session turn count, zero-LLM %, average latency, last turn breakdown |
+| `/speak` | Toggle sentence-pipelined TTS output |
+| `/listen` | Capture and transcribe a voice prompt |
+| `/exit` | Quit Fern |
+
+### Local HTTP API (`fern --serve 9932`)
+- `GET  /health` → `{"status":"ok"}`
+- `GET  /stats` → `{"total_turns":...,"zero_llm_turns":...,"zero_llm_pct":...,"avg_turn_ms":...}`
+- `POST /prompt` with `{"query":"what is 15% of 84?"}` → `{"reply":"12.6","used_llm":false,"total_ms":1}`
+
+---
+
+## Configuration
+
+Fern reads `./fern.toml`, else the user config file (`~/.config/fern/config.toml`, `$XDG_CONFIG_HOME/fern/config.toml`, or `%APPDATA%\fern\config.toml` on Windows), then applies `FERN_*` environment overrides. Copy [`fern.example.toml`](fern.example.toml) to get started; every option is documented in [docs/configuration.md](docs/configuration.md).
+
+---
+
+## Development & Testing
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --no-default-features -- -D warnings  # cross-platform core only
+cargo test
+# Benchmark real Needle routing + argument accuracy & latency against local weights (macOS):
+cargo test --test needle_eval -- --ignored --nocapture
+```
+
+CI runs format, clippy (default and no-default features), and tests on macOS, Ubuntu, and Windows. To add a tool, toolset, or OS backend, see [docs/extending.md](docs/extending.md).
+
+---
+
+## License
+
+MIT or Apache-2.0.
