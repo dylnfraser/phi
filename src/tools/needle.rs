@@ -358,17 +358,10 @@ impl Needle {
                     &mut guard,
                     |_, _| {},
                 );
-                let payload = out.tool_call?;
-
-                if let Some(min_conf) = config.confidence_threshold
-                    && let Some(score) =
-                        engine.confidence_for(&owned_query, &schema_for_query, &out.text)
-                    && score < min_conf
-                {
-                    return None;
-                }
-
-                Some(payload)
+                // No confidence gate here: v2 weights lack a trained confidence
+                // head, and their scores rank correct calls below wrong ones, so
+                // any threshold drops nearly every valid call. Gating is v3-only.
+                out.tool_call
             }
         })
         .await?;
