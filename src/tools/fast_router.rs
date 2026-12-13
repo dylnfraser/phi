@@ -97,6 +97,11 @@ fn route_single_clause(query: &str) -> Option<FastRoute> {
         return Some(FastRoute::ToolCalls(vec![call]));
     }
 
+    // 5b. Weather.
+    if let Some(call) = try_weather_route(query.trim(), &norm) {
+        return Some(FastRoute::ToolCalls(vec![call]));
+    }
+
     // 6. Calendar queries.
     if let Some(call) = try_calendar_route(&norm) {
         return Some(FastRoute::ToolCalls(vec![call]));
@@ -361,6 +366,72 @@ fn parse_timer_duration_and_label(input: &str) -> Option<(u64, String)> {
             label
         },
     ))
+}
+
+fn try_weather_route(original: &str, norm: &str) -> Option<ToolCall> {
+    let weather = |location: &str| ToolCall {
+        name: "weather".to_owned(),
+        arguments: json!({ "location": location }),
+    };
+
+    let here = norm
+        .trim_end_matches(" today")
+        .trim_end_matches(" right now")
+        .trim_end_matches(" outside");
+    if matches!(
+        here,
+        "weather"
+            | "the weather"
+            | "weather forecast"
+            | "forecast"
+            | "what's the weather"
+            | "whats the weather"
+            | "what is the weather"
+            | "how's the weather"
+            | "hows the weather"
+            | "what's the weather like"
+            | "whats the weather like"
+            | "what is the weather like"
+            | "what's the weather looking like"
+            | "whats the weather looking like"
+            | "what's the forecast"
+            | "whats the forecast"
+            | "is it going to rain"
+            | "will it rain"
+    ) {
+        return Some(weather(""));
+    }
+
+    // Lowercasing is ASCII-only, so byte offsets match the original string.
+    let original = original.trim().trim_end_matches(['?', '!', '.']);
+    for prefix in [
+        "weather in ",
+        "weather for ",
+        "forecast for ",
+        "forecast in ",
+        "the weather in ",
+        "what's the weather in ",
+        "whats the weather in ",
+        "what is the weather in ",
+        "what's the weather like in ",
+        "whats the weather like in ",
+        "how's the weather in ",
+        "hows the weather in ",
+        "what's the forecast for ",
+        "whats the forecast for ",
+    ] {
+        if norm.starts_with(prefix) && original.len() > prefix.len() {
+            let location = original[prefix.len()..]
+                .trim()
+                .trim_end_matches(" today")
+                .trim_end_matches(" right now")
+                .trim();
+            if !location.is_empty() {
+                return Some(weather(location));
+            }
+        }
+    }
+    None
 }
 
 fn try_calendar_route(norm: &str) -> Option<ToolCall> {

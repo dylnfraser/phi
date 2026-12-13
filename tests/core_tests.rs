@@ -1018,3 +1018,24 @@ fn example_config_parses_to_documented_defaults() {
     assert_eq!(cfg.media_player, None);
     assert_eq!(cfg.hotkey, None);
 }
+
+#[test]
+fn weather_fast_routes_extract_location() {
+    let location = |q: &str| match try_fast_route(q) {
+        Some(FastRoute::ToolCalls(c)) if c[0].name == "weather" => {
+            Some(c[0].arguments["location"].as_str().unwrap().to_owned())
+        }
+        _ => None,
+    };
+    assert_eq!(
+        location("whats the weather looking like").as_deref(),
+        Some("")
+    );
+    assert_eq!(location("What's the weather today?").as_deref(), Some(""));
+    assert_eq!(location("weather in Toronto").as_deref(), Some("Toronto"));
+    assert_eq!(
+        location("what's the weather like in New York today?").as_deref(),
+        Some("New York")
+    );
+    assert_eq!(location("weatherproof jackets"), None);
+}
