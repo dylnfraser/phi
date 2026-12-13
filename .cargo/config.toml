@@ -1,0 +1,5 @@
+# Enable host-native SIMD instructions (NEON/dotprod/FP16 on Apple Silicon,
+# AVX2/FMA on x86_64) to accelerate local Rust inference kernels in needle-core.
+# For distributable binaries targeting other CPUs, override with RUSTFLAGS="".
+[build]
+rustflags = ["-C", "target-cpu=native"]

@@ -1,0 +1,50 @@
+[package]
+name = "fern"
+version = "0.1.0"
+edition = "2024"
+
+[profile.dev.package."*"]
+opt-level = 3 # dependency optimizations required so the model doesn't stall
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[dependencies]
+needle-core = "0.3.0"
+needle-infer = "0.3.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2", "charset"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "net", "io-util", "io-std"] }
+chrono = "0.4.45"
+abacus = { git = "https://github.com/SimplyPickles/abacus", branch = "main", default-features = false, features = ["units", "currencies", "date"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Apple ecosystem hooks. Each is optional and gated behind a Cargo feature so
+# Fern can be built without them (tools then fall back to AppleScript).
+eventkit-rs = { version = "0.9", default-features = false, features = ["events", "reminders"], optional = true }
+embed_plist = { version = "1.2", optional = true }
+objc2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSString", "NSURL"], optional = true }
+objc2-vision = { version = "0.3", default-features = false, features = ["std", "VNObservation", "VNRecognizeTextRequest", "VNRequest", "VNRequestHandler", "VNTypes"], optional = true }
+
+# Global hotkeys on Linux (X11, pure Rust) and Windows (needs a Win32 message loop).
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+global-hotkey = { version = "0.11", optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"], optional = true }
+
+[features]
+default = ["macos", "eventkit", "vision", "hotkey"]
+# Apple toolset (Shortcuts, Calendar, Reminders, Notes) and macOS context providers. No-op on other OSes.
+macos = []
+# Native Calendar & Reminders via EventKit (eventkit-rs).
+eventkit = ["macos", "dep:eventkit-rs", "dep:embed_plist"]
+# On-device screen OCR via Apple Vision (objc2-vision).
+vision = ["macos", "dep:objc2", "dep:objc2-foundation", "dep:objc2-vision"]
+# Global push-to-talk hotkey on Linux (X11) and Windows. macOS always uses CGEventTap.
+hotkey = ["dep:global-hotkey", "dep:windows-sys"]
