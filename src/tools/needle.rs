@@ -405,9 +405,11 @@ impl Needle {
                 // The confidence pass re-reads the whole prompt (~45% of Needle's
                 // time), so only pay for it when a call could change something.
                 let calls = parse_tool_calls(&payload);
-                let needs_check = !calls.is_empty()
-                    && !(config.skip_confidence_for_reads && calls.iter().all(is_read_only_call));
-                if needs_check {
+                // Argument checks are cheap, so they apply to every call; the
+                // confidence pass is skipped for reads (a wrong read is harmless).
+                let reads_only =
+                    config.skip_confidence_for_reads && calls.iter().all(is_read_only_call);
+                if !calls.is_empty() {
                     let verdicts: Vec<Option<bool>> = calls
                         .iter()
                         .map(|c| validate_call(c, &owned_query))
@@ -416,7 +418,8 @@ impl Needle {
                         if verdicts.contains(&Some(false)) {
                             return None;
                         }
-                    } else if let Some(min_conf) = config.confidence_threshold
+                    } else if !reads_only
+                        && let Some(min_conf) = config.confidence_threshold
                         && let Some(score) =
                             v3.confidence_for(&owned_query, &fallback_schema, &res.text)
                         && score < min_conf
@@ -520,6 +523,65 @@ impl Needle {
         self.execute_calls(calls).await
     }
 
+    /// OpenAI-format function specs for the tools most relevant to `text`
+    /// (up to `k`), plus any in `include`, for LLM tool calling.
+    pub fn llm_tool_specs(
+        &self,
+        text: &str,
+        k: usize,
+        include: &[String],
+    ) -> Vec<serde_json::Value> {
+        let mut ids: Vec<String> = rank_tools_lexical(text, self.tools.values())
+            .into_iter()
+            .take(k)
+            .map(|(id, _)| id)
+            .collect();
+        for id in include {
+            if self.tools.contains_key(id) && !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        ids.iter()
+            .filter_map(|id| self.tools.get(id))
+            .map(|tool| {
+                let schema = needle_schema(tool.schema(), true);
+                serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": tool.id(),
+                        "description": tool.schema().description(),
+                        "parameters": schema.get("parameters").cloned().unwrap_or_default(),
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// One line per tool: what Fern can actually do, from the tool schemas.
+    pub fn capability_summary(&self) -> String {
+        self.tools
+            .values()
+            .map(|tool| {
+                let actions = tool
+                    .schema()
+                    .parameters()
+                    .pointer("/properties/action/enum")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join("/")
+                    });
+                match actions {
+                    Some(a) => format!("{} ({a})", tool.id()),
+                    None => tool.id().to_owned(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     /// Executes a list of parsed [`ToolCall`]s against registered tools.
     pub async fn execute_calls(
         &self,
@@ -572,10 +634,7 @@ async fn run_call(
     if let (Some(cache), Some((key, _))) = (&cache, &key)
         && let Some(output) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(key)
     {
-        return ToolExecution {
-            tool: call.name,
-            output,
-        };
+        return ToolExecution::read(call.name, output);
     }
     if let Some(cache) = &cache
         && !is_read_only_call(&call)
@@ -585,7 +644,8 @@ async fn run_call(
             .unwrap_or_else(|p| p.into_inner())
             .invalidate_tool(&call.name);
     }
-    let output = match tool.execute(call.arguments).await {
+    let writes = !is_read_only_call(&call);
+    let (output, ok) = match tool.execute(call.arguments).await {
         Ok(out) => {
             if let (Some(cache), Some((key, ttl))) = (&cache, key) {
                 cache
@@ -593,13 +653,20 @@ async fn run_call(
                     .unwrap_or_else(|p| p.into_inner())
                     .insert(key, ttl, out.clone());
             }
-            out
+            (out, true)
         }
-        Err(msg) => ToolOutput::Context(format!("tool '{}' error: {msg}", call.name)),
+        Err(msg) => (
+            ToolOutput::Context(format!("tool '{}' error: {msg}", call.name)),
+            false,
+        ),
     };
+    // Always take the undo slot so a stale entry can't leak into a later call.
+    let undo = tool.take_undo().filter(|_| ok && writes);
     ToolExecution {
         tool: call.name,
         output,
+        changed: ok && writes,
+        undo,
     }
 }
 
@@ -802,19 +869,28 @@ pub fn validate_call(call: &ToolCall, query: &str) -> Option<bool> {
     Some(match call.name.as_str() {
         "calendar" => match action {
             "create" => grounded_arg("title") && date_ok("start"),
-            "delete" => grounded_arg("title"),
+            // Find the event by its title or by when it starts ("my 3pm").
+            "delete" => grounded_arg("title") || date_ok("start"),
+            "move" => (grounded_arg("title") || date_ok("start")) && date_ok("new_start"),
+            "day" => date_ok("date"),
             "today" | "tomorrow" | "upcoming" => true,
             _ => false,
         },
         "reminders" => match action {
             "create" => grounded_arg("title") && text("due").is_none_or(|_| date_ok("due")),
             "complete" | "delete" => grounded_arg("title"),
+            "reschedule" => grounded_arg("title") && date_ok("due"),
             "list" => true,
             _ => false,
         },
-        "notes" => grounded_arg("title") || grounded_arg("body"),
+        "notes" => match action {
+            "search" | "read" => grounded_arg("query"),
+            "append" => grounded_arg("query") && text("body").is_some(),
+            _ => grounded_arg("title") || grounded_arg("body"),
+        },
         "timer" => match action {
-            "set" => number("seconds").is_some_and(|s| s > 0.0),
+            // The user must have said some amount ("5 minutes", "ten seconds").
+            "set" => number("seconds").is_some_and(|s| s > 0.0) && says_an_amount(query),
             "list" | "cancel" => true,
             _ => false,
         },
@@ -825,7 +901,10 @@ pub fn validate_call(call: &ToolCall, query: &str) -> Option<bool> {
             _ => false,
         },
         "volume" => match action {
-            "set" => number("level").is_some_and(|l| (0.0..=100.0).contains(&l)),
+            // The level must be one the user said ("65", "max", "half", "zero"),
+            // not one the model picked ("change it back" -> 100).
+            "set" => number("level")
+                .is_some_and(|l| (0.0..=100.0).contains(&l) && level_said(l as u32, query)),
             "get" | "up" | "down" | "mute" | "unmute" => true,
             _ => false,
         },
@@ -849,6 +928,54 @@ pub fn validate_call(call: &ToolCall, query: &str) -> Option<bool> {
     })
 }
 
+/// Number words a request can state an amount with.
+const NUMBER_WORDS: &[&str] = &[
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    "eleven", "twelve", "fifteen", "twenty", "thirty", "forty", "fifty", "sixty", "ninety",
+    "hundred", "half", "quarter", "a minute", "an hour", "a second", "a couple",
+];
+
+/// Whether `query` states some amount: digits or number words.
+fn says_an_amount(query: &str) -> bool {
+    let lower = query.to_lowercase();
+    lower.chars().any(|c| c.is_ascii_digit())
+        || NUMBER_WORDS.iter().any(|w| {
+            lower
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| word == *w)
+                || (w.contains(' ') && lower.contains(w))
+        })
+}
+
+/// Whether the user said this volume level, as a number or a word for it.
+fn level_said(level: u32, query: &str) -> bool {
+    let lower = query.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.contains(&level.to_string().as_str()) {
+        return true;
+    }
+    let synonyms: &[&str] = match level {
+        0 => &["zero", "silent", "off", "nothing"],
+        100 => &["max", "maximum", "full", "all", "hundred", "loudest"],
+        50 => &["half", "halfway", "fifty", "middle"],
+        25 => &["quarter", "twenty"],
+        10 => &["ten"],
+        20 => &["twenty"],
+        30 => &["thirty"],
+        40 => &["forty"],
+        60 => &["sixty"],
+        70 => &["seventy"],
+        75 => &["seventy"],
+        80 => &["eighty"],
+        90 => &["ninety"],
+        _ => &[],
+    };
+    words.iter().any(|w| synonyms.contains(w))
+}
+
 /// Whether a call only reads information (so a wrong call is harmless).
 /// Unknown and custom tools are treated as having side effects.
 pub fn is_read_only_call(call: &ToolCall) -> bool {
@@ -860,7 +987,8 @@ pub fn is_read_only_call(call: &ToolCall) -> bool {
     match call.name.as_str() {
         "weather" | "web_search" | "wikipedia" | "calculator" | "screen_ocr" | "file_search"
         | "git_status" => true,
-        "calendar" => matches!(action, "today" | "tomorrow" | "upcoming"),
+        "calendar" => matches!(action, "today" | "tomorrow" | "upcoming" | "day"),
+        "notes" => matches!(action, "search" | "read"),
         "reminders" | "timer" => action == "list",
         "media_control" => action == "current",
         "volume" => action == "get",
@@ -998,6 +1126,9 @@ fn intent_keywords(tool: &str) -> Option<&'static [&'static str]> {
         "reminders" => &["remind", "todo", "to-do", "to do", "task"],
         "calendar" => &[
             "calendar",
+            "cal ",
+            "move ",
+            "reschedule",
             "event",
             "meeting",
             "schedule",

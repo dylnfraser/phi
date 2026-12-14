@@ -148,6 +148,11 @@ fn route_single_clause(query: &str) -> Option<FastRoute> {
         return Some(FastRoute::ToolCalls(vec![call]));
     }
 
+    // 6a'. Moving or cancelling an event ("move my 3pm meeting to 4pm").
+    if let Some(call) = try_calendar_change_route(query.trim()) {
+        return Some(FastRoute::ToolCalls(vec![call]));
+    }
+
     // 6. Calendar queries.
     if let Some(call) = try_calendar_route(&norm) {
         return Some(FastRoute::ToolCalls(vec![call]));
@@ -815,11 +820,20 @@ fn try_calendar_route(norm: &str) -> Option<ToolCall> {
     if !mentions_calendar || !is_question || CHANGES.iter().any(|c| norm.starts_with(c)) {
         return None;
     }
+    // "schedule something for me" asks to create; "schedule for friday" asks to see.
+    if let Some(rest) = norm.strip_prefix("schedule ")
+        && calendar_span(rest).is_none()
+        && named_day(rest).is_none()
+    {
+        return None;
+    }
     // "free"/"busy" only count as calendar words in "am i free/busy ...".
     if !norm.starts_with("am i") && !NOUNS[..7].iter().any(|n| norm.contains(n)) {
         return None;
     }
-    let arguments = if norm.contains("tomorrow") {
+    let arguments = if let Some(day) = named_day(norm) {
+        json!({ "action": "day", "date": day })
+    } else if norm.contains("tomorrow") {
         json!({ "action": "tomorrow" })
     } else if norm.contains("week") || norm.contains("upcoming") || norm.contains("next few days") {
         json!({ "action": "upcoming", "days": 7 })
@@ -842,6 +856,8 @@ pub fn calendar_span(norm: &str) -> Option<serde_json::Value> {
     };
     if has("next week") {
         Some(json!({ "action": "upcoming", "days": 14 }))
+    } else if let Some(day) = named_day(norm) {
+        Some(json!({ "action": "day", "date": day }))
     } else if has("tomorrow") {
         Some(json!({ "action": "tomorrow" }))
     } else if has("this week")
@@ -866,8 +882,45 @@ pub fn calendar_span(norm: &str) -> Option<serde_json::Value> {
     }
 }
 
+/// A specific day named in the question: "friday", "next tuesday", "dec 20".
+fn named_day(norm: &str) -> Option<String> {
+    let words: Vec<&str> = norm
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    const DAYS: [&str; 7] = [
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+    ];
+    for (i, w) in words.iter().enumerate() {
+        if DAYS.contains(w) {
+            let next = i > 0 && words[i - 1] == "next";
+            let day = if next {
+                format!("next {w}")
+            } else {
+                (*w).to_owned()
+            };
+            return Some(day);
+        }
+        if let Some(n) = words.get(i + 1)
+            && crate::tools::productivity::month_day(w, Some(n), chrono::Local::now().date_naive())
+                .is_some()
+        {
+            return Some(format!("{w} {n}"));
+        }
+    }
+    None
+}
+
 fn schedule_question_route(norm: &str) -> Option<ToolCall> {
-    const STARTS: [&str; 19] = [
+    const STARTS: [&str; 21] = [
+        "what's on ",
+        "whats on ",
         "anything",
         "is there anything",
         "do i have anything",
@@ -888,6 +941,37 @@ fn schedule_question_route(norm: &str) -> Option<ToolCall> {
         "any plans",
         "what are my plans",
     ];
+    // "what's on friday" is a schedule question; "what's on tv" is not.
+    if let Some(rest) = norm
+        .strip_prefix("what's on ")
+        .or_else(|| norm.strip_prefix("whats on "))
+    {
+        let first = rest.split_whitespace().next().unwrap_or("");
+        let timeish = matches!(
+            first,
+            "today"
+                | "tonight"
+                | "tomorrow"
+                | "this"
+                | "next"
+                | "the"
+                | "for"
+                | "monday"
+                | "tuesday"
+                | "wednesday"
+                | "thursday"
+                | "friday"
+                | "saturday"
+                | "sunday"
+        ) || named_day(rest).is_some();
+        if !timeish
+            || rest.contains(" tv")
+            || rest.starts_with("the tv")
+            || rest.starts_with("the news")
+        {
+            return None;
+        }
+    }
     // Questions about the world, not the user's schedule.
     const NOT_SCHEDULE: [&str; 9] = [
         "news", "weather", "rain", "world", "stock", "market", "game", "score", "movie",
@@ -1324,11 +1408,37 @@ fn split_title_and_when(words: &[&str]) -> Option<(String, String)> {
         {
             when = rest;
         }
-        let when = when.join(" ");
-        parse_datetime_input(&when)
-            .is_ok()
-            .then(|| (words[..i].join(" "), when))
+        let when = normalize_when(&when.join(" "))?;
+        Some((words[..i].join(" "), when))
     })
+}
+
+/// The date/time as the parser accepts it, also trying the day first for
+/// "8 pm tomorrow" / "noon on friday" ("tomorrow at 8 pm").
+fn normalize_when(when: &str) -> Option<String> {
+    if parse_datetime_input(when).is_ok() {
+        return Some(when.to_owned());
+    }
+    let words: Vec<&str> = when.split_whitespace().collect();
+    for day_len in [1, 2] {
+        if words.len() <= day_len {
+            continue;
+        }
+        let (time, day) = words.split_at(words.len() - day_len);
+        let day: Vec<&str> = day
+            .iter()
+            .copied()
+            .filter(|w| !w.eq_ignore_ascii_case("on"))
+            .collect();
+        if day.is_empty() {
+            continue;
+        }
+        let candidate = format!("{} at {}", day.join(" "), time.join(" "));
+        if parse_datetime_input(&candidate).is_ok() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// "add dentist to my calendar friday at 2pm", "put lunch with Sam on my
@@ -1339,25 +1449,32 @@ fn try_calendar_create_route(original: &str) -> Option<ToolCall> {
     let words: Vec<&str> = original.split_whitespace().collect();
     let lower_words: Vec<String> = words.iter().map(|w| w.to_ascii_lowercase()).collect();
 
-    let (title, when) = if let Some(cal) = lower_words.iter().position(|w| w == "calendar")
-        && matches!(lower_words.first().map(String::as_str), Some("add" | "put"))
-        && cal >= 3
-        && matches!(lower_words[cal - 2].as_str(), "to" | "on" | "in")
-        && matches!(lower_words[cal - 1].as_str(), "my" | "the")
+    let mut calendar_name: Option<String> = None;
+    let (title, when) = if let Some(cal) = lower_words
+        .iter()
+        .position(|w| matches!(w.as_str(), "calendar" | "cal"))
+        && matches!(
+            lower_words.first().map(String::as_str),
+            Some("add" | "put" | "schedule" | "create")
+        )
+        && let Some(prep) = (1..cal)
+            .rev()
+            .find(|&i| matches!(lower_words[i].as_str(), "to" | "on" | "in" | "into"))
+        && prep + 1 < cal
+        && matches!(lower_words[prep + 1].as_str(), "my" | "the")
+        && cal - (prep + 2) <= 2
     {
-        // Title sits between the verb and "to my calendar"; the date follows it.
-        let title = words[1..cal - 2].join(" ");
-        let mut when_words = &words[cal + 1..];
-        if let Some((first, rest)) = when_words.split_first()
-            && matches!(first.to_ascii_lowercase().as_str(), "on" | "at" | "for")
-        {
-            when_words = rest;
+        // "add X [when] to my [work] cal[endar] [when]": the calendar phrase
+        // can sit before or after the time.
+        if cal > prep + 2 {
+            calendar_name = Some(words[prep + 2..cal].join(" "));
         }
-        let when = when_words.join(" ");
-        if when.is_empty() || parse_datetime_input(&when).is_err() {
-            return None;
-        }
-        (title, when)
+        let body: Vec<&str> = words[1..prep]
+            .iter()
+            .chain(&words[cal + 1..])
+            .copied()
+            .collect();
+        split_title_and_when(&body)?
     } else if lower.starts_with("schedule ") && !lower.starts_with("schedule a reminder") {
         split_title_and_when(&words[1..])?
     } else {
@@ -1371,9 +1488,13 @@ fn try_calendar_create_route(original: &str) -> Option<ToolCall> {
     if title.is_empty() {
         return None;
     }
+    let mut arguments = json!({ "action": "create", "title": title, "start": when });
+    if let Some(name) = calendar_name {
+        arguments["calendar"] = json!(name);
+    }
     Some(ToolCall {
         name: "calendar".to_owned(),
-        arguments: json!({ "action": "create", "title": title, "start": when }),
+        arguments,
     })
 }
 
@@ -1707,8 +1828,181 @@ fn calculator_accepts(expr: &str) -> bool {
 
 /// Converts an instant deterministic reply into a [`ToolExecution`] for uniform logging/history.
 pub fn instant_execution(reply: String) -> ToolExecution {
-    ToolExecution {
-        tool: "instant".to_owned(),
-        output: ToolOutput::Direct(reply),
+    ToolExecution::read("instant", ToolOutput::Direct(reply))
+}
+
+/// The calendar named in `text`: "my work calendar" -> "work", "the family
+/// cal" -> "family". `None` for a plain "my calendar".
+pub fn calendar_name_in(text: &str) -> Option<String> {
+    let words: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-')
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let cal = words
+        .iter()
+        .rposition(|w| matches!(w.to_ascii_lowercase().as_str(), "calendar" | "cal"))?;
+    let owner = (cal.saturating_sub(3)..cal)
+        .rev()
+        .find(|&i| matches!(words[i].to_ascii_lowercase().as_str(), "my" | "the"))?;
+    (owner + 1 < cal).then(|| words[owner + 1..cal].join(" "))
+}
+
+/// Adds the calendar the user named to an LLM- or Needle-made calendar call
+/// that left it out.
+pub fn fill_calendar_name(mut call: ToolCall, text: &str) -> ToolCall {
+    let action = call
+        .arguments
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let missing = call
+        .arguments
+        .get("calendar")
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(str::is_empty);
+    if call.name == "calendar"
+        && action == "create"
+        && missing
+        && let Some(name) = calendar_name_in(text)
+        && let Some(args) = call.arguments.as_object_mut()
+    {
+        args.insert("calendar".to_owned(), json!(name));
     }
+    call
+}
+
+/// Event words that mark a phrase as being about the calendar.
+const EVENT_WORDS: [&str; 6] = [
+    "meeting",
+    "event",
+    "appointment",
+    "call",
+    "class",
+    "session",
+];
+
+/// Splits "3pm meeting" / "tomorrow's 3pm call" into (when, rest) when the
+/// phrase starts with a time; otherwise `None`.
+fn leading_time(phrase: &str) -> Option<String> {
+    let words: Vec<&str> = phrase.split_whitespace().collect();
+    let mut day: Option<&str> = None;
+    let mut rest = &words[..];
+    if let Some((first, tail)) = rest.split_first() {
+        let first = first.trim_end_matches("'s");
+        if matches!(first, "today" | "tomorrow" | "tonight") {
+            day = Some(first);
+            rest = tail;
+        }
+    }
+    let time = rest.first()?;
+    let time_ok = crate::tools::productivity::parse_datetime_input(time).is_ok()
+        && time.chars().next().is_some_and(|c| c.is_ascii_digit())
+        || matches!(*time, "noon" | "midnight");
+    if !time_ok {
+        return None;
+    }
+    // A trailing "tomorrow" / "on friday" also names the day.
+    let tail: Vec<&str> = rest[1..].to_vec();
+    let trailing_day = tail
+        .iter()
+        .position(|w| {
+            matches!(
+                *w,
+                "tomorrow"
+                    | "today"
+                    | "monday"
+                    | "tuesday"
+                    | "wednesday"
+                    | "thursday"
+                    | "friday"
+                    | "saturday"
+                    | "sunday"
+            )
+        })
+        .map(|i| tail[i]);
+    Some(match day.or(trailing_day) {
+        Some(d) => format!("{d} at {time}"),
+        None => (*time).to_owned(),
+    })
+}
+
+/// "cancel my 3pm meeting", "delete the dentist appointment", "move piano
+/// practice to 7pm", "reschedule my 3pm call to friday at 4pm".
+fn try_calendar_change_route(original: &str) -> Option<ToolCall> {
+    let lower = original
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .to_ascii_lowercase();
+    if lower.contains("remind") || lower.contains("timer") || lower.contains("alarm") {
+        return None;
+    }
+    let (verb, rest) = lower.split_once(' ')?;
+    let rest = rest
+        .trim_start_matches("my ")
+        .trim_start_matches("the ")
+        .trim();
+    let rest = rest
+        .trim_end_matches(" from my calendar")
+        .trim_end_matches(" on my calendar")
+        .trim_end_matches(" from the calendar")
+        .trim();
+    let is_event = |phrase: &str| {
+        phrase
+            .split_whitespace()
+            .any(|w| EVENT_WORDS.contains(&w.trim_end_matches('s')))
+            || lower.contains("calendar")
+    };
+    let target = |phrase: &str| -> serde_json::Value {
+        match leading_time(phrase) {
+            Some(when) => json!({ "start": when }),
+            None => {
+                let title = phrase
+                    .split_whitespace()
+                    .filter(|w| !EVENT_WORDS.contains(w))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                json!({ "title": if title.is_empty() { phrase.to_owned() } else { title } })
+            }
+        }
+    };
+    let args = match verb {
+        "cancel" | "delete" | "remove" => {
+            if !is_event(rest) {
+                return None;
+            }
+            let mut args = target(rest);
+            args["action"] = json!("delete");
+            args
+        }
+        "move" | "reschedule" | "push" | "shift" => {
+            let rest = rest.trim_start_matches("back ").trim();
+            let (what, when) = rest.rsplit_once(" to ")?;
+            let when = when.trim();
+            let when = normalize_when(when)?;
+            // A bare "move X to 7pm" with no event word only for multi-word titles.
+            if !is_event(what)
+                && leading_time(what).is_none()
+                && what.split_whitespace().count() < 2
+            {
+                return None;
+            }
+            let mut args = target(what.trim());
+            args["action"] = json!("move");
+            args["new_start"] = json!(when);
+            args
+        }
+        _ => return None,
+    };
+    if args
+        .get("title")
+        .and_then(|t| t.as_str())
+        .is_some_and(str::is_empty)
+    {
+        return None;
+    }
+    Some(ToolCall {
+        name: "calendar".to_owned(),
+        arguments: args,
+    })
 }
