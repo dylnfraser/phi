@@ -2388,12 +2388,14 @@ pub fn resolve_time_range(
         .ok_or(after)
 }
 
-/// Texting shorthand spelled out, word by word: "what do i have tn" -> "what
-/// do i have tonight", "pls add it tmr" -> "please add it tomorrow".
+/// Texting shorthand spelled out and common typos fixed, word by word:
+/// "what do i have tn" -> "what do i have tonight", "pls add it tmr" ->
+/// "please add it tomorrow", "wendesday at 6" -> "wednesday at 6".
 ///
 /// Nouns that often name things ("mtg", "appt") are left alone, so an event
 /// added as "mtg with sam" keeps that title, and so is anything in quotes.
-/// [`schedule_lookup`] spells those out too ("any mtgs tmr").
+/// [`schedule_lookup`] spells those out too ("any mtgs tmr"). Typos are only
+/// fixed for days, months, and scheduling words (see [`correct_typo`]).
 pub fn expand_shorthand(text: &str) -> String {
     expand_words(text, false)
 }
@@ -2453,9 +2455,11 @@ fn expand_words(text: &str, nouns: bool) -> String {
             let found = MAP
                 .iter()
                 .chain(if nouns { NOUNS } else { &[] })
-                .find(|(short, _)| core.eq_ignore_ascii_case(short));
+                .find(|(short, _)| core.eq_ignore_ascii_case(short))
+                .map(|(_, long)| *long)
+                .or_else(|| correct_typo(core));
             match found {
-                Some((_, long)) => {
+                Some(long) => {
                     changed = true;
                     format!("{long}{tail}")
                 }
@@ -2468,6 +2472,145 @@ fn expand_words(text: &str, nouns: bool) -> String {
     } else {
         text.to_owned()
     }
+}
+
+/// Words worth fixing when misspelled: days, months, and scheduling words,
+/// where a typo would otherwise send a request past the instant router or the
+/// schedule check. Deliberately left out: words a letter away from common
+/// English ("march"/"match", "hours"/"tours", "remind"/"rewind").
+const TYPO_VOCAB: &[&str] = &[
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+    "mondays",
+    "tuesdays",
+    "wednesdays",
+    "thursdays",
+    "fridays",
+    "saturdays",
+    "sundays",
+    "january",
+    "february",
+    "april",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+    "today",
+    "tonight",
+    "tomorrow",
+    "yesterday",
+    "morning",
+    "afternoon",
+    "evening",
+    "weekend",
+    "minutes",
+    "seconds",
+    "reminder",
+    "reminders",
+    "calendar",
+    "calendars",
+    "schedule",
+    "meeting",
+    "meetings",
+    "appointment",
+    "appointments",
+    "upcoming",
+];
+
+/// Real words within a typo of [`TYPO_VOCAB`] that must stay as they are.
+const TYPO_KEEP: &[&str] = &[
+    "remainder",
+    "remainders",
+    "reminded",
+    "melting",
+    "meting",
+    "mending",
+    "minuted",
+    "seconded",
+    "scheduled",
+    "schedules",
+    "evenings",
+    "mornings",
+    "todays",
+    "tomorrows",
+    "weekends",
+    "meetings",
+    "minute",
+    "second",
+    "mourning",
+    "augusta",
+    "scheduler",
+    "schedulers",
+    "sundae",
+    "sundaes",
+];
+
+/// The vocabulary word `word` is a typo of, if exactly one is close enough:
+/// one edit for words of 5-7 letters, two for longer ones (a swap of two
+/// neighboring letters counts as one). Shorter words are never changed.
+pub fn correct_typo(word: &str) -> Option<&'static str> {
+    let lower = word.to_ascii_lowercase();
+    let len = lower.chars().count();
+    if len < 5 || !lower.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    if TYPO_VOCAB.contains(&lower.as_str()) || TYPO_KEEP.contains(&lower.as_str()) {
+        return None;
+    }
+    let budget = if len >= 8 { 2 } else { 1 };
+    let mut best: Option<(usize, &'static str)> = None;
+    let mut tie = false;
+    for candidate in TYPO_VOCAB {
+        // Typos rarely change the first letter, and it keeps matches tight.
+        if candidate.as_bytes()[0] != lower.as_bytes()[0] {
+            continue;
+        }
+        let d = edit_distance(&lower, candidate);
+        if d == 0 || d > budget {
+            continue;
+        }
+        match best {
+            Some((bd, _)) if d > bd => {}
+            Some((bd, _)) if d == bd => tie = true,
+            _ => {
+                best = Some((d, candidate));
+                tie = false;
+            }
+        }
+    }
+    best.filter(|_| !tie).map(|(_, word)| word)
+}
+
+/// Edit distance counting insertions, deletions, substitutions, and swaps
+/// of two neighboring letters (optimal string alignment).
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<u8> = a.bytes().collect();
+    let b: Vec<u8> = b.bytes().collect();
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            d[i][j] = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[a.len()][b.len()]
 }
 
 /// For a question about the user's schedule ("what do i have tonight", "am i

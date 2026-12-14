@@ -3903,3 +3903,56 @@ fn clock_times_are_told_apart_from_days_and_words() {
         assert!(!has_clock_time(dayonly), "{dayonly:?} has no time");
     }
 }
+
+#[test]
+fn typos_in_days_and_scheduling_words_are_fixed() {
+    use fern::tools::fast_router::{correct_typo, expand_shorthand};
+    for (typo, fixed) in [
+        ("wendesday", "wednesday"),
+        ("thrusday", "thursday"),
+        ("tomorow", "tomorrow"),
+        ("tmorrow", "tomorrow"),
+        ("tomrrow", "tomorrow"),
+        ("calender", "calendar"),
+        ("schedual", "schedule"),
+        ("apointment", "appointment"),
+        ("tonigt", "tonight"),
+        ("satruday", "saturday"),
+        ("remidner", "reminder"),
+        ("Fridya", "friday"),
+    ] {
+        assert_eq!(correct_typo(typo), Some(fixed), "{typo}");
+    }
+    // Real words stay, and short words are never touched.
+    for word in [
+        "match",
+        "mourning",
+        "scheduler",
+        "sundaes",
+        "calendars",
+        "tours",
+        "rewind",
+        "remainder",
+        "melting",
+        "times",
+        "money",
+        "monkey",
+        "evenings",
+        "mon",
+        "tue",
+        "sunny",
+        "today",
+        "meetings",
+    ] {
+        assert_eq!(correct_typo(word), None, "{word}");
+    }
+    assert_eq!(
+        expand_shorthand("what do i have on wendesday evning?"),
+        "what do i have on wednesday evening?"
+    );
+    // Not inside quotes.
+    assert_eq!(
+        expand_shorthand("add 'tomorow land' on fridya"),
+        "add 'tomorow land' on friday"
+    );
+}
