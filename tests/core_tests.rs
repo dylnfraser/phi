@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 /// Recording mock backend for testing prompt assembly, history management, and error handling.
 struct MockBackend {
     calls: Mutex<Vec<Vec<Message>>>,
+    prefills: Mutex<Vec<Vec<Message>>>,
     warmups: Mutex<Vec<String>>,
     fail_next: Mutex<bool>,
     reply: String,
@@ -38,6 +39,7 @@ impl MockBackend {
     fn new(reply: impl Into<String>) -> Self {
         Self {
             calls: Mutex::new(Vec::new()),
+            prefills: Mutex::new(Vec::new()),
             warmups: Mutex::new(Vec::new()),
             fail_next: Mutex::new(false),
             reply: reply.into(),
@@ -89,6 +91,21 @@ impl LlmBackend for MockBackend {
                 Ok(reply)
             }
         })
+    }
+
+    fn prefill<'a>(
+        &'a self,
+        messages: &'a [MessageRef<'a>],
+    ) -> BoxFuture<'a, Result<(), FernError>> {
+        let owned: Vec<Message> = messages
+            .iter()
+            .map(|m| Message {
+                role: m.role,
+                content: m.content.to_string(),
+            })
+            .collect();
+        self.prefills.lock().unwrap().push(owned);
+        Box::pin(async { Ok(()) })
     }
 
     fn warmup_prefix<'a>(&'a self, system_prompt: &'a str) -> BoxFuture<'a, Result<(), FernError>> {
@@ -255,7 +272,7 @@ async fn model_builds_kv_cache_friendly_messages_and_avoids_noise() {
     assert_eq!(msgs[1].role, Role::User);
     assert_eq!(
         msgs[1].content,
-        "[background: use only if it answers the question; never bring it up]\ntime: 2026-12-13\n\nhello"
+        "hello\n\n[background: use only if it answers the question; never bring it up]\ntime: 2026-12-13"
     );
     assert!(!msgs[1].content.contains("no tool found"));
 }
@@ -1534,7 +1551,9 @@ async fn conversational_replies_phrase_instant_answers_with_fallback() {
             "sys",
             Needle::without_engine(),
         )
-        .with_conversational_replies(conversational);
+        .with_conversational_replies(conversational)
+        // The calculator is exempt by default; opt every tool in for this test.
+        .with_conversational_tools(vec!["all".into()]);
         model.register_tool(CalculatorTool::new().with_direct_response(true));
         model
     };
@@ -1903,4 +1922,406 @@ fn settings_registry_matches_the_config() {
         schema["properties"].as_object().unwrap().len(),
         SETTINGS.len()
     );
+}
+
+#[tokio::test]
+async fn exact_results_stay_verbatim_by_default() {
+    let backend = Arc::new(MockBackend::new("12cm plus 34m is 352cm"));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    )
+    .with_conversational_replies(true);
+    model.register_tool(CalculatorTool::new().with_direct_response(true));
+    // Math isn't in the default conversational tools: exact answer, no LLM call.
+    assert_eq!(model.prompt("12cm+34m").await.unwrap(), "3412 cm");
+    assert!(backend.captured_calls().is_empty());
+    assert!(
+        !FernConfig::default()
+            .conversational_tools
+            .contains(&"calculator".to_owned())
+    );
+    assert!(
+        FernConfig::default()
+            .conversational_tools
+            .contains(&"calendar".to_owned())
+    );
+    let cfg = FernConfig::from_toml_str("conversational_tools = [\"calculator\", \"timer\"]");
+    assert_eq!(cfg.conversational_tools, vec!["calculator", "timer"]);
+}
+
+#[test]
+fn politeness_and_media_phrasings_route_instantly() {
+    use fern::tools::fast_router::strip_politeness;
+    assert_eq!(
+        strip_politeness("hey fern, can you skip this song please?"),
+        "skip this song"
+    );
+    assert_eq!(
+        strip_politeness("Could you turn it down a bit for me"),
+        "turn it down a bit"
+    );
+    assert_eq!(strip_politeness("please"), "please");
+    assert_eq!(strip_politeness("what's the weather"), "what's the weather");
+
+    let route = |q: &str| match try_fast_route(q) {
+        Some(FastRoute::ToolCalls(c)) => {
+            Some((c[0].name.clone(), c[0].arguments["action"].clone()))
+        }
+        _ => None,
+    };
+    for (q, tool, action) in [
+        ("skip this song", "media_control", "next"),
+        ("can you skip this song please", "media_control", "next"),
+        ("next one", "media_control", "next"),
+        ("pause the music", "media_control", "play_pause"),
+        ("what song is this?", "media_control", "current"),
+        ("turn it down a bit", "volume", "down"),
+        ("it's too loud", "volume", "down"),
+        ("fern, set a timer for ten minutes", "timer", "set"),
+        ("please lock my computer", "system_state", "lock_screen"),
+    ] {
+        assert_eq!(route(q), Some((tool.to_owned(), json!(action))), "{q}");
+    }
+}
+
+#[tokio::test]
+async fn needle_bound_turns_prefill_the_llm_cache_with_a_matching_prefix() {
+    let backend = Arc::new(MockBackend::new("sure"));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    );
+    model.add_dynamic(Dynamic::new("time", || "noon".to_owned()));
+
+    // Fast-routed: no prefill (instant answers stay zero-LLM).
+    model.register_tool(CalculatorTool::new().with_direct_response(true));
+    model.prompt("2 + 2").await.unwrap();
+    assert!(backend.prefills.lock().unwrap().is_empty());
+
+    // Headed for Needle: prefill system + history + the user's words.
+    model.prompt("tell me something interesting").await.unwrap();
+    let prefills = backend.prefills.lock().unwrap().clone();
+    assert_eq!(prefills.len(), 1);
+    let pre = &prefills[0];
+    assert_eq!(pre.last().unwrap().content, "tell me something interesting");
+    // The real request starts with exactly the prefilled messages' text.
+    let real = backend.captured_calls().pop().unwrap();
+    assert_eq!(pre.len(), real.len());
+    for (p, r) in pre.iter().zip(&real) {
+        assert!(
+            r.content.starts_with(&p.content),
+            "{:?} vs {:?}",
+            p.content,
+            r.content
+        );
+    }
+}
+
+#[test]
+fn audit_gaps_route_instantly() {
+    let route = |q: &str| match try_fast_route(q) {
+        Some(FastRoute::InstantReply(_)) => Some(("instant".to_owned(), json!(null))),
+        Some(FastRoute::ToolCalls(c)) => Some((c[0].name.clone(), c[0].arguments.clone())),
+        None => None,
+    };
+    let tool = |q: &str| route(q).map(|r| r.0);
+    for (q, want) in [
+        ("what's the date today", "instant"),
+        ("what's 12 times 37", "calculator"),
+        ("how many ounces in a pound", "calculator"),
+        ("square root of 144", "calculator"),
+        ("timer 5 min", "timer"),
+        ("cancel my timer", "timer"),
+        ("set an alarm for 7am", "reminders"),
+        ("how hot is it outside", "weather"),
+        ("what reminders do i have", "reminders"),
+        ("any reminders", "reminders"),
+        ("what's on my to do list", "reminders"),
+        ("add eggs to my reminders", "reminders"),
+        ("mark buy milk as done", "reminders"),
+        ("delete the reminder about milk", "reminders"),
+        ("remember that my favorite color is green", "memory"),
+        ("what do you know about me", "memory"),
+        ("forget my favorite color", "memory"),
+        ("resume the music", "media_control"),
+        ("turn the volume down a little", "volume"),
+        ("close chrome", "app_control"),
+        ("where is my resume", "file_search"),
+        ("read the error on my screen", "screen_ocr"),
+        ("who was ada lovelace", "wikipedia"),
+        ("who won the world series", "web_search"),
+    ] {
+        assert_eq!(tool(q).as_deref(), Some(want), "{q}");
+    }
+    assert_eq!(
+        route("remember that my favorite color is green").unwrap().1,
+        json!({ "action": "save", "key": "favorite_color", "value": "green" })
+    );
+    assert_eq!(
+        route("add eggs to my reminders").unwrap().1,
+        json!({ "action": "create", "title": "eggs" })
+    );
+    assert_eq!(
+        route("cancel my timer").unwrap().1,
+        json!({ "action": "cancel" })
+    );
+    // Still not a schedule/tool question.
+    assert_eq!(tool("who is this"), None);
+    assert_eq!(tool("tell me a joke"), None);
+}
+
+#[tokio::test]
+async fn timer_cancel_without_id_and_fuzzy_forget() {
+    let timer = TimerTool::new().with_os_notifications(false);
+    assert_eq!(
+        timer
+            .execute(json!({ "action": "cancel" }))
+            .await
+            .unwrap()
+            .as_str(),
+        "no active timers"
+    );
+    timer
+        .execute(json!({ "action": "set", "seconds": 600, "label": "pasta" }))
+        .await
+        .unwrap();
+    let out = timer.execute(json!({ "action": "cancel" })).await.unwrap();
+    assert!(out.as_str().contains("pasta"), "{}", out.as_str());
+    assert_eq!(timer.active_count(), 0);
+
+    let tmp = std::env::temp_dir().join(format!("fern_forget_{}.json", std::process::id()));
+    let store = MemoryStore::load(&tmp).unwrap();
+    store.set("favorite_color", "green").unwrap();
+    let tool = MemoryTool::new(store.clone());
+    let out = tool
+        .execute(json!({ "action": "delete", "key": "favorite color" }))
+        .await
+        .unwrap();
+    assert_eq!(out.as_str(), "forgot favorite color");
+    assert!(store.get("favorite_color").is_none());
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn read_only_tool_results_are_cached_and_invalidated() {
+    let weather_runs = Arc::new(AtomicUsize::new(0));
+    let w = Arc::clone(&weather_runs);
+    let weather = FnTool::new(
+        "weather",
+        ToolSchema::new("weather", "Weather", json!({ "type": "object" })),
+        move |_args: serde_json::Value| {
+            let n = w.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(ToolOutput::Context(format!("sunny #{n}")))
+        },
+    );
+    let cal_runs = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&cal_runs);
+    let calendar = FnTool::new(
+        "calendar",
+        ToolSchema::new("calendar", "Calendar", json!({ "type": "object" })),
+        move |args: serde_json::Value| {
+            c.fetch_add(1, Ordering::SeqCst);
+            if args["action"] == "explode" {
+                return Err("boom".to_owned());
+            }
+            Ok(ToolOutput::Direct(format!("ok {}", args["action"])))
+        },
+    );
+    let mut needle = Needle::without_engine();
+    needle.register_tool(weather);
+    needle.register_tool(calendar);
+    let call = |name: &str, args: serde_json::Value| ToolCall {
+        name: name.to_owned(),
+        arguments: args,
+    };
+
+    let first = needle
+        .execute_calls(vec![call("weather", json!({ "location": "nyc" }))])
+        .await
+        .unwrap();
+    let again = needle
+        .execute_calls(vec![call("weather", json!({ "location": "nyc" }))])
+        .await
+        .unwrap();
+    assert_eq!(first[0].output.as_str(), again[0].output.as_str());
+    assert_eq!(
+        weather_runs.load(Ordering::SeqCst),
+        1,
+        "second ask is served from cache"
+    );
+    needle
+        .execute_calls(vec![call("weather", json!({ "location": "boston" }))])
+        .await
+        .unwrap();
+    assert_eq!(
+        weather_runs.load(Ordering::SeqCst),
+        2,
+        "different arguments miss"
+    );
+
+    // Listing is cached until a change goes through the calendar tool.
+    let today = || call("calendar", json!({ "action": "today" }));
+    needle.execute_calls(vec![today()]).await.unwrap();
+    needle.execute_calls(vec![today()]).await.unwrap();
+    assert_eq!(cal_runs.load(Ordering::SeqCst), 1);
+    needle
+        .execute_calls(vec![call("calendar", json!({ "action": "create" }))])
+        .await
+        .unwrap();
+    needle.execute_calls(vec![today()]).await.unwrap();
+    assert_eq!(
+        cal_runs.load(Ordering::SeqCst),
+        3,
+        "create clears the calendar cache"
+    );
+    // Errors aren't cached.
+    let before = cal_runs.load(Ordering::SeqCst);
+    needle
+        .execute_calls(vec![call("calendar", json!({ "action": "explode" }))])
+        .await
+        .unwrap();
+    needle
+        .execute_calls(vec![call("calendar", json!({ "action": "explode" }))])
+        .await
+        .unwrap();
+    assert_eq!(cal_runs.load(Ordering::SeqCst), before + 2);
+
+    assert!(FernConfig::default().tool_result_cache);
+}
+
+#[test]
+fn needle_calls_are_validated_by_their_arguments() {
+    use fern::tools::needle::validate_call;
+    let call = |name: &str, args: serde_json::Value| ToolCall {
+        name: name.to_owned(),
+        arguments: args,
+    };
+    // Correct calls the confidence head scored low (0.03-0.41) are accepted.
+    assert_eq!(
+        validate_call(
+            &call(
+                "reminders",
+                json!({ "action": "create", "title": "dentist", "due": "next tuesday at 3pm" })
+            ),
+            "could you put a reminder in for the dentist next tuesday at 3pm"
+        ),
+        Some(true)
+    );
+    assert_eq!(
+        validate_call(
+            &call(
+                "app_control",
+                json!({ "action": "open", "app": "visual studio code" })
+            ),
+            "fire up visual studio code"
+        ),
+        Some(true)
+    );
+    assert_eq!(
+        validate_call(
+            &call("media_control", json!({ "action": "pause" })),
+            "hit pause on whatever's playing"
+        ),
+        Some(true)
+    );
+    // Bad calls are rejected: missing title, invented title, unparseable date,
+    // and "display" is not a request to play music.
+    assert_eq!(
+        validate_call(
+            &call(
+                "calendar",
+                json!({ "action": "create", "calendar": "dentist", "start": "14:00" })
+            ),
+            "add dentist appointment to my calendar friday at 2pm"
+        ),
+        Some(false)
+    );
+    assert_eq!(
+        validate_call(
+            &call(
+                "reminders",
+                json!({ "action": "create", "title": "World Series" })
+            ),
+            "who won the world series reminder"
+        ),
+        Some(true),
+        "grounded titles pass"
+    );
+    assert_eq!(
+        validate_call(
+            &call(
+                "reminders",
+                json!({ "action": "create", "title": "buy flowers" })
+            ),
+            "remind me about it"
+        ),
+        Some(false)
+    );
+    assert_eq!(
+        validate_call(
+            &call(
+                "calendar",
+                json!({ "action": "create", "title": "lunch", "start": "whenever" })
+            ),
+            "add lunch to my calendar"
+        ),
+        Some(false)
+    );
+    assert_eq!(
+        validate_call(
+            &call("media_control", json!({ "action": "play_pause" })),
+            "what was that last error on the display"
+        ),
+        Some(false)
+    );
+    assert_eq!(
+        validate_call(&call("my_custom_tool", json!({})), "anything"),
+        None
+    );
+}
+
+#[test]
+fn paraphrases_route_instantly() {
+    let route = |q: &str| match try_fast_route(q) {
+        Some(FastRoute::ToolCalls(c)) => Some((c[0].name.clone(), c[0].arguments.clone())),
+        _ => None,
+    };
+    let tool = |q: &str| route(q).map(|r| r.0);
+    assert_eq!(
+        route("bump the volume to 65").unwrap().1,
+        json!({ "action": "set", "level": 65 })
+    );
+    assert_eq!(
+        route("i want a timer of seven and a half minutes")
+            .unwrap()
+            .1["seconds"],
+        json!(450)
+    );
+    assert_eq!(
+        route("is there any rain coming in portland").unwrap().1,
+        json!({ "location": "portland" })
+    );
+    assert_eq!(
+        route("store that my wifi password is hunter2").unwrap().1["value"],
+        json!("hunter2")
+    );
+    for (q, want) in [
+        ("what was that last error on the display", "screen_ocr"),
+        (
+            "look into the history of the roman empire online",
+            "web_search",
+        ),
+        ("how much time is left on my timer", "timer"),
+        ("play next track on spotify", "media_control"),
+        ("put the display to sleep", "system_state"),
+        ("find my lease pdf", "file_search"),
+        ("search my files for taxes", "file_search"),
+        ("git status", "git_status"),
+        ("what branch am i on", "git_status"),
+    ] {
+        assert_eq!(tool(q).as_deref(), Some(want), "{q}");
+    }
 }
