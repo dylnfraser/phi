@@ -1,0 +1,1958 @@
+//! Terminal chat UI. The conversation is printed into the terminal's normal
+//! scrollback (so native scrolling and selection work), while a small pinned
+//! area at the bottom holds the live reply line, the input box, and a minimal
+//! status line (server state, model, tools, context window).
+//!
+//! Typing `/` opens a command menu (with subcommands and `/config set` keys),
+//! and `/config` opens a settings editor; the pinned area grows to fit them.
+//! The [`Model`] runs on a background task so the UI stays responsive while a
+//! reply streams in; Ctrl+C cancels the reply in progress.
+
+use std::{
+    io,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use ratatui::{
+    DefaultTerminal, Frame, Terminal, TerminalOptions, Viewport,
+    backend::CrosstermBackend,
+    crossterm::{
+        cursor::MoveTo,
+        event::{
+            self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent,
+            KeyEventKind, KeyModifiers,
+        },
+        execute,
+    },
+    layout::{Constraint, Layout, Position, Rect},
+    style::{Color, Style},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Borders, Paragraph, Widget},
+};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::{
+    BackendHealth, FernConfig, FernError, LlmBackend, Model, TokenUsage, TurnMetrics,
+    cli::repl::{COMMANDS, SlashCommand, apply_command, help_lines, parse_slash_command},
+    context::MemoryStore,
+    settings::{self, SETTINGS, SettingKind},
+    voice::{SentenceChunker, SttProvider, TtsEngine},
+};
+
+/// Pinned area while a reply is on its way: live line + spacer + input box (3) + status.
+const CHAT_HEIGHT: u16 = 6;
+/// Pinned area when idle: spacer + input box (3) + status. Dropping the empty
+/// live row keeps exactly one blank line between the last message and the input.
+const IDLE_HEIGHT: u16 = 5;
+/// Most command-menu rows shown at once.
+const MENU_ROWS: usize = 8;
+/// Tallest the settings editor gets.
+const EDITOR_MAX_HEIGHT: u16 = 24;
+
+/// Whether this terminal supports the inline UI (it must answer a cursor
+/// position query). Call before [`run_tui`]; fall back to the line REPL if not.
+pub fn terminal_supported() -> bool {
+    use ratatui::crossterm::{cursor, terminal};
+    if terminal::enable_raw_mode().is_err() {
+        return false;
+    }
+    let ok = cursor::position().is_ok();
+    let _ = terminal::disable_raw_mode();
+    ok
+}
+
+/// Runs the chat UI until the user quits.
+pub async fn run_tui(
+    model: Model,
+    memory: MemoryStore,
+    config: FernConfig,
+    tts: TtsEngine,
+    stt: Option<Box<dyn SttProvider>>,
+    speak: bool,
+) -> Result<(), FernError> {
+    let backend = Arc::clone(model.backend());
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (cancel_tx, cancel_rx) = mpsc::unbounded_channel();
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+
+    let worker = tokio::spawn(worker(
+        Session {
+            model,
+            memory,
+            config,
+            tts,
+            stt,
+            speak,
+        },
+        cmd_rx,
+        cancel_rx,
+        ev_tx.clone(),
+    ));
+    tokio::spawn(health_poller(backend, ev_tx.clone()));
+
+    // Initialize before starting the input thread: inline mode queries the
+    // cursor position, and the input thread shares crossterm's input lock.
+    let mut terminal = ratatui::try_init_with_options(TerminalOptions {
+        viewport: Viewport::Inline(IDLE_HEIGHT),
+    })?;
+    let input_rx = spawn_input_thread();
+    let _ = execute!(io::stdout(), EnableBracketedPaste);
+    let mut app = App::new();
+    let result = app
+        .run(&mut terminal, input_rx, ev_rx, cmd_tx, cancel_tx)
+        .await;
+    // Leave the transcript in scrollback; remove the pinned area.
+    let _ = terminal.clear();
+    let _ = execute!(io::stdout(), DisableBracketedPaste);
+    ratatui::restore();
+    worker.abort();
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Worker: owns the model; everything that can block lives here.
+// ---------------------------------------------------------------------------
+
+struct Session {
+    model: Model,
+    memory: MemoryStore,
+    config: FernConfig,
+    tts: TtsEngine,
+    stt: Option<Box<dyn SttProvider>>,
+    speak: bool,
+}
+
+enum Cmd {
+    Prompt(String),
+    Slash(SlashCommand),
+}
+
+enum Ev {
+    Delta(String),
+    TurnDone(Option<TurnMetrics>),
+    TurnCancelled,
+    TurnError(String),
+    Notice(Vec<String>),
+    Listening,
+    Heard(String),
+    Status(Box<Status>),
+    Health(BackendHealth),
+    ContextWindow(u32),
+}
+
+#[derive(Clone, Debug, Default)]
+struct Status {
+    model: String,
+    tools: usize,
+    history_msgs: usize,
+    est_tokens: usize,
+    last_usage: Option<TokenUsage>,
+    speak: bool,
+    /// Saved memory keys (for `/memory delete` completion).
+    memory_keys: Vec<String>,
+    /// Current settings (for the editor and `/config set` completion).
+    config: Option<Box<FernConfig>>,
+}
+
+fn snapshot(s: &Session) -> Box<Status> {
+    let last_usage = s.model.stats().last_turn.as_ref().and_then(|t| t.usage);
+    Box::new(Status {
+        model: s.model.backend().model_name().to_owned(),
+        tools: s.model.tool_count(),
+        history_msgs: s.model.history().len(),
+        est_tokens: s.model.estimated_history_tokens(),
+        last_usage,
+        speak: s.speak,
+        memory_keys: s.memory.entries_snapshot().into_keys().collect(),
+        config: Some(Box::new(s.config.clone())),
+    })
+}
+
+async fn worker(
+    mut s: Session,
+    mut cmds: UnboundedReceiver<Cmd>,
+    mut cancel: UnboundedReceiver<()>,
+    ev: UnboundedSender<Ev>,
+) {
+    let _ = ev.send(Ev::Status(snapshot(&s)));
+    while let Some(cmd) = cmds.recv().await {
+        match cmd {
+            Cmd::Prompt(text) => {
+                run_turn(&mut s.model, &text, &s.tts, s.speak, &mut cancel, &ev).await;
+            }
+            Cmd::Slash(SlashCommand::Speak) => {
+                s.speak = !s.speak;
+                if !s.speak {
+                    s.tts.stop();
+                }
+                let state = if s.speak { "on" } else { "off" };
+                let _ = ev.send(Ev::Notice(vec![format!("speech output: {state}")]));
+            }
+            Cmd::Slash(SlashCommand::Listen) => match &s.stt {
+                None => {
+                    let _ = ev.send(Ev::Notice(vec!["no speech-to-text configured".to_owned()]));
+                }
+                Some(stt) => {
+                    let _ = ev.send(Ev::Listening);
+                    match stt.listen_once().await {
+                        Ok(text) if text.trim().is_empty() => {
+                            let _ = ev.send(Ev::Notice(vec!["(heard nothing)".to_owned()]));
+                        }
+                        Ok(text) => {
+                            let _ = ev.send(Ev::Heard(text.clone()));
+                            run_turn(&mut s.model, &text, &s.tts, s.speak, &mut cancel, &ev).await;
+                        }
+                        Err(err) => {
+                            let _ = ev.send(Ev::TurnError(format!("stt error: {err}")));
+                        }
+                    }
+                }
+            },
+            Cmd::Slash(other) => {
+                match apply_command(&mut s.model, &s.memory, &mut s.config, &other) {
+                    Some(Ok(lines)) => {
+                        let _ = ev.send(Ev::Notice(lines));
+                    }
+                    Some(Err(err)) => {
+                        let _ = ev.send(Ev::TurnError(err.to_string()));
+                    }
+                    None => {}
+                }
+            }
+        }
+        let _ = ev.send(Ev::Status(snapshot(&s)));
+    }
+}
+
+async fn run_turn(
+    model: &mut Model,
+    text: &str,
+    tts: &TtsEngine,
+    speak: bool,
+    cancel: &mut UnboundedReceiver<()>,
+    ev: &UnboundedSender<Ev>,
+) {
+    while cancel.try_recv().is_ok() {}
+    if speak {
+        tts.stop();
+    }
+    let mut chunker = SentenceChunker::new();
+    let outcome = {
+        let tx = ev.clone();
+        let chunker = &mut chunker;
+        let turn = model.prompt_stream(text, move |delta| {
+            let _ = tx.send(Ev::Delta(delta.to_owned()));
+            if speak {
+                for sentence in chunker.push(delta) {
+                    tts.enqueue(&sentence);
+                }
+            }
+        });
+        tokio::select! {
+            result = turn => Some(result),
+            _ = cancel.recv() => None,
+        }
+    };
+    let _ = ev.send(match outcome {
+        None => {
+            tts.stop();
+            Ev::TurnCancelled
+        }
+        Some(Ok(_)) => {
+            if speak && let Some(tail) = chunker.finish() {
+                tts.enqueue(&tail);
+            }
+            Ev::TurnDone(model.stats().last_turn.clone())
+        }
+        Some(Err(err)) => Ev::TurnError(err.to_string()),
+    });
+}
+
+/// Polls server health every few seconds; fetches the context window once online.
+async fn health_poller(backend: Arc<dyn LlmBackend>, ev: UnboundedSender<Ev>) {
+    let mut last = BackendHealth::Unknown;
+    let mut have_window = false;
+    loop {
+        let health = backend.health().await;
+        if health != last {
+            last = health;
+            if ev.send(Ev::Health(health)).is_err() {
+                return;
+            }
+        }
+        if !have_window
+            && health == BackendHealth::Online
+            && let Some(n) = backend.context_window().await
+        {
+            have_window = true;
+            let _ = ev.send(Ev::ContextWindow(n));
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+/// Reads terminal events on a dedicated thread. It polls with a short timeout
+/// instead of blocking in `read`, because a blocked read holds crossterm's input
+/// lock and would starve the cursor-position queries inline mode makes.
+fn spawn_input_thread() -> UnboundedReceiver<Event> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        loop {
+            match event::poll(Duration::from_millis(50)) {
+                Ok(true) => match event::read() {
+                    Ok(event) => {
+                        if tx.send(event).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                },
+                Ok(false) => {
+                    if tx.is_closed() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    rx
+}
+
+/// Re-creates the inline viewport at `height` rows, keeping its top where it was
+/// (ratatui can't resize an inline viewport in place).
+fn resize_viewport(terminal: &mut DefaultTerminal, height: u16) -> io::Result<()> {
+    let top = terminal.get_frame().area().y;
+    terminal.clear()?;
+    execute!(io::stdout(), MoveTo(0, top))?;
+    *terminal = Terminal::with_options(
+        CrosstermBackend::new(io::stdout()),
+        TerminalOptions {
+            viewport: Viewport::Inline(height),
+        },
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Command menu.
+// ---------------------------------------------------------------------------
+
+/// One row of the `/` menu.
+#[derive(Clone, Debug, PartialEq)]
+struct MenuItem {
+    /// Input text after accepting this item.
+    insert: String,
+    label: String,
+    /// Argument hint or current value.
+    hint: String,
+    description: String,
+    /// Category and alias, shown on the right.
+    tag: String,
+    /// Enter runs it directly (no required arguments).
+    runnable: bool,
+}
+
+/// Menu entries for `input`: commands, then subcommands (`/memory s`), then
+/// setting keys (`/config set e`) or memory keys (`/memory delete c`).
+fn menu_items(input: &str, status: &Status) -> Vec<MenuItem> {
+    let Some(rest) = input.strip_prefix('/') else {
+        return Vec::new();
+    };
+    let lower = rest.to_lowercase();
+
+    // Stage 1: the command word.
+    let Some((word, args)) = lower.split_once(' ') else {
+        // Rank: name prefix, then alias prefix, then a description word (3+ chars).
+        let rank = |c: &crate::cli::repl::CommandSpec| -> Option<u8> {
+            if c.name[1..].starts_with(&lower) {
+                Some(0)
+            } else if c.alias.is_some_and(|a| a[1..].starts_with(&lower)) {
+                Some(1)
+            } else if lower.len() >= 3
+                && c.description
+                    .split(' ')
+                    .any(|w| w.starts_with(lower.as_str()))
+            {
+                Some(2)
+            } else {
+                None
+            }
+        };
+        let mut ranked: Vec<(u8, usize)> = COMMANDS
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| rank(c).map(|r| (r, i)))
+            .collect();
+        ranked.sort();
+        return ranked
+            .into_iter()
+            .map(|(_, i)| &COMMANDS[i])
+            .map(|c| MenuItem {
+                insert: if c.args.is_empty() {
+                    c.name.to_owned()
+                } else {
+                    format!("{} ", c.name)
+                },
+                label: c.name.to_owned(),
+                hint: c.args.to_owned(),
+                description: c.description.to_owned(),
+                tag: match c.alias {
+                    Some(alias) => format!("{} · {alias}", c.category),
+                    None => c.category.to_owned(),
+                },
+                runnable: c.args.is_empty() || c.args.starts_with('['),
+            })
+            .collect();
+    };
+    let Some(command) = COMMANDS
+        .iter()
+        .find(|c| c.name[1..] == *word || c.alias.is_some_and(|a| a[1..] == *word))
+    else {
+        return Vec::new();
+    };
+
+    // Stage 3: keys after `/config set`, `/memory set|delete`, `/forget`.
+    let key_prefix = match (command.name, args.split_once(' ')) {
+        ("/config", Some(("set", key))) if !key.contains(' ') => Some(("config", key)),
+        ("/memory", Some(("set" | "delete", key))) if !key.contains(' ') => Some(("memory", key)),
+        ("/forget", None) => Some(("memory", args)),
+        _ => None,
+    };
+    if let Some((kind, prefix)) = key_prefix {
+        let base = input[..input.len() - prefix.len()].to_owned();
+        if kind == "config" {
+            let Some(config) = status.config.as_deref() else {
+                return Vec::new();
+            };
+            let mut keys: Vec<&settings::SettingSpec> = SETTINGS
+                .iter()
+                .filter(|s| {
+                    s.key.starts_with(prefix) || (prefix.len() >= 2 && s.key.contains(prefix))
+                })
+                .collect();
+            // Prefix matches first ("emo" -> emoji before memory_path).
+            keys.sort_by_key(|s| !s.key.starts_with(prefix));
+            return keys
+                .into_iter()
+                .map(|s| MenuItem {
+                    insert: format!("{base}{} ", s.key),
+                    label: s.key.to_owned(),
+                    hint: config.display_value(s.key),
+                    description: s.description.to_owned(),
+                    tag: s.category.to_lowercase(),
+                    runnable: false,
+                })
+                .collect();
+        }
+        let deleting = !args.starts_with("set");
+        return status
+            .memory_keys
+            .iter()
+            .filter(|k| k.to_lowercase().starts_with(prefix))
+            .map(|k| MenuItem {
+                insert: if deleting {
+                    format!("{base}{k}")
+                } else {
+                    format!("{base}{k} ")
+                },
+                label: k.clone(),
+                hint: String::new(),
+                description: if deleting { "delete" } else { "edit" }.to_owned(),
+                tag: "memory".to_owned(),
+                runnable: deleting,
+            })
+            .collect();
+    }
+
+    // Stage 2: subcommands. Commands that work without arguments (`/config`
+    // opens the editor, `/memory` lists) are offered first, so Enter after
+    // `/config ` still runs the command rather than picking a subcommand.
+    if command.subcommands.is_empty() || args.contains(' ') {
+        return Vec::new();
+    }
+    let bare = (args.is_empty() && command.args.starts_with('[')).then(|| MenuItem {
+        insert: command.name.to_owned(),
+        label: command.name.to_owned(),
+        hint: String::new(),
+        description: command.description.to_owned(),
+        tag: command.category.to_owned(),
+        runnable: true,
+    });
+    bare.into_iter()
+        .chain(
+            command
+                .subcommands
+                .iter()
+                .filter(|s| s.name.starts_with(args) && s.name != args)
+                .map(|s| MenuItem {
+                    insert: if s.args.is_empty() {
+                        format!("{} {}", command.name, s.name)
+                    } else {
+                        format!("{} {} ", command.name, s.name)
+                    },
+                    label: format!("{} {}", command.name, s.name),
+                    hint: s.args.to_owned(),
+                    description: s.description.to_owned(),
+                    tag: command.category.to_owned(),
+                    runnable: s.args.is_empty(),
+                }),
+        )
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Settings editor.
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Editor {
+    selected: usize,
+    filter: String,
+    /// Text being typed for the selected setting.
+    editing: Option<Vec<char>>,
+    message: Option<(String, bool)>,
+}
+
+impl Editor {
+    /// Indices into [`SETTINGS`] matching the filter, best matches first
+    /// (key prefix, then key, category, description); registry order when empty.
+    fn visible(&self) -> Vec<usize> {
+        let filter = self.filter.to_lowercase();
+        if filter.is_empty() {
+            return (0..SETTINGS.len()).collect();
+        }
+        let mut scored: Vec<(u8, usize)> = SETTINGS
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let rank = if s.key.starts_with(&filter) {
+                    0
+                } else if s.key.contains(&filter) {
+                    1
+                } else if s.category.to_lowercase().contains(&filter) {
+                    2
+                } else if s.description.to_lowercase().contains(&filter) {
+                    3
+                } else {
+                    return None;
+                };
+                Some((rank, i))
+            })
+            .collect();
+        scored.sort();
+        scored.into_iter().map(|(_, i)| i).collect()
+    }
+
+    fn current(&self) -> Option<&'static settings::SettingSpec> {
+        self.visible().get(self.selected).map(|&i| &SETTINGS[i])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UI state and rendering.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Who {
+    User,
+    Fern,
+    System,
+    Error,
+}
+
+/// A reply being streamed: its full text and how many wrapped rows have
+/// already been pushed into scrollback.
+struct Reply {
+    text: String,
+    flushed: usize,
+}
+
+const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+const ACCENT: Color = Color::Green;
+const MUTED: Color = Color::DarkGray;
+const HIGHLIGHT: Color = Color::Rgb(38, 44, 40);
+/// Body text is indented under the speaker label.
+const INDENT: &str = "  ";
+
+struct App {
+    input: Vec<char>,
+    cursor: usize,
+    history: Vec<String>,
+    history_pos: Option<usize>,
+    busy: bool,
+    listening: bool,
+    turn_started: Instant,
+    frame: usize,
+    status: Status,
+    health: BackendHealth,
+    context_window: Option<u32>,
+    quit: bool,
+    /// Terminal size, for wrapping and sizing the pinned area.
+    width: u16,
+    height: u16,
+    /// Transcript lines waiting to be pushed into terminal scrollback.
+    pending: Vec<Line<'static>>,
+    reply: Option<Reply>,
+    menu_selected: usize,
+    /// Input text the menu was dismissed for (Esc); reopens when it changes.
+    menu_dismissed: Option<String>,
+    editor: Option<Editor>,
+    /// Whether anything has been printed yet (messages are separated by one
+    /// blank line placed *before* each new message, never after the last).
+    printed_any: bool,
+}
+
+impl App {
+    fn new() -> Self {
+        Self {
+            input: Vec::new(),
+            cursor: 0,
+            history: Vec::new(),
+            history_pos: None,
+            busy: false,
+            listening: false,
+            turn_started: Instant::now(),
+            frame: 0,
+            status: Status::default(),
+            health: BackendHealth::Unknown,
+            context_window: None,
+            quit: false,
+            width: 80,
+            height: 24,
+            pending: Vec::new(),
+            reply: None,
+            menu_selected: 0,
+            menu_dismissed: None,
+            editor: None,
+            printed_any: false,
+        }
+    }
+
+    async fn run(
+        &mut self,
+        terminal: &mut DefaultTerminal,
+        mut input: UnboundedReceiver<Event>,
+        mut events: UnboundedReceiver<Ev>,
+        cmds: UnboundedSender<Cmd>,
+        cancel: UnboundedSender<()>,
+    ) -> Result<(), FernError> {
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        let mut viewport_height = IDLE_HEIGHT;
+        loop {
+            let size = terminal.size()?;
+            (self.width, self.height) = (size.width, size.height);
+            self.flush_pending(terminal)?;
+            let wanted = self.viewport_height();
+            if wanted != viewport_height {
+                resize_viewport(terminal, wanted)?;
+                viewport_height = wanted;
+            }
+            terminal.draw(|f| self.draw(f))?;
+            if self.quit {
+                return Ok(());
+            }
+            tokio::select! {
+                Some(event) = input.recv() => self.on_input(event, &cmds, &cancel),
+                Some(ev) = events.recv() => self.on_event(ev),
+                _ = tick.tick() => {
+                    if self.busy {
+                        self.frame = self.frame.wrapping_add(1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rows the pinned area needs right now.
+    fn viewport_height(&self) -> u16 {
+        let cap = self.height.saturating_sub(2).max(CHAT_HEIGHT);
+        if self.editor.is_some() {
+            return EDITOR_MAX_HEIGHT.min(cap);
+        }
+        let menu = self.menu().len().min(MENU_ROWS) as u16;
+        if menu > 0 {
+            (menu + 5).min(cap)
+        } else if self.live_active() {
+            CHAT_HEIGHT
+        } else {
+            IDLE_HEIGHT
+        }
+    }
+
+    /// A reply, spinner, or listening indicator needs the live row.
+    fn live_active(&self) -> bool {
+        self.busy || self.listening || self.reply.is_some()
+    }
+
+    /// Pushes finished transcript lines above the pinned area, into scrollback.
+    fn flush_pending(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
+        let lines = std::mem::take(&mut self.pending);
+        for chunk in lines.chunks(32) {
+            let chunk = chunk.to_vec();
+            terminal.insert_before(chunk.len() as u16, |buf| {
+                Paragraph::new(chunk).render(buf.area, buf);
+            })?;
+        }
+        Ok(())
+    }
+
+    fn body_width(&self) -> usize {
+        (self.width as usize)
+            .saturating_sub(INDENT.len() + 1)
+            .max(10)
+    }
+
+    fn label(&mut self, who: Who) {
+        if self.printed_any {
+            self.pending.push(Line::default());
+        }
+        self.printed_any = true;
+        let (text, style) = match who {
+            Who::User => ("you", Style::new().fg(Color::Cyan).bold()),
+            Who::Fern => ("fern", Style::new().fg(ACCENT).bold()),
+            Who::System => ("system", Style::new().fg(MUTED).bold()),
+            Who::Error => ("error", Style::new().fg(Color::Red).bold()),
+        };
+        self.pending.push(Line::from(Span::styled(text, style)));
+    }
+
+    fn body_line(who: Who, row: String) -> Line<'static> {
+        let style = match who {
+            Who::System => Style::new().fg(Color::Gray),
+            Who::Error => Style::new().fg(Color::Red),
+            Who::User | Who::Fern => Style::new(),
+        };
+        Line::from(vec![Span::raw(INDENT), Span::styled(row, style)])
+    }
+
+    /// Appends a complete labeled message to the transcript.
+    fn block(&mut self, who: Who, text: &str) {
+        self.finish_reply(None);
+        self.label(who);
+        for row in wrap(text, self.body_width()) {
+            self.pending.push(Self::body_line(who, row));
+        }
+    }
+
+    /// Adds streamed text, pushing every completed wrapped row into scrollback
+    /// and keeping the last (still growing) row in the live line.
+    fn stream(&mut self, delta: &str) {
+        if self.reply.is_none() {
+            self.label(Who::Fern);
+            self.reply = Some(Reply {
+                text: String::new(),
+                flushed: 0,
+            });
+        }
+        let width = self.body_width();
+        let reply = self.reply.as_mut().unwrap();
+        reply.text.push_str(delta);
+        let rows = wrap(&reply.text, width);
+        let complete = rows.len().saturating_sub(1);
+        let new_rows: Vec<String> = rows[reply.flushed.min(complete)..complete].to_vec();
+        reply.flushed = complete.max(reply.flushed);
+        for row in new_rows {
+            self.pending.push(Self::body_line(Who::Fern, row));
+        }
+    }
+
+    /// Flushes the rest of the streaming reply plus its metadata footer.
+    fn finish_reply(&mut self, meta: Option<String>) {
+        let Some(reply) = self.reply.take() else {
+            return;
+        };
+        let rows = wrap(&reply.text, self.body_width());
+        for row in rows.into_iter().skip(reply.flushed) {
+            self.pending.push(Self::body_line(Who::Fern, row));
+        }
+        if let Some(meta) = meta.filter(|m| !m.is_empty()) {
+            self.pending.push(Line::from(vec![
+                Span::raw(INDENT),
+                Span::styled(meta, Style::new().fg(MUTED)),
+            ]));
+        }
+    }
+
+    /// The not-yet-flushed tail of the streaming reply.
+    fn live_row(&self) -> Option<String> {
+        let reply = self.reply.as_ref()?;
+        wrap(&reply.text, self.body_width())
+            .into_iter()
+            .nth(reply.flushed)
+            .filter(|row| !row.is_empty())
+    }
+
+    fn on_event(&mut self, ev: Ev) {
+        match ev {
+            Ev::Delta(delta) => self.stream(&delta),
+            Ev::TurnDone(metrics) => {
+                self.busy = false;
+                self.finish_reply(metrics.as_ref().map(describe_turn));
+            }
+            Ev::TurnCancelled => {
+                self.busy = false;
+                if self.reply.is_some() {
+                    self.finish_reply(Some("stopped".to_owned()));
+                } else {
+                    self.block(Who::System, "stopped");
+                }
+            }
+            Ev::TurnError(err) => {
+                self.busy = false;
+                self.listening = false;
+                match self.editor.as_mut() {
+                    Some(editor) => editor.message = Some((err, true)),
+                    None => self.block(Who::Error, &err),
+                }
+            }
+            Ev::Notice(lines) => {
+                self.busy = false;
+                self.listening = false;
+                match self.editor.as_mut() {
+                    Some(editor) => editor.message = Some((lines.join(" "), false)),
+                    None => self.block(Who::System, &lines.join("\n")),
+                }
+            }
+            Ev::Listening => self.listening = true,
+            Ev::Heard(text) => {
+                self.listening = false;
+                self.block(Who::User, &text);
+            }
+            Ev::Status(status) => self.status = *status,
+            Ev::Health(health) => self.health = health,
+            Ev::ContextWindow(n) => self.context_window = Some(n),
+        }
+    }
+
+    fn input_text(&self) -> String {
+        self.input.iter().collect()
+    }
+
+    fn set_input(&mut self, text: &str) {
+        self.input = text.chars().collect();
+        self.cursor = self.input.len();
+        self.menu_selected = 0;
+    }
+
+    /// Menu entries for the current input (empty when closed or dismissed).
+    fn menu(&self) -> Vec<MenuItem> {
+        let text = self.input_text();
+        if self.busy || self.menu_dismissed.as_deref() == Some(text.as_str()) {
+            return Vec::new();
+        }
+        menu_items(&text, &self.status)
+    }
+
+    fn submit(&mut self, cmds: &UnboundedSender<Cmd>) {
+        let text = self.input_text();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.busy {
+            self.block(
+                Who::System,
+                "still working on the last message (ctrl+c to stop it)",
+            );
+            return;
+        }
+        if self.history.last().map(String::as_str) != Some(trimmed) {
+            self.history.push(trimmed.to_owned());
+        }
+        self.history_pos = None;
+        let trimmed = trimmed.to_owned();
+        self.set_input("");
+        self.menu_dismissed = None;
+
+        match parse_slash_command(&trimmed) {
+            Some(SlashCommand::Exit) => self.quit = true,
+            Some(SlashCommand::Config) => {
+                self.editor = Some(Editor::default());
+            }
+            Some(SlashCommand::Help) => {
+                let lines: Vec<String> = help_lines()
+                    .into_iter()
+                    .chain([
+                        String::new(),
+                        "keys: enter send · alt+enter newline · ↑↓ history · tab complete"
+                            .to_owned(),
+                        "      ctrl+c stop / clear / quit · scroll with your terminal".to_owned(),
+                    ])
+                    .collect();
+                self.block(Who::System, &lines.join("\n"));
+            }
+            Some(cmd) => {
+                self.busy = true;
+                self.turn_started = Instant::now();
+                let _ = cmds.send(Cmd::Slash(cmd));
+            }
+            None => {
+                self.block(Who::User, &trimmed);
+                self.busy = true;
+                self.turn_started = Instant::now();
+                let _ = cmds.send(Cmd::Prompt(trimmed));
+            }
+        }
+    }
+
+    fn on_input(
+        &mut self,
+        event: Event,
+        cmds: &UnboundedSender<Cmd>,
+        cancel: &UnboundedSender<()>,
+    ) {
+        match event {
+            Event::Paste(text) => {
+                for c in text.chars().filter(|c| *c != '\r') {
+                    self.insert(c);
+                }
+            }
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                if self.editor.is_some() {
+                    self.on_editor_key(key, cmds);
+                } else {
+                    self.on_key(key, cmds, cancel);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_key(&mut self, key: KeyEvent, cmds: &UnboundedSender<Cmd>, cancel: &UnboundedSender<()>) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+        // The `/` menu takes the arrow, tab, enter, and esc keys while open.
+        let menu = self.menu();
+        if !menu.is_empty() {
+            let selected = self.menu_selected.min(menu.len() - 1);
+            match key.code {
+                KeyCode::Up => {
+                    self.menu_selected = selected.checked_sub(1).unwrap_or(menu.len() - 1);
+                    return;
+                }
+                KeyCode::Down => {
+                    self.menu_selected = (selected + 1) % menu.len();
+                    return;
+                }
+                KeyCode::Tab => {
+                    self.set_input(&menu[selected].insert);
+                    return;
+                }
+                KeyCode::Enter if !(alt || shift) => {
+                    let item = &menu[selected];
+                    if item.runnable {
+                        self.set_input(item.insert.trim_end());
+                        self.submit(cmds);
+                    } else {
+                        self.set_input(&item.insert);
+                    }
+                    return;
+                }
+                KeyCode::Esc => {
+                    self.menu_dismissed = Some(self.input_text());
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        match key.code {
+            KeyCode::Char('c') if ctrl => {
+                if self.busy {
+                    let _ = cancel.send(());
+                } else if !self.input.is_empty() {
+                    self.set_input("");
+                } else {
+                    self.quit = true;
+                }
+            }
+            KeyCode::Char('d') if ctrl && self.input.is_empty() => self.quit = true,
+            KeyCode::Char('u') if ctrl => {
+                self.input.drain(..self.cursor);
+                self.cursor = 0;
+            }
+            KeyCode::Char('w') if ctrl => {
+                let mut start = self.cursor;
+                while start > 0 && self.input[start - 1] == ' ' {
+                    start -= 1;
+                }
+                while start > 0 && self.input[start - 1] != ' ' {
+                    start -= 1;
+                }
+                self.input.drain(start..self.cursor);
+                self.cursor = start;
+            }
+            KeyCode::Char('a') if ctrl => self.cursor = 0,
+            KeyCode::Char('e') if ctrl => self.cursor = self.input.len(),
+            KeyCode::Char('j') if ctrl => self.insert('\n'),
+            KeyCode::Enter if alt || shift => self.insert('\n'),
+            KeyCode::Enter => self.submit(cmds),
+            KeyCode::Char(c) if !ctrl => self.insert(c),
+            KeyCode::Backspace if self.cursor > 0 => {
+                self.cursor -= 1;
+                self.input.remove(self.cursor);
+                self.menu_selected = 0;
+            }
+            KeyCode::Delete if self.cursor < self.input.len() => {
+                self.input.remove(self.cursor);
+            }
+            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.input.len()),
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.input.len(),
+            KeyCode::Esc => {
+                if self.busy {
+                    let _ = cancel.send(());
+                } else {
+                    self.set_input("");
+                }
+            }
+            KeyCode::Up if !self.history.is_empty() => {
+                let pos = self
+                    .history_pos
+                    .map_or(self.history.len() - 1, |p| p.saturating_sub(1));
+                self.history_pos = Some(pos);
+                let text = self.history[pos].clone();
+                self.set_input(&text);
+                self.menu_dismissed = Some(text);
+            }
+            KeyCode::Down => match self.history_pos {
+                Some(p) if p + 1 < self.history.len() => {
+                    self.history_pos = Some(p + 1);
+                    let text = self.history[p + 1].clone();
+                    self.set_input(&text);
+                    self.menu_dismissed = Some(text);
+                }
+                Some(_) => {
+                    self.history_pos = None;
+                    self.set_input("");
+                }
+                None => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn insert(&mut self, c: char) {
+        self.input.insert(self.cursor, c);
+        self.cursor += 1;
+        self.menu_selected = 0;
+    }
+
+    /// Keys while the settings editor is open.
+    fn on_editor_key(&mut self, key: KeyEvent, cmds: &UnboundedSender<Cmd>) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(config) = self.status.config.clone() else {
+            self.editor = None;
+            return;
+        };
+        let editor = self.editor.as_mut().expect("editor open");
+        let save = |key: &str, value: String| {
+            let _ = cmds.send(Cmd::Slash(SlashCommand::ConfigSet {
+                key: key.to_owned(),
+                value,
+            }));
+        };
+
+        // Typing a new text value.
+        if let Some(buf) = editor.editing.as_mut() {
+            match key.code {
+                KeyCode::Enter => {
+                    let value: String = buf.iter().collect();
+                    if let Some(spec) = editor.current() {
+                        save(spec.key, value);
+                    }
+                    editor.editing = None;
+                }
+                KeyCode::Esc => editor.editing = None,
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Char('u') if ctrl => buf.clear(),
+                KeyCode::Char(c) if !ctrl => buf.push(c),
+                _ => {}
+            }
+            return;
+        }
+
+        let visible = editor.visible();
+        match key.code {
+            KeyCode::Esc => {
+                if editor.filter.is_empty() {
+                    self.editor = None;
+                } else {
+                    editor.filter.clear();
+                    editor.selected = 0;
+                }
+            }
+            KeyCode::Char('c') if ctrl => self.editor = None,
+            KeyCode::Up => editor.selected = editor.selected.saturating_sub(1),
+            KeyCode::Down => {
+                editor.selected = (editor.selected + 1).min(visible.len().saturating_sub(1));
+            }
+            KeyCode::PageUp => editor.selected = editor.selected.saturating_sub(8),
+            KeyCode::PageDown => {
+                editor.selected = (editor.selected + 8).min(visible.len().saturating_sub(1));
+            }
+            KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right
+                if editor.current().is_some()
+                    && !(matches!(key.code, KeyCode::Char(' ')) && !editor.filter.is_empty()) =>
+            {
+                let spec = editor.current().unwrap();
+                let current = config.raw_value(spec.key).unwrap_or_default();
+                editor.message = None;
+                match spec.kind {
+                    SettingKind::Bool => save(spec.key, (current != "true").to_string()),
+                    SettingKind::Choice(options) => {
+                        let idx = options.iter().position(|o| *o == current).unwrap_or(0);
+                        let next = if key.code == KeyCode::Left {
+                            (idx + options.len() - 1) % options.len()
+                        } else {
+                            (idx + 1) % options.len()
+                        };
+                        save(spec.key, options[next].to_owned());
+                    }
+                    _ if matches!(key.code, KeyCode::Enter) => {
+                        editor.editing = Some(current.chars().collect());
+                    }
+                    _ => {}
+                }
+            }
+            KeyCode::Backspace => {
+                editor.filter.pop();
+                editor.selected = 0;
+            }
+            KeyCode::Char(c) if !ctrl => {
+                editor.filter.push(c);
+                editor.selected = 0;
+            }
+            _ => {}
+        }
+    }
+
+    // -- drawing (the pinned area) ----------------------------------------------
+
+    fn draw(&self, f: &mut Frame) {
+        if let Some(editor) = &self.editor {
+            self.draw_editor(f, editor);
+            return;
+        }
+        let area = f.area();
+        let menu = self.menu();
+        if menu.is_empty() && !self.live_active() {
+            let [_gap, input, status] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(3),
+                Constraint::Length(1),
+            ])
+            .areas(area);
+            self.draw_input(f, input);
+            self.draw_status(f, status);
+        } else if menu.is_empty() {
+            // A blank row keeps streaming text from touching the input box.
+            let [live, _gap, input, status] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(3),
+                Constraint::Length(1),
+            ])
+            .areas(area);
+            self.draw_live(f, live);
+            self.draw_input(f, input);
+            self.draw_status(f, status);
+        } else {
+            let [menu_area, _gap, input, status] = Layout::vertical([
+                Constraint::Min(1),
+                Constraint::Length(1),
+                Constraint::Length(3),
+                Constraint::Length(1),
+            ])
+            .areas(area);
+            self.draw_menu(f, menu_area, &menu);
+            self.draw_input(f, input);
+            self.draw_status(f, status);
+        }
+    }
+
+    /// One line above the input: the streaming reply's current row or a spinner.
+    fn draw_live(&self, f: &mut Frame, area: Rect) {
+        let line = if let Some(row) = self.live_row() {
+            Line::from(vec![Span::raw(INDENT), Span::raw(row)])
+        } else if self.busy || self.listening {
+            let label = if self.listening {
+                "listening"
+            } else {
+                "thinking"
+            };
+            let elapsed = self.turn_started.elapsed().as_secs_f32();
+            Line::from(vec![
+                Span::raw(INDENT),
+                Span::styled(SPINNER[self.frame % SPINNER.len()], Style::new().fg(ACCENT)),
+                Span::styled(format!(" {label}… {elapsed:.1}s"), Style::new().fg(MUTED)),
+            ])
+        } else {
+            Line::default()
+        };
+        f.render_widget(Paragraph::new(line), area);
+    }
+
+    /// The `/` menu: label + hint, description, and category/alias on the right.
+    fn draw_menu(&self, f: &mut Frame, area: Rect, items: &[MenuItem]) {
+        let selected = self.menu_selected.min(items.len() - 1);
+        let rows = area.height as usize;
+        let start = (selected + 1).saturating_sub(rows);
+        let label_w = items.iter().map(|i| i.label.width()).max().unwrap_or(0);
+        let hint_w = items
+            .iter()
+            .map(|i| i.hint.width())
+            .max()
+            .unwrap_or(0)
+            .min(28);
+        for (row, item) in items.iter().enumerate().skip(start).take(rows) {
+            let is_sel = row == selected;
+            let rect = Rect::new(area.x, area.y + (row - start) as u16, area.width, 1);
+            let base = if is_sel {
+                Style::new().bg(HIGHLIGHT)
+            } else {
+                Style::new()
+            };
+            let name_style = if is_sel {
+                Style::new().fg(ACCENT).bold()
+            } else {
+                Style::new()
+            };
+            let hint: String = item.hint.chars().take(28).collect();
+            let left = Line::from(vec![
+                Span::styled(if is_sel { " › " } else { "   " }, Style::new().fg(ACCENT)),
+                Span::styled(format!("{:<label_w$}", item.label), name_style),
+                Span::styled(format!("  {hint:<hint_w$}  "), Style::new().fg(MUTED)),
+                Span::styled(item.description.clone(), Style::new().fg(Color::Gray)),
+            ]);
+            let right = Line::from(Span::styled(
+                format!("{} ", item.tag),
+                Style::new().fg(MUTED),
+            ));
+            f.render_widget(Paragraph::new(left.clone()).style(base), rect);
+            if left.width() + right.width() + 2 <= rect.width as usize {
+                f.render_widget(Paragraph::new(right.right_aligned()).style(base), rect);
+            }
+        }
+    }
+
+    fn draw_input(&self, f: &mut Frame, area: Rect) {
+        let mut block = Block::new()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(MUTED));
+        if self.busy {
+            block = block.title(Span::styled(" ctrl+c to stop ", Style::new().fg(MUTED)));
+        } else if !self.menu().is_empty() {
+            block = block.title_bottom(
+                Line::from(Span::styled(
+                    " ↑↓ select · tab complete · enter run · esc close ",
+                    Style::new().fg(MUTED),
+                ))
+                .right_aligned(),
+            );
+        }
+        let inner = block.inner(area);
+        let width = inner.width.saturating_sub(2).max(1) as usize;
+
+        let text = self.input_text();
+        let rows = wrap(&text, width);
+        let (cur_row, cur_col) = cursor_position(&self.input[..self.cursor], width);
+        let line = if text.is_empty() {
+            Line::from(vec![
+                Span::styled("› ", Style::new().fg(ACCENT)),
+                Span::styled("ask fern anything · / for commands", Style::new().fg(MUTED)),
+            ])
+        } else {
+            // One visible row: the one holding the cursor.
+            let row = rows.get(cur_row).cloned().unwrap_or_default();
+            let prompt = if cur_row == 0 { "› " } else { "… " };
+            Line::from(vec![
+                Span::styled(prompt, Style::new().fg(ACCENT)),
+                Span::raw(row),
+            ])
+        };
+        if rows.len() > 1 {
+            block = block.title_bottom(
+                Line::from(Span::styled(
+                    format!(" line {}/{} ", cur_row + 1, rows.len()),
+                    Style::new().fg(MUTED),
+                ))
+                .right_aligned(),
+            );
+        }
+        f.render_widget(Paragraph::new(line).block(block), area);
+        f.set_cursor_position(Position::new(inner.x + 2 + cur_col as u16, inner.y));
+    }
+
+    fn draw_status(&self, f: &mut Frame, area: Rect) {
+        let s = &self.status;
+        let muted = Style::new().fg(MUTED);
+        let dot_color = match self.health {
+            BackendHealth::Online => Color::Green,
+            BackendHealth::Loading => Color::Yellow,
+            BackendHealth::Offline => Color::Red,
+            BackendHealth::Unknown => MUTED,
+        };
+        let mut left = vec![
+            Span::raw(" "),
+            Span::styled("●", Style::new().fg(dot_color)),
+            Span::styled(format!(" {}", short_model_name(&s.model)), muted),
+        ];
+        match self.health {
+            BackendHealth::Loading => {
+                left.push(Span::styled(" loading", Style::new().fg(Color::Yellow)));
+            }
+            BackendHealth::Offline => {
+                left.push(Span::styled(" offline", Style::new().fg(Color::Red)));
+            }
+            _ => {}
+        }
+        if s.speak {
+            left.push(Span::styled(" · speaking", muted));
+        }
+
+        let mut right = vec![Span::styled(format!("{} tools · ", s.tools), muted)];
+        right.extend(context_spans(s, self.context_window));
+        right.push(Span::raw(" "));
+
+        let left = Line::from(left);
+        let right = Line::from(right);
+        f.render_widget(Paragraph::new(left.clone()), area);
+        // Only show the right side when it fits next to the model name.
+        if left.width() + right.width() + 2 <= area.width as usize {
+            f.render_widget(Paragraph::new(right.right_aligned()), area);
+        }
+    }
+
+    /// The `/config` settings editor: grouped list, description, and key hints.
+    fn draw_editor(&self, f: &mut Frame, editor: &Editor) {
+        let area = f.area();
+        let block = Block::new()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(MUTED))
+            .title(Line::from(vec![
+                Span::styled(" settings ", Style::new().bold()),
+                Span::styled(
+                    format!("· {} ", FernConfig::file_path().display()),
+                    Style::new().fg(MUTED),
+                ),
+            ]))
+            .title_bottom(
+                Line::from(Span::styled(
+                    if editor.editing.is_some() {
+                        " enter save · esc cancel "
+                    } else {
+                        " ↑↓ move · enter toggle/edit · ←→ change · type to filter · esc close "
+                    },
+                    Style::new().fg(MUTED),
+                ))
+                .right_aligned(),
+            );
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let [filter_area, list_area, info_area] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(3),
+        ])
+        .areas(inner);
+
+        let filter = if editor.filter.is_empty() {
+            Line::from(vec![
+                Span::styled(" › ", Style::new().fg(ACCENT)),
+                Span::styled("type to filter", Style::new().fg(MUTED)),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled(" › ", Style::new().fg(ACCENT)),
+                Span::raw(editor.filter.clone()),
+            ])
+        };
+        f.render_widget(Paragraph::new(filter), filter_area);
+
+        let Some(config) = self.status.config.as_deref() else {
+            return;
+        };
+        // Build rows with category headers; remember which row holds the selection.
+        let visible = editor.visible();
+        let key_w = visible
+            .iter()
+            .map(|&i| SETTINGS[i].key.len())
+            .max()
+            .unwrap_or(0);
+        let mut rows: Vec<Line> = Vec::new();
+        let mut selected_row = 0;
+        let mut category = "";
+        for (pos, &i) in visible.iter().enumerate() {
+            let spec = &SETTINGS[i];
+            if spec.category != category {
+                category = spec.category;
+                rows.push(Line::from(Span::styled(
+                    format!(" {}", category.to_lowercase()),
+                    Style::new().fg(MUTED).bold(),
+                )));
+            }
+            let is_sel = pos == editor.selected;
+            if is_sel {
+                selected_row = rows.len();
+            }
+            let value = match (&editor.editing, is_sel) {
+                (Some(buf), true) => {
+                    let typed: String = if spec.kind == SettingKind::Secret {
+                        "•".repeat(buf.len())
+                    } else {
+                        buf.iter().collect()
+                    };
+                    Span::styled(format!("{typed}▏"), Style::new().fg(Color::White))
+                }
+                _ => {
+                    let shown = config.display_value(spec.key);
+                    let style = match (spec.kind, shown.as_str()) {
+                        (SettingKind::Bool, "true") => Style::new().fg(ACCENT),
+                        (SettingKind::Bool, _) | (_, "(unset)") => Style::new().fg(MUTED),
+                        (SettingKind::Choice(_), _) => Style::new().fg(Color::Cyan),
+                        _ => Style::new().fg(Color::Gray),
+                    };
+                    let shown = match spec.kind {
+                        SettingKind::Bool if shown == "true" => "on".to_owned(),
+                        SettingKind::Bool => "off".to_owned(),
+                        _ => shown,
+                    };
+                    Span::styled(shown, style)
+                }
+            };
+            let restart = if spec.live { "" } else { " ↻" };
+            let mut line = Line::from(vec![
+                Span::styled(if is_sel { " › " } else { "   " }, Style::new().fg(ACCENT)),
+                Span::styled(
+                    format!("{:<key_w$}  ", spec.key),
+                    if is_sel {
+                        Style::new().bold()
+                    } else {
+                        Style::new()
+                    },
+                ),
+                value,
+                Span::styled(restart, Style::new().fg(MUTED)),
+            ]);
+            if is_sel {
+                line = line.style(Style::new().bg(HIGHLIGHT));
+            }
+            rows.push(line);
+        }
+        if visible.is_empty() {
+            rows.push(Line::from(Span::styled(
+                "   no settings match",
+                Style::new().fg(MUTED),
+            )));
+        }
+        let height = list_area.height as usize;
+        let start = (selected_row + 1).saturating_sub(height);
+        let shown: Vec<Line> = rows.into_iter().skip(start).take(height).collect();
+        f.render_widget(Paragraph::new(shown), list_area);
+
+        // Description of the selected setting, or the last save result.
+        let mut info: Vec<Line> = Vec::new();
+        if let Some(spec) = editor.current() {
+            let when = if spec.live {
+                "applies immediately"
+            } else {
+                "↻ applies after restart"
+            };
+            for row in wrap(spec.description, info_area.width.saturating_sub(4) as usize)
+                .into_iter()
+                .take(2)
+            {
+                info.push(Line::from(Span::styled(
+                    format!(" {row}"),
+                    Style::new().fg(Color::Gray),
+                )));
+            }
+            let status = match &editor.message {
+                Some((msg, true)) => Span::styled(format!(" {msg}"), Style::new().fg(Color::Red)),
+                Some((msg, false)) => Span::styled(format!(" {msg}"), Style::new().fg(ACCENT)),
+                None => Span::styled(format!(" {when}"), Style::new().fg(MUTED)),
+            };
+            info.push(Line::from(status));
+        }
+        f.render_widget(Paragraph::new(info), info_area);
+    }
+}
+
+/// `ctx 412/4096`, using server-reported usage when available; turns yellow
+/// past 60% of the window and red past 85%.
+fn context_spans(s: &Status, window: Option<u32>) -> Vec<Span<'static>> {
+    let (used, approx) = match s.last_usage {
+        Some(u) if s.history_msgs > 0 => (u.total() as usize, false),
+        _ => (s.est_tokens, true),
+    };
+    let used_label = if approx && used > 0 {
+        format!("~{used}")
+    } else {
+        used.to_string()
+    };
+    let muted = Style::new().fg(MUTED);
+    match window {
+        Some(window) if window > 0 => {
+            let ratio = used as f64 / f64::from(window);
+            let style = match ratio {
+                r if r > 0.85 => Style::new().fg(Color::Red),
+                r if r > 0.6 => Style::new().fg(Color::Yellow),
+                _ => muted,
+            };
+            vec![Span::styled(format!("ctx {used_label}/{window}"), style)]
+        }
+        _ => vec![Span::styled(format!("ctx {used_label}"), muted)],
+    }
+}
+
+/// `"ggml-org/gemma-4-E2B-it-GGUF:Q8_0"` -> `"gemma-4-E2B-it · Q8_0"`.
+pub fn short_model_name(model: &str) -> String {
+    let name = model.rsplit('/').next().unwrap_or(model);
+    let (base, quant) = match name.split_once(':') {
+        Some((b, q)) => (b, Some(q)),
+        None => (name, None),
+    };
+    let base = base.trim_end_matches("-GGUF").trim_end_matches("-gguf");
+    match quant {
+        Some(q) => format!("{base} · {q}"),
+        None if base.is_empty() => "model".to_owned(),
+        None => base.to_owned(),
+    }
+}
+
+/// `"⚡ instant · calculator · 1 ms"` or `"llm · weather · 1.2 s · first token 280 ms · 412 tok"`.
+fn describe_turn(m: &TurnMetrics) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    parts.push(if m.used_llm { "llm" } else { "⚡ instant" }.to_owned());
+    if !m.tools_invoked.is_empty() {
+        parts.push(m.tools_invoked.join(", "));
+    }
+    parts.push(format_ms(m.total_ms));
+    if m.used_llm
+        && let Some(ttft) = m.llm_ttft_ms
+    {
+        parts.push(format!("first token {}", format_ms(ttft + m.tool_ms)));
+    }
+    if let Some(usage) = m.usage {
+        parts.push(format!("{} tok", usage.total()));
+    }
+    parts.join(" · ")
+}
+
+fn format_ms(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms} ms")
+    } else {
+        format!("{:.1} s", ms as f64 / 1000.0)
+    }
+}
+
+/// Wraps `text` to `width` display columns, breaking at spaces when possible
+/// and honoring explicit newlines. Always returns at least one line.
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut out = Vec::new();
+    for para in text.split('\n') {
+        let mut line = String::new();
+        let mut line_w = 0;
+        for word in para.split_inclusive(' ') {
+            let word_w = word.width();
+            if line_w + word_w.saturating_sub(usize::from(word.ends_with(' '))) > width
+                && !line.is_empty()
+            {
+                out.push(std::mem::take(&mut line).trim_end().to_owned());
+                line_w = 0;
+            }
+            if word.trim_end().width() > width {
+                // Hard-break words longer than the line.
+                for c in word.chars() {
+                    let cw = c.width().unwrap_or(0);
+                    if line_w + cw > width {
+                        out.push(std::mem::take(&mut line));
+                        line_w = 0;
+                    }
+                    line.push(c);
+                    line_w += cw;
+                }
+            } else {
+                line.push_str(word);
+                line_w += word_w;
+            }
+        }
+        out.push(line.trim_end().to_owned());
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+/// Row/column of the cursor after typing `before`, using the same rules as [`wrap`].
+fn cursor_position(before: &[char], width: usize) -> (usize, usize) {
+    let text: String = before.iter().collect();
+    let rows = wrap(&text, width);
+    let row = rows.len() - 1;
+    let mut col = rows[row].width();
+    // `wrap` trims trailing spaces; the cursor still sits after them.
+    let trailing = text.chars().rev().take_while(|c| *c == ' ').count();
+    if !text.ends_with('\n') {
+        col += trailing;
+    }
+    (row, col.min(width))
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+
+    fn screen(app: &App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buf[(x, y)].symbol().to_owned())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn transcript(app: &App) -> String {
+        app.pending
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn sample_app() -> App {
+        let mut app = App::new();
+        app.width = 120;
+        app.height = 40;
+        app.status = Status {
+            model: "ggml-org/gemma-4-E2B-it-GGUF:Q8_0".into(),
+            tools: 18,
+            history_msgs: 2,
+            est_tokens: 40,
+            last_usage: Some(TokenUsage {
+                prompt_tokens: 380,
+                completion_tokens: 32,
+            }),
+            speak: false,
+            memory_keys: vec!["city".into(), "coffee".into()],
+            config: Some(Box::new(FernConfig::default())),
+        };
+        app.health = BackendHealth::Online;
+        app.context_window = Some(4096);
+        app
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// Sends a key through the same routing as a real key press.
+    fn press(
+        app: &mut App,
+        event: KeyEvent,
+        cmds: &UnboundedSender<Cmd>,
+        cancel: &UnboundedSender<()>,
+    ) {
+        app.on_input(Event::Key(event), cmds, cancel);
+    }
+
+    #[test]
+    fn pinned_area_is_minimal() {
+        let app = sample_app();
+        assert_eq!(app.viewport_height(), IDLE_HEIGHT);
+        let text = screen(&app, 120, IDLE_HEIGHT);
+        let rows: Vec<&str> = text.lines().collect();
+        assert!(
+            rows[0].trim().is_empty(),
+            "one blank row above the input:\n{text}"
+        );
+        assert!(rows[1].contains('╭'), "{text}");
+        for expected in [
+            "ask fern anything · / for commands",
+            "● gemma-4-E2B-it · Q8_0",
+            "18 tools · ctx 412/4096",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+        }
+        for unexpected in [
+            "needle",
+            "toolsets",
+            "memories",
+            "zero-llm",
+            "fern is ready",
+        ] {
+            assert!(
+                !text.contains(unexpected),
+                "found {unexpected:?} in:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_text_has_a_gap_above_the_input() {
+        let mut app = sample_app();
+        app.busy = true;
+        app.on_event(Ev::Delta("hello there".into()));
+        let text = screen(&app, 120, CHAT_HEIGHT);
+        let rows: Vec<&str> = text.lines().collect();
+        assert!(rows[0].contains("hello there"), "{text}");
+        assert!(
+            rows[1].trim().is_empty(),
+            "spacer row must be blank:\n{text}"
+        );
+        assert!(rows[2].contains('╭'), "{text}");
+    }
+
+    #[test]
+    fn transcript_goes_to_scrollback_with_labels() {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let mut app = sample_app();
+        assert!(app.pending.is_empty(), "no startup banner");
+
+        app.set_input("12cm+34m");
+        app.submit(&cmd_tx);
+        assert!(matches!(cmd_rx.try_recv(), Ok(Cmd::Prompt(p)) if p == "12cm+34m"));
+        app.on_event(Ev::Delta("that's ".into()));
+        app.on_event(Ev::Delta("3412 cm".into()));
+        app.on_event(Ev::TurnDone(Some(TurnMetrics {
+            total_ms: 1,
+            tool_ms: 1,
+            tools_invoked: vec!["calculator".into()],
+            ..TurnMetrics::default()
+        })));
+        app.on_event(Ev::Notice(vec!["unknown or incomplete command: /x".into()]));
+
+        assert_eq!(
+            transcript(&app),
+            "you\n  12cm+34m\n\nfern\n  that's 3412 cm\n  ⚡ instant · calculator · 1 ms\n\nsystem\n  unknown or incomplete command: /x"
+        );
+    }
+
+    #[test]
+    fn finished_replies_leave_exactly_one_blank_line() {
+        let mut app = sample_app();
+        app.busy = true;
+        app.on_event(Ev::Delta("hey".into()));
+        assert_eq!(
+            app.viewport_height(),
+            CHAT_HEIGHT,
+            "live row while streaming"
+        );
+        app.on_event(Ev::TurnDone(None));
+        assert_eq!(
+            app.viewport_height(),
+            IDLE_HEIGHT,
+            "live row gone when done"
+        );
+        assert!(
+            !transcript(&app).ends_with('\n'),
+            "no trailing blank after the reply: {:?}",
+            transcript(&app)
+        );
+    }
+
+    #[test]
+    fn long_replies_stream_row_by_row() {
+        let mut app = App::new();
+        app.width = 23; // body width 20
+        app.busy = true;
+        app.on_event(Ev::Delta("one two three four ".into()));
+        assert_eq!(transcript(&app), "fern");
+        app.on_event(Ev::Delta("five six seven eight nine".into()));
+        assert_eq!(
+            transcript(&app),
+            "fern\n  one two three four\n  five six seven eight"
+        );
+        assert_eq!(app.live_row().as_deref(), Some("nine"));
+        app.on_event(Ev::TurnDone(None));
+        assert_eq!(
+            transcript(&app),
+            "fern\n  one two three four\n  five six seven eight\n  nine"
+        );
+    }
+
+    #[test]
+    fn slash_menu_lists_commands_subcommands_and_keys() {
+        let status = sample_app().status;
+        let labels = |input: &str| -> Vec<String> {
+            menu_items(input, &status)
+                .into_iter()
+                .map(|i| i.label)
+                .collect()
+        };
+        assert_eq!(labels("/").len(), COMMANDS.len());
+        // "/stats" matches through its alias "/metrics", after the name match.
+        assert_eq!(labels("/me"), vec!["/memory", "/stats"]);
+        assert_eq!(labels("/sta")[0], "/stats");
+        // Aliases and descriptions match too.
+        assert_eq!(labels("/quit"), vec!["/exit"]);
+        assert!(labels("/settings")[0] == "/config");
+        assert_eq!(labels("/memory s"), vec!["/memory set", "/memory stale"]);
+        assert_eq!(labels("/config "), vec!["/config", "/config set"]);
+        assert_eq!(labels("/memory delete c"), vec!["city", "coffee"]);
+        assert_eq!(labels("/config set emo"), vec!["emoji", "memory_path"]);
+        let emoji = &menu_items("/config set emo", &status)[0];
+        assert_eq!(emoji.hint, "mirror");
+        assert_eq!(emoji.insert, "/config set emoji ");
+        assert!(labels("/memory set city Springfield").is_empty());
+        assert!(labels("hello").is_empty());
+    }
+
+    #[test]
+    fn menu_keys_navigate_complete_and_run() {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (cancel_tx, _cancel_rx) = mpsc::unbounded_channel();
+        let mut app = sample_app();
+
+        for c in "/me".chars() {
+            app.on_key(key(KeyCode::Char(c)), &cmd_tx, &cancel_tx);
+        }
+        assert_eq!(app.viewport_height(), 2 + 5);
+        let text = screen(&app, 120, app.viewport_height());
+        assert!(
+            text.contains("/memory") && text.contains("list saved memories"),
+            "{text}"
+        );
+        assert!(text.contains("memory · /memories"), "{text}");
+        assert!(text.contains("tab complete"), "{text}");
+
+        // Tab fills the command; the menu moves on to its subcommands.
+        app.on_key(key(KeyCode::Tab), &cmd_tx, &cancel_tx);
+        assert_eq!(app.input_text(), "/memory ");
+        // The bare command comes first, then its 5 subcommands.
+        assert_eq!(app.menu().len(), 6);
+        assert_eq!(app.menu()[0].label, "/memory");
+        app.on_key(key(KeyCode::Down), &cmd_tx, &cancel_tx);
+        app.on_key(key(KeyCode::Down), &cmd_tx, &cancel_tx);
+        app.on_key(key(KeyCode::Enter), &cmd_tx, &cancel_tx);
+        // "set" needs arguments, so Enter fills instead of running.
+        assert_eq!(app.input_text(), "/memory set ");
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Runnable entries run on Enter.
+        app.set_input("/sta");
+        app.on_key(key(KeyCode::Enter), &cmd_tx, &cancel_tx);
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(Cmd::Slash(SlashCommand::Stats))
+        ));
+        app.on_event(Ev::Notice(vec!["ok".into()]));
+
+        // Esc closes the menu; arrows go back to input history.
+        app.set_input("/");
+        app.on_key(key(KeyCode::Esc), &cmd_tx, &cancel_tx);
+        assert!(app.menu().is_empty());
+        assert_eq!(app.viewport_height(), IDLE_HEIGHT);
+    }
+
+    #[test]
+    fn config_opens_an_editor_that_saves_changes() {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (cancel_tx, _cancel_rx) = mpsc::unbounded_channel();
+        let mut app = sample_app();
+        app.set_input("/config");
+        app.submit(&cmd_tx);
+        assert!(app.editor.is_some());
+        assert!(cmd_rx.try_recv().is_err(), "the editor opens locally");
+        assert_eq!(app.viewport_height(), EDITOR_MAX_HEIGHT);
+
+        let text = screen(&app, 120, app.viewport_height());
+        for expected in [
+            "settings",
+            "conversation",
+            "conversational_replies",
+            "on",
+            "emoji",
+            "mirror",
+            "↻",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+        }
+
+        // Enter toggles a bool.
+        press(&mut app, key(KeyCode::Enter), &cmd_tx, &cancel_tx);
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(Cmd::Slash(SlashCommand::ConfigSet { key, value })) if key == "conversational_replies" && value == "false"
+        ));
+        // Right cycles a choice.
+        press(&mut app, key(KeyCode::Down), &cmd_tx, &cancel_tx);
+        press(&mut app, key(KeyCode::Right), &cmd_tx, &cancel_tx);
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(Cmd::Slash(SlashCommand::ConfigSet { key, value })) if key == "emoji" && value == "never"
+        ));
+        // Typing filters; Enter edits text values inline.
+        for c in "model".chars() {
+            press(&mut app, key(KeyCode::Char(c)), &cmd_tx, &cancel_tx);
+        }
+        assert_eq!(app.editor.as_ref().unwrap().current().unwrap().key, "model");
+        press(&mut app, key(KeyCode::Enter), &cmd_tx, &cancel_tx);
+        press(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &cmd_tx,
+            &cancel_tx,
+        );
+        for c in "gemma:Q4_0".chars() {
+            press(&mut app, key(KeyCode::Char(c)), &cmd_tx, &cancel_tx);
+        }
+        press(&mut app, key(KeyCode::Enter), &cmd_tx, &cancel_tx);
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(Cmd::Slash(SlashCommand::ConfigSet { key, value })) if key == "model" && value == "gemma:Q4_0"
+        ));
+        // Results show inside the editor, not in the transcript.
+        app.on_event(Ev::Notice(vec![
+            "model = gemma:Q4_0 (restart fern to apply)".into(),
+        ]));
+        assert!(app.pending.is_empty());
+        // Esc clears the filter, then closes.
+        press(&mut app, key(KeyCode::Esc), &cmd_tx, &cancel_tx);
+        press(&mut app, key(KeyCode::Esc), &cmd_tx, &cancel_tx);
+        assert!(app.editor.is_none());
+        assert_eq!(app.viewport_height(), IDLE_HEIGHT);
+    }
+
+    #[test]
+    fn wrapping_and_names() {
+        assert_eq!(wrap("hello world", 5), vec!["hello", "world"]);
+        assert_eq!(wrap("a\nb", 10), vec!["a", "b"]);
+        assert_eq!(wrap("abcdefgh", 3), vec!["abc", "def", "gh"]);
+        assert_eq!(wrap("", 10), vec![""]);
+        assert_eq!(
+            cursor_position(&"hello ".chars().collect::<Vec<_>>(), 20),
+            (0, 6)
+        );
+        assert_eq!(
+            short_model_name("ggml-org/gemma-4-E2B-it-GGUF:Q4_0"),
+            "gemma-4-E2B-it · Q4_0"
+        );
+        assert_eq!(short_model_name("gpt-4o-mini"), "gpt-4o-mini");
+    }
+}
