@@ -19,7 +19,7 @@ use crate::{
     tools::{
         Tool, ToolOutput, ToolSchema, Undo, UndoSlot,
         fast_router::resolve_time_range,
-        productivity::{parse_datetime_input, resolve_time_near, with_day},
+        productivity::{parse_datetime_input, resolve_time_near, upcoming, with_day},
     },
 };
 
@@ -223,7 +223,11 @@ impl Tool for RemindersTool {
                     if title.is_empty() {
                         return Err("missing reminder 'title'".to_owned());
                     }
-                    let due_dt = due.as_deref().map(parse_datetime_input).transpose()?;
+                    // "at 6:30 pm" with no day: the next 6:30 PM.
+                    let due_dt = due
+                        .as_deref()
+                        .map(|raw| parse_datetime_input(raw).map(|d| upcoming(d, raw)))
+                        .transpose()?;
 
                     if native {
                         let saved = eventkit::create_reminder(NewReminder {
@@ -701,7 +705,8 @@ impl Tool for CalendarTool {
                         return Err("calendar create requires 'title'".to_owned());
                     }
                     let start_raw = start.ok_or("calendar create requires 'start' date/time")?;
-                    let start_dt = parse_datetime_input(&start_raw)?;
+                    // "6:30 pm" with no day: the next 6:30 PM.
+                    let start_dt = upcoming(parse_datetime_input(&start_raw)?, &start_raw);
 
                     if self.backend.use_native(eventkit::AVAILABLE)? {
                         let saved = eventkit::create_event(NewEvent {

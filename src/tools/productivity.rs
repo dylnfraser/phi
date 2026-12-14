@@ -430,12 +430,12 @@ fn parse_datetime_ordered(raw: &str, now: NaiveDateTime) -> Result<NaiveDateTime
                 matched_day = true;
                 idx += 1;
             }
-            "tonight" => {
+            "tonight" | "tn" | "tonite" => {
                 matched_day = true;
                 default_time = NaiveTime::from_hms_opt(20, 0, 0).unwrap();
                 idx += 1;
             }
-            "tomorrow" => {
+            "tomorrow" | "tmr" | "tmrw" | "tomorow" | "tommorow" | "tmrrw" => {
                 date += chrono::Duration::days(1);
                 matched_day = true;
                 idx += 1;
@@ -534,6 +534,92 @@ pub fn names_a_day(raw: &str) -> bool {
             .any(|p| month_day(p[0], Some(p[1]), Local::now().date_naive()).is_some())
 }
 
+/// Whether a date/time phrase includes a time of day ("3pm", "15:00",
+/// "noon", "tonight"), as opposed to only a day ("friday", "dec 20").
+pub fn has_clock_time(raw: &str) -> bool {
+    let lower = raw.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let today = Local::now().date_naive();
+    words.iter().enumerate().any(|(i, w)| {
+        let part_of_date = (i > 0 && month_day(words[i - 1], Some(w), today).is_some())
+            || month_day(w, words.get(i + 1).copied(), today).is_some()
+            || w.contains('-')
+            || w.contains('/');
+        (w.chars().next().is_some_and(|c| c.is_ascii_digit()) && !part_of_date)
+            || matches!(
+                *w,
+                "noon" | "midnight" | "morning" | "afternoon" | "evening" | "night" | "tonight"
+            )
+            || w.ends_with("am")
+            || w.ends_with("pm")
+    })
+}
+
+/// A start time the user gave without a day is the next one coming up: "6:30
+/// pm" at 9 PM means tomorrow, not earlier today.
+pub fn upcoming(when: NaiveDateTime, raw: &str) -> NaiveDateTime {
+    if names_a_day(raw) || when >= Local::now().naive_local() {
+        when
+    } else {
+        when + chrono::Duration::days(1)
+    }
+}
+
+/// Removes a day a model added that the user never said: "tomorrow at
+/// 6:30pm" -> "6:30pm" when the user only said "at 6:30 pm".
+pub fn drop_unsaid_day(value: &str, said: &str) -> String {
+    const DAYS: &[(&str, &[&str])] = &[
+        ("today", &["today", "tonight", "this"]),
+        ("tonight", &["tonight", "today", "evening"]),
+        (
+            "tomorrow",
+            &["tomorrow", "tmr", "tmrw", "tomorow", "tommorow", "tmrrw"],
+        ),
+        ("monday", &["monday", "mon"]),
+        ("tuesday", &["tuesday", "tue", "tues"]),
+        ("wednesday", &["wednesday", "wed"]),
+        ("thursday", &["thursday", "thu", "thur", "thurs"]),
+        ("friday", &["friday", "fri"]),
+        ("saturday", &["saturday", "sat"]),
+        ("sunday", &["sunday", "sun"]),
+    ];
+    let said: Vec<String> = said
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .map(str::to_owned)
+        .collect();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut dropped = false;
+    for word in value.split_whitespace() {
+        let lower = word.to_lowercase();
+        let unsaid = DAYS.iter().any(|(day, forms)| {
+            lower == *day && !forms.iter().any(|f| said.iter().any(|s| s == f))
+        });
+        if unsaid {
+            dropped = true;
+        } else {
+            kept.push(word);
+        }
+    }
+    if !dropped {
+        return value.to_owned();
+    }
+    let rest = kept.join(" ");
+    let rest = rest
+        .trim_start_matches("at ")
+        .trim_start_matches("on ")
+        .trim();
+    // Only when a time remains: never turn a date into nothing.
+    if rest.is_empty() || !has_clock_time(rest) {
+        value.to_owned()
+    } else {
+        rest.to_owned()
+    }
+}
+
 /// Joins a separately given day and time ("thursday" + "2pm" -> "thursday at
 /// 2pm"), as models sometimes split them. A time that already names a day is
 /// left alone.
@@ -552,7 +638,13 @@ pub fn resolve_time_near(raw: &str, original: NaiveDateTime) -> Result<NaiveDate
     use chrono::Timelike;
     let lower = raw.trim().to_lowercase();
     if names_a_day(raw) {
-        return parse_datetime_input(raw);
+        let when = parse_datetime_input(raw)?;
+        // "move it to today" / "friday": a new day, same time of day.
+        return Ok(if has_clock_time(raw) {
+            when
+        } else {
+            when.date().and_time(original.time())
+        });
     }
     let time = parse_datetime_input(raw)?.time();
     let explicit = lower.contains("am")

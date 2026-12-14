@@ -1551,7 +1551,11 @@ impl Tool for CalDavCalendarTool {
                         return Err("calendar create requires 'title'".to_owned());
                     }
                     let start_raw = start.ok_or("calendar create requires 'start' date/time")?;
-                    let start_dt = parse_datetime_input(&start_raw)?;
+                    // "6:30 pm" with no day: the next 6:30 PM.
+                    let start_dt = crate::tools::productivity::upcoming(
+                        parse_datetime_input(&start_raw)?,
+                        &start_raw,
+                    );
                     let collection = self.collection()?;
                     let start_utc = to_utc(start_dt)?;
                     let end_utc = start_utc + chrono::Duration::minutes(duration_minutes);
@@ -1727,7 +1731,10 @@ impl Tool for CalDavRemindersTool {
                         return Err("missing reminder 'title'".to_owned());
                     }
                     let due_utc = match &due {
-                        Some(raw) => Some(to_utc(parse_datetime_input(raw)?)?),
+                        Some(raw) => Some(to_utc(crate::tools::productivity::upcoming(
+                            parse_datetime_input(raw)?,
+                            raw,
+                        ))?),
                         None => None,
                     };
                     let collection = self.collection()?;
