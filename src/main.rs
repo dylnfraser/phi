@@ -55,11 +55,19 @@ async fn run() -> Result<(), FernError> {
     if args.first().map(String::as_str) == Some("--doctor") {
         let reachable = probe_endpoint(&config.endpoint).await;
         print!("{}", doctor_report(&config, reachable));
+        if let Some(tool) = config.to_tool_backend_config() {
+            let ok = probe_endpoint(&tool.endpoint).await == Some(true);
+            println!("  {} tool server reachable", if ok { "ok" } else { "--" });
+        }
         return Ok(());
     }
 
     let memory = MemoryStore::load(&config.memory_path)?;
     let backend = OpenAiCompatBackend::new(config.to_backend_config())?;
+    let tool_backend: Option<Arc<dyn fern::LlmBackend>> = match config.to_tool_backend_config() {
+        Some(cfg) => Some(Arc::new(OpenAiCompatBackend::new(cfg)?)),
+        None => None,
+    };
     let needle = Needle::load_with_config(&config.weights_path, config.to_needle_config())?;
 
     let mut model = Model::with_components(Arc::new(backend), SYSTEM_PROMPT, needle)
@@ -71,6 +79,7 @@ async fn run() -> Result<(), FernError> {
         .with_llm_tool_calls(config.llm_tool_calls)
         .with_tool_log(config.tool_log.then(|| config.tool_log_path()))
         .with_action_router(config.action_router)
+        .with_tool_backend(tool_backend)
         .with_emoji_policy(config.emoji);
 
     // Live context providers (TTL-cached; see `fern::context::system`).

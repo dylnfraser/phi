@@ -116,6 +116,27 @@ pub const SETTINGS: &[SettingSpec] = &[
         "Bearer token for the LLM server, if it needs one.",
     ),
     spec(
+        "tool_endpoint",
+        "Model",
+        Text,
+        false,
+        "Optional separate server for picking tools, e.g. a small fast model while `endpoint` runs a larger one. Empty: use `endpoint`.",
+    ),
+    spec(
+        "tool_model",
+        "Model",
+        Text,
+        false,
+        "Model name for the tool server (empty: same as `model`).",
+    ),
+    spec(
+        "tool_api_key",
+        "Model",
+        Secret,
+        false,
+        "Bearer token for the tool server (empty: same as `api_key`).",
+    ),
+    spec(
         "max_tokens",
         "Model",
         Number,
@@ -346,7 +367,9 @@ impl FernConfig {
             "max_history_tokens" => self.max_history_tokens.to_string(),
             "endpoint" => self.endpoint.clone(),
             "model" => self.model.clone(),
-            "api_key" | "caldav_password" => String::new(),
+            "api_key" | "caldav_password" | "tool_api_key" => String::new(),
+            "tool_endpoint" => opt(&self.tool_endpoint),
+            "tool_model" => opt(&self.tool_model),
             "max_tokens" => self.max_tokens.map(|n| n.to_string()).unwrap_or_default(),
             "loading_wait_secs" => self.loading_wait_secs.to_string(),
             "weights_path" => self.weights_path.display().to_string(),
@@ -382,6 +405,12 @@ impl FernConfig {
     /// The value of `key` for display (secrets shown as set/unset).
     pub fn display_value(&self, key: &str) -> String {
         match key {
+            "tool_api_key" => if self.tool_api_key.is_some() {
+                "(set)"
+            } else {
+                "(unset)"
+            }
+            .to_owned(),
             "api_key" => if self.api_key.is_some() {
                 "(set)"
             } else {

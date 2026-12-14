@@ -148,6 +148,14 @@ pub fn doctor_report(config: &FernConfig, llm_reachable: Option<bool>) -> String
         Some(false) => writeln!(out, "  -- not reachable (start it with `llama serve ...`)"),
         None => writeln!(out, "  -- could not parse endpoint"),
     };
+    match config.to_tool_backend_config() {
+        Some(tool) => {
+            let _ = writeln!(out, "tool server: {} (model {})", tool.endpoint, tool.model);
+        }
+        None => {
+            let _ = writeln!(out, "tool server: same as llm server");
+        }
+    }
     let _ = writeln!(
         out,
         "needle weights: {} ({})",

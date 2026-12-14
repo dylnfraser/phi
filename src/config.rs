@@ -16,6 +16,13 @@ pub struct FernConfig {
     pub endpoint: String,
     pub model: String,
     pub api_key: Option<String>,
+    /// Optional separate server for picking tools (e.g. a small, fast model
+    /// while `endpoint` serves a larger one). Defaults to `endpoint`.
+    pub tool_endpoint: Option<String>,
+    /// Model name for `tool_endpoint` (defaults to `model`).
+    pub tool_model: Option<String>,
+    /// Bearer token for `tool_endpoint` (defaults to `api_key`).
+    pub tool_api_key: Option<String>,
     pub weights_path: PathBuf,
     pub memory_path: PathBuf,
     pub connect_timeout_secs: u64,
@@ -91,6 +98,9 @@ impl Default for FernConfig {
             endpoint: "http://localhost:9931/v1/chat/completions".to_owned(),
             model: "ggml-org/gemma-4-E2B-it-GGUF:Q8_0".to_owned(),
             api_key: None,
+            tool_endpoint: None,
+            tool_model: None,
+            tool_api_key: None,
             weights_path: default_weights_path(),
             memory_path: base_dir.join("memory.json"),
             connect_timeout_secs: 5,
@@ -272,6 +282,9 @@ impl FernConfig {
             "endpoint" => self.endpoint = val,
             "model" => self.model = val,
             "api_key" => self.api_key = (!val.is_empty()).then_some(val),
+            "tool_endpoint" => self.tool_endpoint = (!val.is_empty()).then_some(val),
+            "tool_model" => self.tool_model = (!val.is_empty()).then_some(val),
+            "tool_api_key" => self.tool_api_key = (!val.is_empty()).then_some(val),
             "weights_path" => self.weights_path = PathBuf::from(val),
             "memory_path" => self.memory_path = PathBuf::from(val),
             "connect_timeout_secs" => {
@@ -459,6 +472,15 @@ impl FernConfig {
         if let Ok(v) = env::var("FERN_API_KEY") {
             self.api_key = (!v.trim().is_empty()).then_some(v);
         }
+        if let Ok(v) = env::var("FERN_TOOL_ENDPOINT") {
+            self.tool_endpoint = (!v.trim().is_empty()).then_some(v);
+        }
+        if let Ok(v) = env::var("FERN_TOOL_MODEL") {
+            self.tool_model = (!v.trim().is_empty()).then_some(v);
+        }
+        if let Ok(v) = env::var("FERN_TOOL_API_KEY") {
+            self.tool_api_key = (!v.trim().is_empty()).then_some(v);
+        }
         if let Ok(v) = env::var("FERN_WEIGHTS")
             && !v.trim().is_empty()
         {
@@ -591,6 +613,27 @@ impl FernConfig {
             cfg = cfg.with_api_key(key);
         }
         cfg
+    }
+
+    /// The separate tool-picking server, when `tool_endpoint` is set. Shares
+    /// timeouts and options with the main server.
+    pub fn to_tool_backend_config(&self) -> Option<BackendConfig> {
+        let endpoint = self.tool_endpoint.as_deref()?.trim();
+        if endpoint.is_empty() || endpoint == self.endpoint {
+            return None;
+        }
+        let mut cfg = BackendConfig::local(self.tool_model.as_deref().unwrap_or(&self.model))
+            .with_endpoint(endpoint)
+            .with_timeouts(
+                Duration::from_secs(self.connect_timeout_secs),
+                Duration::from_secs(self.request_timeout_secs),
+            )
+            .with_loading_wait(Duration::from_secs(self.loading_wait_secs))
+            .with_cache_prompt(self.cache_prompt);
+        if let Some(key) = self.tool_api_key.as_ref().or(self.api_key.as_ref()) {
+            cfg = cfg.with_api_key(key);
+        }
+        Some(cfg)
     }
 
     /// Converts Needle settings into a [`NeedleConfig`].
