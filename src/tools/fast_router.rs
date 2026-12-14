@@ -1,3 +1,4 @@
+use crate::tools::productivity::parse_datetime_input;
 use chrono::Local;
 use serde_json::json;
 
@@ -102,8 +103,18 @@ fn route_single_clause(query: &str) -> Option<FastRoute> {
         return Some(FastRoute::ToolCalls(vec![call]));
     }
 
+    // 6a. Calendar event creation with a parseable date.
+    if let Some(call) = try_calendar_create_route(query.trim()) {
+        return Some(FastRoute::ToolCalls(vec![call]));
+    }
+
     // 6. Calendar queries.
     if let Some(call) = try_calendar_route(&norm) {
+        return Some(FastRoute::ToolCalls(vec![call]));
+    }
+
+    // 6b. Notes quick capture.
+    if let Some(call) = try_notes_route(query.trim(), &norm) {
         return Some(FastRoute::ToolCalls(vec![call]));
     }
 
@@ -124,6 +135,11 @@ fn route_single_clause(query: &str) -> Option<FastRoute> {
 
     // 10. Local file search (Spotlight, locate, Windows Search).
     if let Some(call) = try_file_search_route(query.trim(), &norm) {
+        return Some(FastRoute::ToolCalls(vec![call]));
+    }
+
+    // 10b. Explicit web / Wikipedia lookups.
+    if let Some(call) = try_lookup_route(query.trim(), &norm) {
         return Some(FastRoute::ToolCalls(vec![call]));
     }
 
@@ -175,6 +191,32 @@ fn try_volume_route(norm: &str) -> Option<ToolCall> {
             return Some(ToolCall {
                 name: "volume".to_owned(),
                 arguments: json!({ "action": "unmute" }),
+            });
+        }
+        "volume up"
+        | "turn it up"
+        | "turn the volume up"
+        | "turn up the volume"
+        | "louder"
+        | "raise the volume"
+        | "increase volume"
+        | "increase the volume" => {
+            return Some(ToolCall {
+                name: "volume".to_owned(),
+                arguments: json!({ "action": "up" }),
+            });
+        }
+        "volume down"
+        | "turn it down"
+        | "turn the volume down"
+        | "turn down the volume"
+        | "quieter"
+        | "lower the volume"
+        | "decrease volume"
+        | "decrease the volume" => {
+            return Some(ToolCall {
+                name: "volume".to_owned(),
+                arguments: json!({ "action": "down" }),
             });
         }
         "volume" | "what's the volume" | "whats the volume" | "what is the volume"
@@ -297,6 +339,34 @@ fn try_timer_route(norm: &str) -> Option<ToolCall> {
         }
     }
 
+    // "set a 10 minute timer", "start a five minute timer for tea".
+    for prefix in [
+        "set a ",
+        "set an ",
+        "start a ",
+        "start an ",
+        "a ",
+        "an ",
+        "",
+    ] {
+        if let Some(rest) = norm.strip_prefix(prefix)
+            && let Some((duration, label)) = rest
+                .split_once(" timer")
+                .or_else(|| rest.strip_suffix(" timer").map(|d| (d, "")))
+            && let Some((secs, _)) = parse_timer_duration_and_label(duration)
+        {
+            let label = label.trim().trim_start_matches("for ").trim();
+            return Some(ToolCall {
+                name: "timer".to_owned(),
+                arguments: json!({
+                    "action": "set",
+                    "seconds": secs,
+                    "label": if label.is_empty() { "timer" } else { label },
+                }),
+            });
+        }
+    }
+
     for prefix in [
         "set a timer for ",
         "set timer for ",
@@ -321,7 +391,53 @@ fn try_timer_route(norm: &str) -> Option<ToolCall> {
     None
 }
 
+/// Parses `"10"`, `"ten"`, `"twenty-five"`, `"a"`/`"an"` (= 1) into a number.
+fn parse_number_word(token: &str) -> Option<u64> {
+    if let Ok(n) = token.parse::<u64>() {
+        return Some(n);
+    }
+    let unit = |w: &str| -> Option<u64> {
+        Some(match w {
+            "a" | "an" | "one" => 1,
+            "two" => 2,
+            "three" => 3,
+            "four" => 4,
+            "five" => 5,
+            "six" => 6,
+            "seven" => 7,
+            "eight" => 8,
+            "nine" => 9,
+            "ten" => 10,
+            "eleven" => 11,
+            "twelve" => 12,
+            "thirteen" => 13,
+            "fourteen" => 14,
+            "fifteen" => 15,
+            "sixteen" => 16,
+            "seventeen" => 17,
+            "eighteen" => 18,
+            "nineteen" => 19,
+            "twenty" => 20,
+            "thirty" => 30,
+            "forty" => 40,
+            "fifty" => 50,
+            "sixty" => 60,
+            "ninety" => 90,
+            _ => return None,
+        })
+    };
+    match token.split_once('-') {
+        Some((tens, ones)) => Some(unit(tens)? + unit(ones)?),
+        None => unit(token),
+    }
+}
+
 fn parse_timer_duration_and_label(input: &str) -> Option<(u64, String)> {
+    // "half an hour" / "half a minute".
+    let input =
+        input
+            .replacen("half an hour", "30 minutes", 1)
+            .replacen("half a minute", "30 seconds", 1);
     let tokens: Vec<&str> = input.split_whitespace().collect();
     if tokens.len() < 2 {
         return None;
@@ -330,7 +446,7 @@ fn parse_timer_duration_and_label(input: &str) -> Option<(u64, String)> {
     let mut total_secs = 0u64;
     let mut i = 0;
     while i + 1 < tokens.len() {
-        let Ok(n) = tokens[i].parse::<u64>() else {
+        let Some(n) = parse_number_word(tokens[i]) else {
             break;
         };
         let mult = match tokens[i + 1].trim_end_matches([',', '.']) {
@@ -402,6 +518,28 @@ fn try_weather_route(original: &str, norm: &str) -> Option<ToolCall> {
         return Some(weather(""));
     }
 
+    // "is it going to rain", "will it be cold this weekend", "do I need an umbrella".
+    const CONDITIONS: [&str; 12] = [
+        "rain", "snow", "cold", "hot", "warm", "sunny", "windy", "storm", "umbrella", "jacket",
+        "freezing", "humid",
+    ];
+    const ASKS: [&str; 7] = [
+        "is it going to",
+        "will it",
+        "is it",
+        "should i",
+        "do i need",
+        "will i need",
+        "how cold",
+    ];
+    if ASKS.iter().any(|a| norm.starts_with(a))
+        && CONDITIONS
+            .iter()
+            .any(|c| norm.split_whitespace().any(|w| w.starts_with(c)))
+    {
+        return Some(weather(""));
+    }
+
     // Lowercasing is ASCII-only, so byte offsets match the original string.
     let original = original.trim().trim_end_matches(['?', '!', '.']);
     for prefix in [
@@ -435,38 +573,102 @@ fn try_weather_route(original: &str, norm: &str) -> Option<ToolCall> {
 }
 
 fn try_calendar_route(norm: &str) -> Option<ToolCall> {
-    match norm {
-        "what's on my calendar today"
-        | "whats on my calendar today"
-        | "what is on my calendar today"
-        | "calendar today"
-        | "my schedule today"
-        | "today's schedule"
-        | "todays schedule"
-        | "what's my schedule today" => Some(ToolCall {
-            name: "calendar".to_owned(),
-            arguments: json!({ "action": "today" }),
-        }),
-        "what's on my calendar tomorrow"
-        | "whats on my calendar tomorrow"
-        | "what is on my calendar tomorrow"
-        | "calendar tomorrow"
-        | "my schedule tomorrow"
-        | "tomorrow's schedule"
-        | "tomorrows schedule" => Some(ToolCall {
-            name: "calendar".to_owned(),
-            arguments: json!({ "action": "tomorrow" }),
-        }),
-        "upcoming events"
-        | "upcoming calendar"
-        | "what's on my calendar this week"
-        | "whats on my calendar this week"
-        | "my schedule this week" => Some(ToolCall {
-            name: "calendar".to_owned(),
-            arguments: json!({ "action": "upcoming", "days": 7 }),
-        }),
-        _ => None,
+    const NOUNS: [&str; 9] = [
+        "calendar",
+        "schedule",
+        "meeting",
+        "event",
+        "appointment",
+        "agenda",
+        "plans",
+        "busy",
+        "free",
+    ];
+    const QUESTION_STARTS: [&str; 15] = [
+        "what",
+        "what's",
+        "whats",
+        "do i have",
+        "have i got",
+        "any ",
+        "show",
+        "list",
+        "my ",
+        "am i",
+        "calendar",
+        "schedule",
+        "upcoming",
+        "today's",
+        "tomorrow's",
+    ];
+    // Creating, moving, or cancelling events needs the full tool (dates, titles).
+    const CHANGES: [&str; 8] = [
+        "add ",
+        "create ",
+        "book ",
+        "schedule a",
+        "cancel ",
+        "delete ",
+        "remove ",
+        "move ",
+    ];
+    let mentions_calendar = NOUNS.iter().any(|n| norm.contains(n));
+    let is_question = QUESTION_STARTS.iter().any(|q| norm.starts_with(q))
+        || norm.starts_with("upcoming")
+        || norm.ends_with("schedule");
+    if !mentions_calendar || !is_question || CHANGES.iter().any(|c| norm.starts_with(c)) {
+        return None;
     }
+    // "free"/"busy" only count as calendar words in "am i free/busy ...".
+    if !norm.starts_with("am i") && !NOUNS[..7].iter().any(|n| norm.contains(n)) {
+        return None;
+    }
+    let arguments = if norm.contains("tomorrow") {
+        json!({ "action": "tomorrow" })
+    } else if norm.contains("week") || norm.contains("upcoming") || norm.contains("next few days") {
+        json!({ "action": "upcoming", "days": 7 })
+    } else {
+        json!({ "action": "today" })
+    };
+    Some(ToolCall {
+        name: "calendar".to_owned(),
+        arguments,
+    })
+}
+
+/// "make a note that ...", "note: ...", "jot down ..." -> Notes.
+fn try_notes_route(original: &str, norm: &str) -> Option<ToolCall> {
+    let original = original.trim().trim_end_matches(['.', '!']);
+    for prefix in [
+        "make a note that ",
+        "make a note to ",
+        "make a note: ",
+        "make a note ",
+        "take a note that ",
+        "take a note: ",
+        "take a note ",
+        "note that ",
+        "note: ",
+        "jot down ",
+        "write down ",
+    ] {
+        if norm.starts_with(prefix) && original.len() > prefix.len() {
+            let body = original[prefix.len()..].trim();
+            if body.is_empty() {
+                return None;
+            }
+            let title: String = body
+                .split_whitespace()
+                .take(6)
+                .collect::<Vec<_>>()
+                .join(" ");
+            return Some(ToolCall {
+                name: "notes".to_owned(),
+                arguments: json!({ "title": title, "body": body }),
+            });
+        }
+    }
+    None
 }
 
 fn try_reminders_route(original: &str, norm: &str) -> Option<ToolCall> {
@@ -533,7 +735,99 @@ fn try_reminders_route(original: &str, norm: &str) -> Option<ToolCall> {
         }
     }
 
+    // "remind me tomorrow morning to water the plants" (time before the task).
+    if lower_orig.starts_with("remind me ")
+        && let Some(idx) = lower_orig.find(" to ")
+    {
+        let when = original["remind me ".len()..idx].trim();
+        let title = original[idx + 4..].trim().trim_end_matches(['.', '!']);
+        if !when.is_empty() && !title.is_empty() && parse_datetime_input(when).is_ok() {
+            return Some(ToolCall {
+                name: "reminders".to_owned(),
+                arguments: json!({ "action": "create", "title": title, "due": when }),
+            });
+        }
+    }
+
     None
+}
+
+/// Splits `"dentist appointment friday at 2pm"` into a title and the longest
+/// trailing phrase that parses as a date/time (leading "on"/"at"/"for" dropped).
+fn split_title_and_when(words: &[&str]) -> Option<(String, String)> {
+    (1..words.len()).find_map(|i| {
+        // The title must keep at least one real word ("schedule for tomorrow" has none).
+        let title_words: Vec<&str> = words[..i]
+            .iter()
+            .copied()
+            .filter(|w| {
+                !matches!(
+                    w.to_ascii_lowercase().as_str(),
+                    "on" | "at" | "for" | "my" | "a" | "an" | "the"
+                )
+            })
+            .collect();
+        if title_words.is_empty() {
+            return None;
+        }
+        let mut when = &words[i..];
+        while let Some((first, rest)) = when.split_first()
+            && matches!(first.to_ascii_lowercase().as_str(), "on" | "at" | "for")
+            && !rest.is_empty()
+        {
+            when = rest;
+        }
+        let when = when.join(" ");
+        parse_datetime_input(&when)
+            .is_ok()
+            .then(|| (words[..i].join(" "), when))
+    })
+}
+
+/// "add dentist to my calendar friday at 2pm", "put lunch with Sam on my
+/// calendar tomorrow at noon", "schedule standup monday at 9am".
+fn try_calendar_create_route(original: &str) -> Option<ToolCall> {
+    let original = original.trim().trim_end_matches(['.', '!']);
+    let lower = original.to_ascii_lowercase();
+    let words: Vec<&str> = original.split_whitespace().collect();
+    let lower_words: Vec<String> = words.iter().map(|w| w.to_ascii_lowercase()).collect();
+
+    let (title, when) = if let Some(cal) = lower_words.iter().position(|w| w == "calendar")
+        && matches!(lower_words.first().map(String::as_str), Some("add" | "put"))
+        && cal >= 3
+        && matches!(lower_words[cal - 2].as_str(), "to" | "on" | "in")
+        && matches!(lower_words[cal - 1].as_str(), "my" | "the")
+    {
+        // Title sits between the verb and "to my calendar"; the date follows it.
+        let title = words[1..cal - 2].join(" ");
+        let mut when_words = &words[cal + 1..];
+        if let Some((first, rest)) = when_words.split_first()
+            && matches!(first.to_ascii_lowercase().as_str(), "on" | "at" | "for")
+        {
+            when_words = rest;
+        }
+        let when = when_words.join(" ");
+        if when.is_empty() || parse_datetime_input(&when).is_err() {
+            return None;
+        }
+        (title, when)
+    } else if lower.starts_with("schedule ") && !lower.starts_with("schedule a reminder") {
+        split_title_and_when(&words[1..])?
+    } else {
+        return None;
+    };
+
+    let title = title
+        .trim_start_matches("a ")
+        .trim_start_matches("an ")
+        .trim();
+    if title.is_empty() {
+        return None;
+    }
+    Some(ToolCall {
+        name: "calendar".to_owned(),
+        arguments: json!({ "action": "create", "title": title, "start": when }),
+    })
 }
 
 fn split_reminder_title_and_due(body: &str) -> (String, Option<String>) {
@@ -654,6 +948,77 @@ fn try_file_search_route(original: &str, _norm: &str) -> Option<ToolCall> {
                     arguments: json!({ "query": query }),
                 });
             }
+        }
+    }
+    None
+}
+
+fn try_lookup_route(original: &str, norm: &str) -> Option<ToolCall> {
+    let call = |name: &str, key: &str, value: &str| ToolCall {
+        name: name.to_owned(),
+        arguments: json!({ key: value }),
+    };
+    if matches!(
+        norm,
+        "news"
+            | "the news"
+            | "what's in the news"
+            | "whats in the news"
+            | "what's in the news today"
+            | "whats in the news today"
+            | "what's the news"
+            | "whats the news"
+            | "latest news"
+            | "top news"
+            | "headlines"
+            | "today's headlines"
+            | "todays headlines"
+    ) {
+        return Some(call("web_search", "query", "top news today"));
+    }
+
+    // Lowercasing is ASCII-only, so byte offsets match the original string.
+    let original = original.trim().trim_end_matches(['?', '!', '.']);
+    let rest_after = |prefix: &str| {
+        (norm.starts_with(prefix) && original.len() > prefix.len())
+            .then(|| original[prefix.len()..].trim())
+            .filter(|r| !r.is_empty())
+    };
+
+    for suffix in [" on wikipedia", " in wikipedia"] {
+        if let Some(topic) = norm.strip_suffix(suffix).and_then(|n| {
+            ["look up ", "search ", "search for ", "find "]
+                .iter()
+                .find_map(|p| {
+                    n.strip_prefix(p)
+                        .map(|t| original[p.len()..t.len() + p.len()].trim())
+                })
+        }) && !topic.is_empty()
+        {
+            return Some(call("wikipedia", "topic", topic));
+        }
+    }
+    for prefix in ["wikipedia ", "wiki "] {
+        if let Some(topic) = rest_after(prefix) {
+            return Some(call("wikipedia", "topic", topic));
+        }
+    }
+    for prefix in [
+        "search the web for ",
+        "search the internet for ",
+        "search online for ",
+        "search web for ",
+        "web search ",
+        "google ",
+        "search for ",
+        "look up ",
+    ] {
+        if let Some(query) = rest_after(prefix) {
+            let query = query
+                .trim_end_matches(" online")
+                .trim_end_matches(" on the web")
+                .trim();
+            return Some(call("web_search", "query", query));
         }
     }
     None
