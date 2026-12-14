@@ -19,7 +19,8 @@ pub enum FastRoute {
 /// Running this before Needle and the main LLM saves battery, cuts latency to
 /// <1ms, and guarantees 100% precision on exact commands.
 pub fn try_fast_route(query: &str) -> Option<FastRoute> {
-    let trimmed = query.trim();
+    let expanded = expand_shorthand(query);
+    let trimmed = expanded.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -2023,9 +2024,25 @@ fn try_calendar_change_route(original: &str) -> Option<ToolCall> {
             {
                 return None;
             }
+            // "move the piano practice from tomorrow to today": "from
+            // tomorrow" says where it is now, not part of its title.
+            let (what, from) = match what.rsplit_once(" from ") {
+                Some((title, from))
+                    if crate::tools::productivity::parse_datetime_input(from.trim()).is_ok() =>
+                {
+                    (title, Some(from.trim()))
+                }
+                _ => (what, None),
+            };
             let mut args = target(what.trim());
             args["action"] = json!("move");
             args["new_start"] = json!(when);
+            if let Some(from) = from
+                && args.get("start").is_none()
+                && crate::tools::productivity::has_clock_time(from)
+            {
+                args["start"] = json!(from);
+            }
             args
         }
         _ => return None,
@@ -2369,4 +2386,132 @@ pub fn resolve_time_range(
                 .map(|end| (start, end))
         })
         .ok_or(after)
+}
+
+/// Texting shorthand spelled out, word by word: "what do i have tn" -> "what
+/// do i have tonight", "mtg tmr" -> "meeting tomorrow".
+pub fn expand_shorthand(text: &str) -> String {
+    const MAP: &[(&str, &str)] = &[
+        ("tn", "tonight"),
+        ("tonite", "tonight"),
+        ("2nite", "tonight"),
+        ("tmr", "tomorrow"),
+        ("tmrw", "tomorrow"),
+        ("tmrrw", "tomorrow"),
+        ("tmw", "tomorrow"),
+        ("2moro", "tomorrow"),
+        ("2mrw", "tomorrow"),
+        ("tomoro", "tomorrow"),
+        ("tomorow", "tomorrow"),
+        ("tommorow", "tomorrow"),
+        ("tommorrow", "tomorrow"),
+        ("tdy", "today"),
+        ("2day", "today"),
+        ("wk", "week"),
+        ("wknd", "weekend"),
+        ("mtg", "meeting"),
+        ("mtgs", "meetings"),
+        ("appt", "appointment"),
+        ("appts", "appointments"),
+        ("rn", "right now"),
+        ("pls", "please"),
+        ("plz", "please"),
+        ("ur", "your"),
+        ("u", "you"),
+        ("w/", "with"),
+    ];
+    let mut changed = false;
+    let words: Vec<String> = text
+        .split(' ')
+        .map(|word| {
+            let core = word.trim_end_matches(['?', '!', '.', ',']);
+            let tail = &word[core.len()..];
+            match MAP
+                .iter()
+                .find(|(short, _)| core.eq_ignore_ascii_case(short))
+            {
+                Some((_, long)) => {
+                    changed = true;
+                    format!("{long}{tail}")
+                }
+                None => word.to_owned(),
+            }
+        })
+        .collect();
+    if changed {
+        words.join(" ")
+    } else {
+        text.to_owned()
+    }
+}
+
+/// For a question about the user's schedule ("what do i have tonight", "am i
+/// free friday", "any meetings tomorrow?"), the calendar read that answers it.
+/// Used when nothing else looked at the calendar, so the reply can't be made
+/// up from the conversation.
+pub fn schedule_lookup(query: &str) -> Option<ToolCall> {
+    let norm = expand_shorthand(query)
+        .to_lowercase()
+        .trim()
+        .trim_end_matches(['?', '!', '.'])
+        .to_owned();
+    const ASKS: &[&str] = &[
+        "what do i have",
+        "what have i got",
+        "do i have",
+        "have i got",
+        "am i free",
+        "am i busy",
+        "anything on",
+        "anything going on",
+        "what's on",
+        "whats on",
+        "what is on",
+        "what's happening",
+        "whats happening",
+        "what's my schedule",
+        "whats my schedule",
+        "my schedule",
+        "my calendar",
+        "any meetings",
+        "any appointments",
+        "any plans",
+        "what are my plans",
+        "when is my",
+        "when's my",
+        "whens my",
+    ];
+    // Asking to change the calendar isn't a question about it.
+    const CHANGES: &[&str] = &[
+        "add",
+        "create",
+        "move",
+        "cancel",
+        "delete",
+        "remove",
+        "put",
+        "book",
+        "rename",
+        "reschedule",
+        "set",
+        "change",
+        "update",
+        "push",
+    ];
+    let changes = norm
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| CHANGES.contains(&w))
+        || norm.starts_with("schedule ");
+    if changes || !ASKS.iter().any(|a| norm.contains(a)) {
+        return None;
+    }
+    let arguments = if let Some(day) = named_day(&norm) {
+        json!({ "action": "day", "date": day })
+    } else {
+        calendar_span(&norm).unwrap_or_else(|| json!({ "action": "upcoming", "days": 2 }))
+    };
+    Some(ToolCall {
+        name: "calendar".to_owned(),
+        arguments,
+    })
 }
