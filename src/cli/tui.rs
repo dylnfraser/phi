@@ -37,7 +37,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::{
     BackendHealth, FernConfig, FernError, LlmBackend, Model, TokenUsage, TurnMetrics,
     cli::{
-        repl::{COMMANDS, SlashCommand, apply_command, parse_slash_command},
+        repl::{COMMANDS, SlashCommand, activity_label, apply_command, parse_slash_command},
         theme::{self, accent, accent_alt, dim, error, muted, subtle, surface, text, warn},
     },
     context::MemoryStore,
@@ -2424,61 +2424,6 @@ fn hyperlink_cells(buf: &mut ratatui::buffer::Buffer, y: u16, links: &[Link]) {
             cell.set_symbol(&symbol);
             cell.set_diff_option(CellDiffOption::ForcedWidth(one));
         }
-    }
-}
-
-/// What to show while `call` runs: "checking your calendar", "searching the web".
-fn activity_label(call: &crate::tools::ToolCall) -> String {
-    let action = call
-        .arguments
-        .get("action")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    let writes = [
-        "add",
-        "create",
-        "move",
-        "delete",
-        "remove",
-        "update",
-        "complete",
-        "set",
-        "edit",
-        "rename",
-        "append",
-        "reschedule",
-        "restore",
-    ]
-    .iter()
-    .any(|w| action.starts_with(w));
-    let read_write = |thing: &str| {
-        if writes {
-            format!("updating your {thing}")
-        } else {
-            format!("checking your {thing}")
-        }
-    };
-    match call.name.as_str() {
-        "calendar" => read_write("calendar"),
-        "reminders" => read_write("reminders"),
-        "notes" => read_write("notes"),
-        "memory" if writes => "saving that".to_owned(),
-        "memory" => "remembering".to_owned(),
-        "weather" => "checking the weather".to_owned(),
-        "web_search" => "searching the web".to_owned(),
-        "wikipedia" => "looking it up".to_owned(),
-        "file_search" => "searching your files".to_owned(),
-        "screen_ocr" => "reading your screen".to_owned(),
-        "shell" => "running a command".to_owned(),
-        "git_status" => "checking git".to_owned(),
-        "system_state" => "checking your system".to_owned(),
-        "shortcuts" => "running a shortcut".to_owned(),
-        "timer" => "setting a timer".to_owned(),
-        "volume" => "adjusting the volume".to_owned(),
-        "media_control" => "controlling playback".to_owned(),
-        "app_control" => "working on it".to_owned(),
-        "calculator" => "calculating".to_owned(),
-        other => format!("using {}", other.replace('_', " ")),
     }
 }
 

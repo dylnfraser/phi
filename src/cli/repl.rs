@@ -246,6 +246,61 @@ pub fn help_lines() -> Vec<String> {
     lines
 }
 
+/// What to show while `call` runs: "checking your calendar", "searching the web".
+pub fn activity_label(call: &crate::tools::ToolCall) -> String {
+    let action = call
+        .arguments
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let writes = [
+        "add",
+        "create",
+        "move",
+        "delete",
+        "remove",
+        "update",
+        "complete",
+        "set",
+        "edit",
+        "rename",
+        "append",
+        "reschedule",
+        "restore",
+    ]
+    .iter()
+    .any(|w| action.starts_with(w));
+    let read_write = |thing: &str| {
+        if writes {
+            format!("updating your {thing}")
+        } else {
+            format!("checking your {thing}")
+        }
+    };
+    match call.name.as_str() {
+        "calendar" => read_write("calendar"),
+        "reminders" => read_write("reminders"),
+        "notes" => read_write("notes"),
+        "memory" if writes => "saving that".to_owned(),
+        "memory" => "remembering".to_owned(),
+        "weather" => "checking the weather".to_owned(),
+        "web_search" => "searching the web".to_owned(),
+        "wikipedia" => "looking it up".to_owned(),
+        "file_search" => "searching your files".to_owned(),
+        "screen_ocr" => "reading your screen".to_owned(),
+        "shell" => "running a command".to_owned(),
+        "git_status" => "checking git".to_owned(),
+        "system_state" => "checking your system".to_owned(),
+        "shortcuts" => "running a shortcut".to_owned(),
+        "timer" => "setting a timer".to_owned(),
+        "volume" => "adjusting the volume".to_owned(),
+        "media_control" => "controlling playback".to_owned(),
+        "app_control" => "working on it".to_owned(),
+        "calculator" => "calculating".to_owned(),
+        other => format!("using {}", other.replace('_', " ")),
+    }
+}
+
 /// Runs the commands that only touch the model and memory store, returning
 /// the output lines. `/speak`, `/listen`, `/help`, and `/exit` are front-end
 /// specific and return `None`.
@@ -442,6 +497,26 @@ pub async fn run_repl(
         theme::paint("  ·  /help for commands  ·  /exit to quit", muted())
     );
 
+    // While a tool runs, say what it's doing on the reply's line; the first
+    // token of the reply erases it. Only in a terminal (not when piped).
+    let status_shown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if theme::color_stdout() {
+        let shown = std::sync::Arc::clone(&status_shown);
+        crate::tools::needle::set_activity_handler(Some(std::sync::Arc::new(move |call| {
+            print!(
+                "\r\x1b[2K{}",
+                theme::paint(&format!("{}…", activity_label(call)), muted())
+            );
+            let _ = io::stdout().flush();
+            shown.store(true, std::sync::atomic::Ordering::Relaxed);
+        })));
+    }
+    let clear_status = || {
+        if status_shown.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            print!("\r\x1b[2K");
+        }
+    };
+
     let stdin = io::stdin();
     let mut reader = stdin.lock();
     let mut line = String::new();
@@ -498,6 +573,7 @@ pub async fn run_repl(
                             }
                             match model
                                 .prompt_stream(&transcript, |delta| {
+                                    clear_status();
                                     print!("{delta}");
                                     let _ = io::stdout().flush();
                                     if speak_enabled {
@@ -514,7 +590,10 @@ pub async fn run_repl(
                                         tts.enqueue(&tail);
                                     }
                                 }
-                                Err(err) => eprintln!("{}{err}", theme::error_prefix()),
+                                Err(err) => {
+                                    clear_status();
+                                    eprintln!("{}{err}", theme::error_prefix());
+                                }
                             }
                         }
                         Err(err) => eprintln!("{}stt: {err}", theme::error_prefix()),
@@ -540,6 +619,7 @@ pub async fn run_repl(
         }
         match model
             .prompt_stream(trimmed, |delta| {
+                clear_status();
                 print!("{delta}");
                 let _ = io::stdout().flush();
                 if speak_enabled {
@@ -557,10 +637,12 @@ pub async fn run_repl(
                 }
             }
             Err(err) => {
+                clear_status();
                 eprintln!("{}{err}", theme::error_prefix());
             }
         }
     }
 
+    crate::tools::needle::set_activity_handler(None);
     Ok(())
 }
