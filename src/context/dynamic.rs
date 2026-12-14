@@ -14,6 +14,12 @@ pub trait ContextProvider: Send + Sync {
 
     /// Fetches the current value for this provider.
     fn fetch(&self) -> BoxFuture<'_, String>;
+
+    /// Whether this context is worth sending for `query`. Defaults to always;
+    /// see [`Dynamic::with_keywords`] for keyword-gated providers.
+    fn is_relevant(&self, _query: &str) -> bool {
+        true
+    }
 }
 
 enum ProviderKind {
@@ -29,6 +35,7 @@ pub struct Dynamic {
     kind: ProviderKind,
     ttl: Option<Duration>,
     cache: RwLock<Option<(Instant, String)>>,
+    keywords: Option<Vec<String>>,
 }
 
 impl Dynamic {
@@ -42,6 +49,7 @@ impl Dynamic {
             kind: ProviderKind::Sync(Box::new(func)),
             ttl: None,
             cache: RwLock::new(None),
+            keywords: None,
         }
     }
 
@@ -56,7 +64,25 @@ impl Dynamic {
             kind: ProviderKind::Async(Box::new(move || Box::pin(func()))),
             ttl: None,
             cache: RwLock::new(None),
+            keywords: None,
         }
+    }
+
+    /// Only includes this context when the user's message mentions one of
+    /// `keywords` (case-insensitive), so e.g. battery level isn't sent with
+    /// every turn and the model doesn't bring it up unprompted.
+    pub fn with_keywords<I, S>(mut self, keywords: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.keywords = Some(
+            keywords
+                .into_iter()
+                .map(|k| k.into().to_lowercase())
+                .collect(),
+        );
+        self
     }
 
     /// Caches fetched values for `ttl` before invoking the underlying provider again.
@@ -93,6 +119,23 @@ impl Dynamic {
 impl ContextProvider for Dynamic {
     fn alias(&self) -> &str {
         &self.alias
+    }
+
+    fn is_relevant(&self, query: &str) -> bool {
+        match &self.keywords {
+            None => true,
+            Some(words) => {
+                // Whole-word match ("app" must not fire on "happen").
+                let normalized: String = query
+                    .to_lowercase()
+                    .split(|c: char| !(c.is_alphanumeric() || c == '-'))
+                    .filter(|w| !w.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let padded = format!(" {normalized} ");
+                words.iter().any(|w| padded.contains(&format!(" {w} ")))
+            }
+        }
     }
 
     fn fetch(&self) -> BoxFuture<'_, String> {

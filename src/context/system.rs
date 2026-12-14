@@ -9,6 +9,9 @@
 //! | `active_app` | System Events           | `xdotool` (X11)                        | `GetForegroundWindow`        |
 //!
 //! Every provider is TTL-cached and returns `"unknown"` rather than failing.
+//! All but `time` are keyword-gated: battery is only sent when the message
+//! mentions battery or charging, network when it mentions wifi or internet, and
+//! so on, so the model doesn't bring them up unprompted.
 
 use std::{fs, path::Path, time::Duration};
 
@@ -80,6 +83,7 @@ pub fn battery_provider() -> Dynamic {
         })
     })
     .with_ttl(Duration::from_secs(30))
+    .with_keywords(["battery", "charge", "charging", "charged", "power", "plugged", "plug in", "unplug"])
 }
 
 /// Wi-Fi network name or offline state (cached 15 seconds).
@@ -108,6 +112,17 @@ pub fn network_provider() -> Dynamic {
         }
     })
     .with_ttl(Duration::from_secs(15))
+    .with_keywords([
+        "wifi",
+        "wi-fi",
+        "network",
+        "internet",
+        "online",
+        "offline",
+        "connected",
+        "connection",
+        "signal",
+    ])
 }
 
 /// Whether the OS has a default network route (i.e. is probably online).
@@ -158,6 +173,7 @@ pub fn clipboard_provider() -> Dynamic {
         }
     })
     .with_ttl(Duration::from_secs(2))
+    .with_keywords(["clipboard", "copied", "copy", "paste", "pasted"])
 }
 
 /// Frontmost application and window title (cached 2 seconds).
@@ -201,6 +217,7 @@ public class FernFg {
         })
     })
     .with_ttl(Duration::from_secs(2))
+    .with_keywords(["app", "window", "screen", "working on", "looking at", "focused", "in front of me"])
 }
 
 /// Parses `pmset -g batt` output into `"84%, discharging, 4:12 remaining"`.
