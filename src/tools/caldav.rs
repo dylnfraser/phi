@@ -9,6 +9,10 @@
 //! with a `TZID` parameter, and floating times, are treated as local wall-clock
 //! time. That is exact when the event's zone matches the machine's zone and an
 //! approximation otherwise (no tz database is bundled).
+//!
+//! Moving an event writes its new times in the form it already used: UTC stays
+//! UTC (exact), TZID and floating values get the local wall-clock time, and
+//! all-day events stay all-day. Repeating events are not edited.
 
 use std::{
     fmt,
@@ -24,7 +28,7 @@ use crate::{
     BoxFuture,
     tools::{
         Tool, ToolOutput, ToolSchema, Undo, UndoSlot,
-        productivity::{fuzzy_match_title, parse_datetime_input},
+        productivity::{fuzzy_match_title, parse_datetime_input, resolve_time_near},
     },
 };
 
@@ -399,6 +403,286 @@ pub fn mark_todo_completed(ical: &str, now: DateTime<Utc>) -> String {
     text
 }
 
+/// Whether a DATE / DATE-TIME property holds a date only (an all-day value).
+fn is_date_value(prop: &IcalProperty) -> bool {
+    let value = prop.value.trim();
+    prop.param("VALUE")
+        .is_some_and(|v| v.eq_ignore_ascii_case("DATE"))
+        || (value.len() == 8 && value.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Serializes a property back to a content line, quoting parameter values
+/// that contain `:`, `;`, or `,`.
+fn format_property(prop: &IcalProperty) -> String {
+    let mut line = prop.name.clone();
+    for (key, value) in &prop.params {
+        line.push(';');
+        line.push_str(key);
+        line.push('=');
+        if value.contains([':', ';', ',']) {
+            line.push('"');
+            line.push_str(value);
+            line.push('"');
+        } else {
+            line.push_str(value);
+        }
+    }
+    line.push(':');
+    line.push_str(&prop.value);
+    line
+}
+
+/// Folds a content line at 75 octets (RFC 5545 §3.1), on character boundaries.
+fn fold_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len() + line.len() / 70 * 3);
+    let mut width = 0;
+    for ch in line.chars() {
+        let len = ch.len_utf8();
+        if width + len > 75 {
+            out.push_str("\r\n ");
+            width = 1;
+        }
+        out.push(ch);
+        width += len;
+    }
+    out
+}
+
+fn join_lines(lines: &[String]) -> String {
+    let mut text = String::new();
+    for line in lines {
+        text.push_str(&fold_line(line));
+        text.push_str("\r\n");
+    }
+    text
+}
+
+/// Finds the VEVENT with `uid` (the main event, not an overridden occurrence)
+/// in unfolded `lines`: the indices of its top-level property lines and of its
+/// `END:VEVENT` line.
+fn locate_vevent(lines: &[String], uid: &str) -> Option<(Vec<usize>, usize)> {
+    let mut inside = false;
+    let mut depth = 0usize;
+    let mut top = Vec::new();
+    let mut uid_matches = false;
+    let mut overridden = false;
+    for (i, line) in lines.iter().enumerate() {
+        let Some(prop) = parse_property(line) else {
+            continue;
+        };
+        let value = prop.value.trim();
+        if !inside {
+            if prop.name == "BEGIN" && value.eq_ignore_ascii_case("VEVENT") {
+                inside = true;
+                depth = 0;
+                top.clear();
+                uid_matches = false;
+                overridden = false;
+            }
+            continue;
+        }
+        match prop.name.as_str() {
+            "BEGIN" => depth += 1,
+            "END" if depth > 0 => depth -= 1,
+            "END" => {
+                inside = false;
+                if uid_matches && !overridden {
+                    return Some((top, i));
+                }
+            }
+            name if depth == 0 => {
+                if name == "UID" && unescape_text(value) == uid {
+                    uid_matches = true;
+                }
+                if name == "RECURRENCE-ID" {
+                    overridden = true;
+                }
+                top.push(i);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Refuses to edit repeating events: rewriting the series (or one expanded
+/// occurrence) as a single event would change every occurrence.
+fn ensure_single_event(ical: &str, uid: &str) -> Result<(), String> {
+    let events: Vec<IcalComponent> = parse_ical_components(ical, "VEVENT")
+        .into_iter()
+        .filter(|e| e.text("UID").as_deref() == Some(uid))
+        .collect();
+    let repeats = events.len() > 1
+        || events.iter().any(|e| {
+            e.get("RRULE").is_some() || e.get("RDATE").is_some() || e.get("RECURRENCE-ID").is_some()
+        });
+    if repeats {
+        let title = events
+            .first()
+            .map(IcalComponent::summary)
+            .unwrap_or_default();
+        return Err(format!(
+            "'{title}' is a repeating event; change it in your calendar app"
+        ));
+    }
+    Ok(())
+}
+
+/// Writes `local` (local wall-clock time) in the form `prop` already uses: a
+/// DATE stays a date, a UTC value (`...Z`) is converted to UTC, and TZID or
+/// floating values get the wall-clock time (matching how they are read).
+fn retime_property(prop: &IcalProperty, local: NaiveDateTime) -> Result<IcalProperty, String> {
+    let mut out = prop.clone();
+    out.value = if is_date_value(prop) {
+        local.format("%Y%m%d").to_string()
+    } else if prop.value.trim().ends_with(['Z', 'z']) {
+        format_utc(to_utc(local)?)
+    } else {
+        local.format("%Y%m%dT%H%M%S").to_string()
+    };
+    Ok(out)
+}
+
+/// Rewrites the VEVENT with `uid` in a VCALENDAR so it starts at `new_start`
+/// (local time), keeping its duration and every other property. All-day events
+/// stay all-day and move to `new_start`'s date. A `DURATION` is left as is.
+pub fn move_vevent(ical: &str, uid: &str, new_start: NaiveDateTime) -> Result<String, String> {
+    ensure_single_event(ical, uid)?;
+    let mut lines = unfold_lines(ical);
+    let (top, _) = locate_vevent(&lines, uid).ok_or("that event no longer exists")?;
+    let find = |name: &str| {
+        top.iter().copied().find_map(|i| {
+            parse_property(&lines[i])
+                .filter(|p| p.name == name)
+                .map(|p| (i, p))
+        })
+    };
+    let (start_idx, start_prop) = find("DTSTART").ok_or("that event has no start time")?;
+    let old_start = parse_ical_datetime(&start_prop)
+        .ok_or("can't read that event's start time")?
+        .naive_local();
+    let new_start = if is_date_value(&start_prop) {
+        new_start.date().and_hms_opt(0, 0, 0).unwrap_or(new_start)
+    } else {
+        new_start
+    };
+    let delta = new_start - old_start;
+    let end = find("DTEND");
+
+    lines[start_idx] = format_property(&retime_property(&start_prop, new_start)?);
+    if let Some((end_idx, end_prop)) = end {
+        let old_end = parse_ical_datetime(&end_prop)
+            .ok_or("can't read that event's end time")?
+            .naive_local();
+        let new_end = old_end
+            .checked_add_signed(delta)
+            .ok_or("that time is out of range")?;
+        lines[end_idx] = format_property(&retime_property(&end_prop, new_end)?);
+    }
+    Ok(join_lines(&lines))
+}
+
+/// Rewrites the VEVENT with `uid` in a VCALENDAR so its SUMMARY is `title`
+/// (escaped), keeping every other property.
+pub fn retitle_vevent(ical: &str, uid: &str, title: &str) -> Result<String, String> {
+    ensure_single_event(ical, uid)?;
+    let mut lines = unfold_lines(ical);
+    let (top, end) = locate_vevent(&lines, uid).ok_or("that event no longer exists")?;
+    let summary = top.iter().copied().find_map(|i| {
+        parse_property(&lines[i])
+            .filter(|p| p.name == "SUMMARY")
+            .map(|p| (i, p))
+    });
+    match summary {
+        Some((i, mut prop)) => {
+            prop.value = escape_text(title);
+            lines[i] = format_property(&prop);
+        }
+        None => lines.insert(end, format!("SUMMARY:{}", escape_text(title))),
+    }
+    Ok(join_lines(&lines))
+}
+
+/// Events that `title` and/or `at` (local time) refer to. With `at`: events
+/// starting within 30 minutes of it, closest first. With a title: events whose
+/// title contains it (or is contained in it), else the closest fuzzy match.
+/// With neither: nothing.
+pub fn match_events<'a, T>(
+    items: &'a [T],
+    event: impl Fn(&T) -> &IcalComponent,
+    title: &str,
+    at: Option<NaiveDateTime>,
+) -> Vec<&'a T> {
+    let mut pool: Vec<&T> = items.iter().collect();
+    if let Some(at) = at {
+        let gap = |item: &&T| {
+            event(item)
+                .start()
+                .map(|s| (s.naive_local() - at).num_minutes().abs())
+        };
+        pool.retain(|item| gap(item).is_some_and(|m| m <= 30));
+        pool.sort_by_key(|item| gap(item));
+    }
+    let query = title.trim().to_lowercase();
+    if query.is_empty() {
+        return if at.is_some() { pool } else { Vec::new() };
+    }
+    let contained: Vec<&T> = pool
+        .iter()
+        .copied()
+        .filter(|item| {
+            let t = event(item).summary().to_lowercase();
+            t.contains(&query) || (!t.is_empty() && query.contains(&t))
+        })
+        .collect();
+    if !contained.is_empty() {
+        return contained;
+    }
+    let titles: Vec<String> = pool.iter().map(|item| event(item).summary()).collect();
+    match fuzzy_match_title(title, &titles) {
+        Some(best) => pool
+            .into_iter()
+            .filter(|item| event(item).summary() == best)
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Picks the one event that matched, or explains: nothing matched, or which ones did.
+pub fn single_event<T>(
+    mut matches: Vec<T>,
+    title: &str,
+    at: Option<NaiveDateTime>,
+    describe: impl Fn(&T) -> String,
+) -> Result<T, String> {
+    let (one, several) = match (title.trim().is_empty(), at) {
+        (true, Some(at)) => {
+            let when = at.format("%a %b %-d, %-I:%M %p");
+            (
+                format!("no calendar event at {when}"),
+                format!("several calendar events start around {when}"),
+            )
+        }
+        _ => (
+            format!("no calendar event matching '{title}'"),
+            format!("several calendar events match '{title}'"),
+        ),
+    };
+    match matches.len() {
+        0 => Err(one),
+        1 => Ok(matches.remove(0)),
+        _ => Err(format!(
+            "{several}: {}. ask the user which one",
+            matches
+                .iter()
+                .take(5)
+                .map(describe)
+                .collect::<Vec<_>>()
+                .join("; ")
+        )),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // WebDAV multistatus parsing
 // ---------------------------------------------------------------------------
@@ -410,6 +694,14 @@ pub struct DavItem {
     pub etag: Option<String>,
     /// Unescaped `calendar-data` (iCalendar text).
     pub data: String,
+}
+
+/// Escapes text for an XML element body.
+fn xml_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 /// Decodes the XML entities that appear in CalDAV responses.
@@ -552,6 +844,7 @@ struct DavClient {
 }
 
 /// A fetched resource and the components of the requested kind inside it.
+#[derive(Clone)]
 struct Resource {
     url: String,
     etag: Option<String>,
@@ -585,6 +878,26 @@ impl DavClient {
         kind: &str,
         range: Option<(DateTime<Utc>, DateTime<Utc>)>,
     ) -> Result<Vec<Resource>, String> {
+        self.query(collection, kind, range, None).await
+    }
+
+    /// A `calendar-query` REPORT, optionally limited to a time range (with
+    /// recurring events expanded) and/or one UID (returned as stored).
+    async fn query(
+        &self,
+        collection: &str,
+        kind: &str,
+        range: Option<(DateTime<Utc>, DateTime<Utc>)>,
+        uid: Option<&str>,
+    ) -> Result<Vec<Resource>, String> {
+        let uid_filter = uid
+            .map(|u| {
+                format!(
+                    "<C:prop-filter name=\"UID\"><C:text-match collation=\"i;octet\">{}</C:text-match></C:prop-filter>",
+                    xml_escape(u)
+                )
+            })
+            .unwrap_or_default();
         let (time_range, expand) = match range {
             Some((start, end)) => (
                 format!(
@@ -609,7 +922,7 @@ impl DavClient {
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
              <C:calendar-query xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\n\
              <D:prop><D:getetag/>{calendar_data}</D:prop>\n\
-             <C:filter><C:comp-filter name=\"VCALENDAR\"><C:comp-filter name=\"{kind}\">{time_range}</C:comp-filter></C:comp-filter></C:filter>\n\
+             <C:filter><C:comp-filter name=\"VCALENDAR\"><C:comp-filter name=\"{kind}\">{time_range}{uid_filter}</C:comp-filter></C:comp-filter></C:filter>\n\
              </C:calendar-query>"
         );
         let method = Method::from_bytes(b"REPORT").map_err(|e| e.to_string())?;
@@ -640,15 +953,27 @@ impl DavClient {
             .collect())
     }
 
+    /// Creates a new resource (`etag` = None) or replaces one only if it is
+    /// unchanged since it was read (`If-Match`).
     async fn put(&self, url: &str, body: String, etag: Option<&str>) -> Result<(), String> {
-        let mut req = self
-            .request(Method::PUT, url)
-            .header("Content-Type", "text/calendar; charset=utf-8");
-        req = match etag {
-            Some(tag) => req.header("If-Match", tag),
-            None => req.header("If-None-Match", "*"),
+        let req = match etag {
+            Some(tag) => self.request(Method::PUT, url).header("If-Match", tag),
+            None => self.request(Method::PUT, url).header("If-None-Match", "*"),
         };
+        self.send_put(req, body).await
+    }
+
+    /// Replaces an existing resource, guarded by its etag when the server gave one.
+    async fn update(&self, url: &str, body: String, etag: Option<&str>) -> Result<(), String> {
+        match etag {
+            Some(tag) => self.put(url, body, Some(tag)).await,
+            None => self.send_put(self.request(Method::PUT, url), body).await,
+        }
+    }
+
+    async fn send_put(&self, req: reqwest::RequestBuilder, body: String) -> Result<(), String> {
         let resp = req
+            .header("Content-Type", "text/calendar; charset=utf-8")
             .body(body)
             .send()
             .await
@@ -746,13 +1071,13 @@ impl CalDavCalendarTool {
         Self {
             schema: ToolSchema::new(
                 "calendar",
-                "Check the schedule in your calendar (today, tomorrow, a given day, or the next N days), or create/delete calendar events.",
+                "Check the schedule in your calendar (today, tomorrow, a given day, or the next N days), or create, move, rename, or delete events. Find events to move/rename/delete by title or by start time.",
                 json!({
                     "type": "object",
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["today", "tomorrow", "day", "upcoming", "create", "delete"],
+                            "enum": ["today", "tomorrow", "day", "upcoming", "create", "move", "rename", "delete"],
                             "description": "Calendar action"
                         },
                         "date": {
@@ -767,11 +1092,23 @@ impl CalDavCalendarTool {
                         },
                         "title": {
                             "type": "string",
-                            "description": "Event title/summary (required for create/delete)"
+                            "description": "Event title (create; or which event to move/rename/delete)"
                         },
                         "start": {
                             "type": "string",
-                            "description": "Event start date/time ('YYYY-MM-DD HH:MM', 'tomorrow at 3pm', 'friday at 10am') for 'create'"
+                            "description": "Start date/time ('tomorrow at 3pm', 'friday at 10am'): the new event's for create, or the existing event's for move/rename/delete ('my 3pm meeting')"
+                        },
+                        "new_start": {
+                            "type": "string",
+                            "description": "New start date/time for 'move' ('7pm', 'friday at 10am'); a time alone keeps the event's day. Use this or shift_minutes"
+                        },
+                        "shift_minutes": {
+                            "type": "integer",
+                            "description": "For 'move' instead of new_start: minutes to shift the event by (positive = later, negative = earlier), e.g. 30 or -60"
+                        },
+                        "new_title": {
+                            "type": "string",
+                            "description": "New title for 'rename'"
                         },
                         "duration_minutes": {
                             "type": "integer",
@@ -836,6 +1173,115 @@ impl CalDavCalendarTool {
             .filter(|u| !u.trim().is_empty())
             .ok_or_else(|| "set caldav_calendar_url in fern.toml".to_owned())
     }
+
+    /// The stored event with `uid` (not expanded, so it can be edited and put
+    /// back), or `None` when it no longer exists.
+    async fn find_by_uid(&self, collection: &str, uid: &str) -> Result<Option<Found>, String> {
+        let resources = match self
+            .client
+            .query(collection, "VEVENT", None, Some(uid))
+            .await
+        {
+            Ok(r) => r,
+            // Servers without UID filtering: look through nearby events.
+            Err(_) => self.nearby_events(collection).await?,
+        };
+        let mut found: Vec<Found> = flatten(resources)
+            .into_iter()
+            .filter(|f| uid_of(&f.event).as_deref() == Some(uid))
+            .collect();
+        // Prefer the main event over overridden occurrences.
+        found.sort_by_key(|f| f.event.get("RECURRENCE-ID").is_some());
+        Ok(found.into_iter().next())
+    }
+
+    /// The stored (unexpanded) copy of a found event, ready to edit, and its UID.
+    async fn stored(&self, collection: &str, found: &Found) -> Result<(String, Found), String> {
+        let uid = uid_of(&found.event).ok_or("that event has no UID, so it can't be changed")?;
+        let stored = self
+            .find_by_uid(collection, &uid)
+            .await?
+            .ok_or("that event no longer exists")?;
+        Ok((uid, stored))
+    }
+
+    /// Reads a changed event back, so replies report what the server has.
+    async fn read_back(&self, collection: &str, uid: &str) -> Result<IcalComponent, String> {
+        self.find_by_uid(collection, uid)
+            .await?
+            .map(|f| f.event)
+            .ok_or_else(|| "the server accepted the change but the event is gone".to_owned())
+    }
+
+    /// The one event `id`, `title`, and/or `at` (local start time) refer to.
+    async fn target(
+        &self,
+        collection: &str,
+        id: Option<&str>,
+        title: &str,
+        at: Option<NaiveDateTime>,
+    ) -> Result<Found, String> {
+        if let Some(id) = id {
+            return self
+                .find_by_uid(collection, id)
+                .await?
+                .ok_or_else(|| "that event no longer exists".to_owned());
+        }
+        if let Some(at) = at {
+            let midnight = at.date().and_hms_opt(0, 0, 0).ok_or("invalid date")?;
+            let from = to_utc(midnight)?;
+            let day = flatten(
+                self.client
+                    .report(
+                        collection,
+                        "VEVENT",
+                        Some((from, from + chrono::Duration::days(1))),
+                    )
+                    .await?,
+            );
+            let matches = match_events(&day, |f| &f.event, title, Some(at));
+            // A guessed time shouldn't hide an event whose title matches.
+            if !matches.is_empty() || title.is_empty() {
+                let matches = matches.into_iter().cloned().collect();
+                return single_event(matches, title, Some(at), |f| describe_event(&f.event));
+            }
+        }
+        let nearby = flatten(self.nearby_events(collection).await?);
+        let matches = match_events(&nearby, |f| &f.event, title, None)
+            .into_iter()
+            .cloned()
+            .collect();
+        single_event(matches, title, None, |f| describe_event(&f.event))
+    }
+}
+
+/// One event and the resource it is stored in.
+#[derive(Clone)]
+struct Found {
+    url: String,
+    etag: Option<String>,
+    data: String,
+    event: IcalComponent,
+}
+
+fn flatten(resources: Vec<Resource>) -> Vec<Found> {
+    resources
+        .into_iter()
+        .flat_map(|r| {
+            let Resource {
+                url,
+                etag,
+                data,
+                components,
+            } = r;
+            components.into_iter().map(move |event| Found {
+                url: url.clone(),
+                etag: etag.clone(),
+                data: data.clone(),
+                event,
+            })
+        })
+        .collect()
 }
 
 /// The event's UID, if it has one.
@@ -843,21 +1289,54 @@ fn uid_of(c: &IcalComponent) -> Option<String> {
     c.text("UID")
 }
 
+/// Format for times passed back into the tool (undo calls), which
+/// `parse_datetime_input` reads exactly.
+fn exact_time(dt: NaiveDateTime) -> String {
+    dt.format("%Y-%m-%d %H:%M").to_string()
+}
+
+/// "Mon Dec 14, 6:00-7:00 PM", or "Mon Dec 14, all day" for all-day events.
+fn event_span(c: &IcalComponent) -> Option<String> {
+    let start_prop = c.get("DTSTART")?;
+    let start = parse_ical_datetime(start_prop)?.naive_local();
+    let end = c
+        .get("DTEND")
+        .and_then(parse_ical_datetime)
+        .map(|e| e.naive_local());
+    if is_date_value(start_prop) {
+        // DTEND of an all-day event is the (exclusive) day after it ends.
+        let last = end
+            .map(|e| e.date() - chrono::Duration::days(1))
+            .filter(|d| *d > start.date());
+        return Some(match last {
+            Some(last) => format!(
+                "{} - {}, all day",
+                start.format("%a %b %-d"),
+                last.format("%a %b %-d")
+            ),
+            None => format!("{}, all day", start.format("%a %b %-d")),
+        });
+    }
+    Some(match end {
+        Some(end) => crate::apple::eventkit::format_span(start, end),
+        None => start.format("%a %b %-d, %-I:%M %p").to_string(),
+    })
+}
+
 /// "'title', Mon Dec 14, 6:00-7:00 PM" for an event component.
 fn describe_event(c: &IcalComponent) -> String {
-    match (c.start(), c.get("DTEND").and_then(parse_ical_datetime)) {
-        (Some(start), Some(end)) => format!(
-            "'{}', {}",
-            c.summary(),
-            crate::apple::eventkit::format_span(start.naive_local(), end.naive_local())
-        ),
-        (Some(start), None) => format!(
-            "'{}', {}",
-            c.summary(),
-            start.format("%a %b %-d, %-I:%M %p")
-        ),
-        _ => format!("'{}'", c.summary()),
+    match event_span(c) {
+        Some(span) => format!("'{}', {span}", c.summary()),
+        None => format!("'{}'", c.summary()),
     }
+}
+
+/// An integer argument, also accepting floats and numeric strings ("+30").
+fn int_arg(args: &Value, key: &str) -> Option<i64> {
+    let v = args.get(key)?;
+    v.as_i64()
+        .or_else(|| v.as_f64().map(|f| f.round() as i64))
+        .or_else(|| v.as_str()?.trim().trim_start_matches('+').parse().ok())
 }
 
 impl Tool for CalDavCalendarTool {
@@ -894,12 +1373,99 @@ impl Tool for CalDavCalendarTool {
             .max(5);
         let location = str_arg(&args, "location");
         let notes = str_arg(&args, "notes");
-        // Undo calls address events by UID (not part of the public schema).
+        let new_start = str_arg(&args, "new_start");
+        let shift_minutes = int_arg(&args, "shift_minutes");
+        let new_title = str_arg(&args, "new_title");
+        // Undo and check calls address events by UID (not part of the public schema).
         let id = str_arg(&args, "id");
 
         Box::pin(async move {
             self.undo.clear();
+            let needs_target = matches!(action.as_str(), "move" | "rename" | "delete");
+            if needs_target && id.is_none() && title.is_empty() && start.is_none() {
+                return Err("which event? give its title or start time".to_owned());
+            }
             match action.as_str() {
+                "check" => {
+                    let id = id.ok_or("calendar check needs the event's 'id'")?;
+                    let collection = self.collection()?;
+                    let found = self
+                        .find_by_uid(&collection, &id)
+                        .await?
+                        .ok_or("that event no longer exists")?;
+                    Ok(self.wrap(match event_span(&found.event) {
+                        Some(span) => format!("'{}' is on {span}", found.event.summary()),
+                        None => format!("'{}' is in the calendar", found.event.summary()),
+                    }))
+                }
+                "move" => {
+                    match (&new_start, shift_minutes) {
+                        (Some(_), Some(_)) => {
+                            return Err(
+                                "give either 'new_start' or 'shift_minutes' to move, not both"
+                                    .to_owned(),
+                            );
+                        }
+                        (None, None) => {
+                            return Err("move needs 'new_start' (when it should start now) or 'shift_minutes'".to_owned());
+                        }
+                        _ => {}
+                    }
+                    let at = start.as_deref().map(parse_datetime_input).transpose()?;
+                    let collection = self.collection()?;
+                    let found = self.target(&collection, id.as_deref(), &title, at).await?;
+                    let (uid, stored) = self.stored(&collection, &found).await?;
+                    let old_start = stored
+                        .event
+                        .start()
+                        .ok_or("that event has no start time")?
+                        .naive_local();
+                    let to = match (new_start.as_deref(), shift_minutes) {
+                        // "7" means 7 on the event's own day (PM for an evening event).
+                        (Some(raw), _) => resolve_time_near(raw, old_start)?,
+                        (None, Some(minutes)) => chrono::Duration::try_minutes(minutes)
+                            .and_then(|d| old_start.checked_add_signed(d))
+                            .ok_or("that's too far to move it")?,
+                        (None, None) => old_start,
+                    };
+                    let body = move_vevent(&stored.data, &uid, to)?;
+                    self.client
+                        .update(&stored.url, body, stored.etag.as_deref())
+                        .await?;
+                    let saved = self.read_back(&collection, &uid).await?;
+                    self.undo.set(
+                        format!(
+                            "moved '{}' back to {}",
+                            stored.event.summary(),
+                            event_span(&stored.event).unwrap_or_default()
+                        ),
+                        "calendar",
+                        json!({ "action": "move", "id": uid, "new_start": exact_time(old_start) }),
+                    );
+                    Ok(self.wrap(format!("moved {}", describe_event(&saved))))
+                }
+                "rename" => {
+                    let new_title = new_title.ok_or("rename needs 'new_title'")?;
+                    let at = start.as_deref().map(parse_datetime_input).transpose()?;
+                    let collection = self.collection()?;
+                    let found = self.target(&collection, id.as_deref(), &title, at).await?;
+                    let (uid, stored) = self.stored(&collection, &found).await?;
+                    let old_title = stored.event.summary();
+                    let body = retitle_vevent(&stored.data, &uid, &new_title)?;
+                    self.client
+                        .update(&stored.url, body, stored.etag.as_deref())
+                        .await?;
+                    let saved = self.read_back(&collection, &uid).await?;
+                    self.undo.set(
+                        format!("renamed '{}' back to '{old_title}'", saved.summary()),
+                        "calendar",
+                        json!({ "action": "rename", "id": uid, "new_title": old_title }),
+                    );
+                    Ok(self.wrap(format!(
+                        "renamed '{old_title}' to {}",
+                        describe_event(&saved)
+                    )))
+                }
                 "today" | "tomorrow" | "upcoming" | "day" => {
                     let today = Local::now().date_naive();
                     let (offset, span, label) = match action.as_str() {
@@ -979,60 +1545,12 @@ impl Tool for CalDavCalendarTool {
                     Ok(self.wrap(format!("added {}", describe_event(&saved))))
                 }
                 "delete" => {
-                    if id.is_none() && title.is_empty() {
-                        return Err("calendar delete requires 'title'".to_owned());
-                    }
+                    let at = start.as_deref().map(parse_datetime_input).transpose()?;
                     let collection = self.collection()?;
-                    let resources = self.nearby_events(&collection).await?;
-                    let (resource, component) = if let Some(id) = &id {
-                        resources
-                            .iter()
-                            .find_map(|r| {
-                                r.components
-                                    .iter()
-                                    .find(|c| uid_of(c).as_deref() == Some(id.as_str()))
-                                    .map(|c| (r, c))
-                            })
-                            .ok_or("that event no longer exists")?
-                    } else {
-                        if title.is_empty() {
-                            return Err("calendar delete requires 'title'".to_owned());
-                        }
-                        let q = title.to_lowercase();
-                        let containing: Vec<(&Resource, &IcalComponent)> = resources
-                            .iter()
-                            .flat_map(|r| r.components.iter().map(move |c| (r, c)))
-                            .filter(|(_, c)| c.summary().to_lowercase().contains(&q))
-                            .collect();
-                        match containing.len() {
-                            1 => containing[0],
-                            n if n > 1 => {
-                                let names: Vec<String> = containing
-                                    .iter()
-                                    .take(5)
-                                    .map(|(_, c)| describe_event(c))
-                                    .collect();
-                                return Err(format!(
-                                    "several calendar events match '{title}': {}. ask the user which one",
-                                    names.join("; ")
-                                ));
-                            }
-                            _ => {
-                                let (resource, matched) = best_match(&title, &resources, |_| true)
-                                    .ok_or_else(|| {
-                                        format!("no calendar event matching '{title}'")
-                                    })?;
-                                let component = resource
-                                    .components
-                                    .iter()
-                                    .find(|c| c.summary() == matched)
-                                    .ok_or("event changed while deleting")?;
-                                (resource, component)
-                            }
-                        }
-                    };
+                    let found = self.target(&collection, id.as_deref(), &title, at).await?;
+                    let component = &found.event;
                     self.client
-                        .delete(&resource.url, resource.etag.as_deref())
+                        .delete(&found.url, found.etag.as_deref())
                         .await?;
                     if let Some(start) = component.start() {
                         let end = component.get("DTEND").and_then(parse_ical_datetime);

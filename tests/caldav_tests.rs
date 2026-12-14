@@ -5,8 +5,9 @@ use fern::{
     Tool,
     tools::caldav::{
         CalDavCalendarTool, CalDavConfig, CalDavRemindersTool, build_vevent, build_vtodo,
-        escape_text, format_event_list, mark_todo_completed, parse_ical_components,
-        parse_multistatus, parse_property, resolve_href, unescape_text, unfold_lines, xml_unescape,
+        escape_text, format_event_list, mark_todo_completed, match_events, move_vevent,
+        parse_ical_components, parse_ical_datetime, parse_multistatus, parse_property,
+        resolve_href, retitle_vevent, single_event, unescape_text, unfold_lines, xml_unescape,
     },
 };
 use serde_json::json;
@@ -282,12 +283,65 @@ async fn tools_validate_arguments_and_missing_urls() {
             .unwrap_err(),
         "set caldav_calendar_url in fern.toml"
     );
+    for action in ["delete", "move", "rename"] {
+        assert_eq!(
+            calendar
+                .execute(json!({ "action": action, "new_start": "7pm", "new_title": "x" }))
+                .await
+                .unwrap_err(),
+            "which event? give its title or start time"
+        );
+    }
     assert_eq!(
         calendar
-            .execute(json!({ "action": "delete" }))
+            .execute(json!({ "action": "move", "title": "Standup" }))
             .await
             .unwrap_err(),
-        "calendar delete requires 'title'"
+        "move needs 'new_start' (when it should start now) or 'shift_minutes'"
+    );
+    assert_eq!(
+        calendar
+            .execute(json!({
+                "action": "move", "title": "Standup", "new_start": "7pm", "shift_minutes": 30
+            }))
+            .await
+            .unwrap_err(),
+        "give either 'new_start' or 'shift_minutes' to move, not both"
+    );
+    assert_eq!(
+        calendar
+            .execute(json!({ "action": "move", "title": "Standup", "shift_minutes": -30 }))
+            .await
+            .unwrap_err(),
+        "set caldav_calendar_url in fern.toml"
+    );
+    assert_eq!(
+        calendar
+            .execute(json!({ "action": "rename", "title": "Standup" }))
+            .await
+            .unwrap_err(),
+        "rename needs 'new_title'"
+    );
+    assert_eq!(
+        calendar
+            .execute(json!({ "action": "rename", "start": "today at 3pm", "new_title": "Sync" }))
+            .await
+            .unwrap_err(),
+        "set caldav_calendar_url in fern.toml"
+    );
+    assert_eq!(
+        calendar
+            .execute(json!({ "action": "check" }))
+            .await
+            .unwrap_err(),
+        "calendar check needs the event's 'id'"
+    );
+    assert_eq!(
+        calendar
+            .execute(json!({ "action": "check", "id": "a1" }))
+            .await
+            .unwrap_err(),
+        "set caldav_calendar_url in fern.toml"
     );
     assert!(
         calendar
@@ -327,10 +381,228 @@ async fn tools_validate_arguments_and_missing_urls() {
         "set caldav_tasks_url in fern.toml"
     );
 
-    // Same ids and actions as the Apple tools (moving events needs EventKit).
-    let actions = &calendar.schema().parameters()["properties"]["action"]["enum"];
+    // Same ids and actions as the Apple tools.
+    let params = calendar.schema().parameters();
     assert_eq!(
-        actions,
-        &json!(["today", "tomorrow", "day", "upcoming", "create", "delete"])
+        &params["properties"]["action"]["enum"],
+        &json!([
+            "today", "tomorrow", "day", "upcoming", "create", "move", "rename", "delete"
+        ])
+    );
+    for key in ["new_start", "new_title"] {
+        assert_eq!(params["properties"][key]["type"], "string");
+    }
+    assert_eq!(params["properties"]["shift_minutes"]["type"], "integer");
+}
+
+const EDITABLE: &str = "BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+BEGIN:VTIMEZONE\r\n\
+TZID:Europe/Paris\r\n\
+BEGIN:STANDARD\r\n\
+DTSTART:19701025T030000\r\n\
+TZOFFSETFROM:+0200\r\n\
+TZOFFSETTO:+0100\r\n\
+END:STANDARD\r\n\
+END:VTIMEZONE\r\n\
+BEGIN:VEVENT\r\n\
+UID:other\r\n\
+DTSTART:20261215T090000Z\r\n\
+DTEND:20261215T100000Z\r\n\
+SUMMARY:Other event\r\n\
+END:VEVENT\r\n\
+BEGIN:VEVENT\r\n\
+UID:utc-1\r\n\
+DTSTAMP:20261201T000000Z\r\n\
+DTSTART:20261215T180000Z\r\n\
+DTEND:20261215T193000Z\r\n\
+SUMMARY:Piano practice\r\n\
+LOCATION:Studio\\, room 2\r\n\
+X-CUSTOM;X-PARAM=\"a:b\":keep me\r\n\
+BEGIN:VALARM\r\n\
+TRIGGER:-PT15M\r\n\
+DESCRIPTION:alarm\r\n\
+END:VALARM\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+
+fn local(y: i32, m: u32, d: u32, h: u32, min: u32) -> chrono::NaiveDateTime {
+    NaiveDate::from_ymd_opt(y, m, d)
+        .unwrap()
+        .and_hms_opt(h, min, 0)
+        .unwrap()
+}
+
+fn event<'a>(
+    events: &'a [fern::tools::caldav::IcalComponent],
+    uid: &str,
+) -> &'a fern::tools::caldav::IcalComponent {
+    events
+        .iter()
+        .find(|e| e.text("UID").as_deref() == Some(uid))
+        .unwrap()
+}
+
+#[test]
+fn moves_utc_event_keeping_duration_and_other_properties() {
+    let utc_start = Utc.with_ymd_and_hms(2026, 12, 15, 18, 0, 0).unwrap();
+    let old_local = utc_start.with_timezone(&Local).naive_local();
+    let new_local = old_local + chrono::Duration::minutes(90);
+    let moved = move_vevent(EDITABLE, "utc-1", new_local).unwrap();
+
+    let events = parse_ical_components(&moved, "VEVENT");
+    let piano = event(&events, "utc-1");
+    let start = piano.start().unwrap().naive_local();
+    let end = piano
+        .get("DTEND")
+        .and_then(parse_ical_datetime)
+        .unwrap()
+        .naive_local();
+    assert_eq!(start, new_local);
+    assert_eq!((end - start).num_minutes(), 90, "duration kept");
+    // Still written as UTC.
+    assert!(piano.get("DTSTART").unwrap().value.ends_with('Z'));
+    assert!(moved.contains("DTSTART:20261215T193000Z\r\n"));
+    assert!(moved.contains("DTEND:20261215T210000Z\r\n"));
+
+    // Everything else is untouched.
+    assert_eq!(piano.text("LOCATION").as_deref(), Some("Studio, room 2"));
+    assert_eq!(piano.get("X-CUSTOM").unwrap().param("X-PARAM"), Some("a:b"));
+    assert!(moved.contains("X-CUSTOM;X-PARAM=\"a:b\":keep me\r\n"));
+    assert!(moved.contains("BEGIN:VALARM\r\nTRIGGER:-PT15M\r\n"));
+    assert!(moved.contains("TZID:Europe/Paris\r\n"));
+    assert!(
+        moved.contains("DTSTART:19701025T030000\r\n"),
+        "VTIMEZONE untouched"
+    );
+    let other = event(&events, "other");
+    assert_eq!(other.get("DTSTART").unwrap().value, "20261215T090000Z");
+
+    assert!(move_vevent(EDITABLE, "missing", new_local).is_err());
+}
+
+#[test]
+fn moves_tzid_floating_and_all_day_events() {
+    let ical = "BEGIN:VCALENDAR\r\n\
+BEGIN:VEVENT\r\nUID:tz\r\nDTSTART;TZID=Europe/Paris:20261215T180000\r\n\
+DTEND;TZID=Europe/Paris:20261215T190000\r\nSUMMARY:Dinner\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:float\r\nDTSTART:20261215T080000\r\nDURATION:PT30M\r\nSUMMARY:Run\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:allday\r\nDTSTART;VALUE=DATE:20261215\r\nDTEND;VALUE=DATE:20261217\r\n\
+SUMMARY:Trip\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
+    // TZID keeps its zone and gets the new wall-clock time.
+    let moved = move_vevent(ical, "tz", local(2026, 12, 16, 19, 30)).unwrap();
+    assert!(moved.contains("DTSTART;TZID=Europe/Paris:20261216T193000\r\n"));
+    assert!(moved.contains("DTEND;TZID=Europe/Paris:20261216T203000\r\n"));
+
+    // Floating stays floating; DURATION is left as is.
+    let moved = move_vevent(ical, "float", local(2026, 12, 15, 7, 0)).unwrap();
+    assert!(moved.contains("DTSTART:20261215T070000\r\n"));
+    assert!(moved.contains("DURATION:PT30M\r\n"));
+
+    // All-day stays all-day, moves by whole days, and keeps its length.
+    let moved = move_vevent(ical, "allday", local(2026, 12, 20, 15, 0)).unwrap();
+    assert!(moved.contains("DTSTART;VALUE=DATE:20261220\r\n"));
+    assert!(moved.contains("DTEND;VALUE=DATE:20261222\r\n"));
+}
+
+#[test]
+fn refuses_to_edit_repeating_events() {
+    let ical = "BEGIN:VCALENDAR\r\n\
+BEGIN:VEVENT\r\nUID:r\r\nDTSTART:20261215T090000Z\r\nRRULE:FREQ=WEEKLY\r\nSUMMARY:Weekly\r\nEND:VEVENT\r\n\
+END:VCALENDAR\r\n";
+    let err = move_vevent(ical, "r", local(2026, 12, 15, 10, 0)).unwrap_err();
+    assert!(err.contains("repeating"), "{err}");
+    assert!(retitle_vevent(ical, "r", "x").is_err());
+}
+
+#[test]
+fn renames_with_escaping_and_folding() {
+    let renamed = retitle_vevent(EDITABLE, "utc-1", "Lessons, with Ana; bring\\music").unwrap();
+    assert!(renamed.contains("SUMMARY:Lessons\\, with Ana\\; bring\\\\music\r\n"));
+    let events = parse_ical_components(&renamed, "VEVENT");
+    assert_eq!(
+        event(&events, "utc-1").summary(),
+        "Lessons, with Ana; bring\\music"
+    );
+    assert_eq!(event(&events, "other").summary(), "Other event");
+    assert_eq!(
+        event(&events, "utc-1").get("DTSTART").unwrap().value,
+        "20261215T180000Z"
+    );
+
+    // Long titles are folded at 75 octets and read back intact.
+    let long = "a very long title ".repeat(8);
+    let renamed = retitle_vevent(EDITABLE, "utc-1", long.trim()).unwrap();
+    assert!(renamed.split("\r\n").all(|l| l.len() <= 75));
+    let events = parse_ical_components(&renamed, "VEVENT");
+    assert_eq!(event(&events, "utc-1").summary(), long.trim());
+
+    // A missing SUMMARY is added.
+    let bare = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:b\r\nDTSTART:20261215T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let renamed = retitle_vevent(bare, "b", "Named").unwrap();
+    assert_eq!(
+        parse_ical_components(&renamed, "VEVENT")[0].summary(),
+        "Named"
+    );
+}
+
+#[test]
+fn matches_events_by_start_time_and_title() {
+    let ical = "BEGIN:VCALENDAR\r\n\
+BEGIN:VEVENT\r\nUID:1\r\nDTSTART:20261215T150000\r\nSUMMARY:Dentist\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:2\r\nDTSTART:20261215T152000\r\nSUMMARY:Call with Sam\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:3\r\nDTSTART:20261215T170000\r\nSUMMARY:Team sync\r\nEND:VEVENT\r\n\
+BEGIN:VEVENT\r\nUID:4\r\nDTSTART:20261216T090000\r\nSUMMARY:Team sync\r\nEND:VEVENT\r\n\
+END:VCALENDAR\r\n";
+    let events = parse_ical_components(ical, "VEVENT");
+    let uids = |m: Vec<&fern::tools::caldav::IcalComponent>| -> Vec<String> {
+        m.into_iter().map(|e| e.text("UID").unwrap()).collect()
+    };
+
+    // Within 30 minutes, closest first.
+    let at = local(2026, 12, 15, 15, 15);
+    assert_eq!(uids(match_events(&events, |e| e, "", Some(at))), ["2", "1"]);
+    // Time plus title narrows it down.
+    assert_eq!(
+        uids(match_events(&events, |e| e, "dentist", Some(at))),
+        ["1"]
+    );
+    // Nothing at that time.
+    assert!(match_events(&events, |e| e, "dentist", Some(local(2026, 12, 15, 12, 0))).is_empty());
+    // Title only: contained either way, then fuzzy.
+    assert_eq!(uids(match_events(&events, |e| e, "sync", None)), ["3", "4"]);
+    assert_eq!(
+        uids(match_events(&events, |e| e, "my dentist appointment", None)),
+        ["1"]
+    );
+    assert_eq!(uids(match_events(&events, |e| e, "sam call", None)), ["2"]);
+    assert!(match_events(&events, |e| e, "", None).is_empty());
+
+    // One match is picked; several are listed for the user.
+    let one = single_event(vec![1], "x", None, |n| n.to_string()).unwrap();
+    assert_eq!(one, 1);
+    assert_eq!(
+        single_event(vec!["A", "B"], "sync", None, |s| s.to_string()).unwrap_err(),
+        "several calendar events match 'sync': A; B. ask the user which one"
+    );
+    assert_eq!(
+        single_event(
+            Vec::<u8>::new(),
+            "",
+            Some(local(2026, 12, 15, 15, 0)),
+            |n| n.to_string()
+        )
+        .unwrap_err(),
+        "no calendar event at Tue Dec 15, 3:00 PM"
+    );
+    assert!(
+        single_event(vec![1, 2], "", Some(at), |n| n.to_string())
+            .unwrap_err()
+            .starts_with("several calendar events start around Tue Dec 15, 3:15 PM: 1; 2.")
+    );
+    assert_eq!(
+        single_event(Vec::<u8>::new(), "gym", None, |n| n.to_string()).unwrap_err(),
+        "no calendar event matching 'gym'"
     );
 }
