@@ -284,21 +284,6 @@ struct ChatChoice {
 #[derive(Deserialize)]
 struct ChatChoiceMessage {
     content: Option<String>,
-    #[serde(default)]
-    tool_calls: Vec<ToolCallPayload>,
-}
-
-#[derive(Deserialize)]
-struct ToolCallPayload {
-    function: FunctionPayload,
-}
-
-#[derive(Deserialize)]
-struct FunctionPayload {
-    name: String,
-    /// A JSON-encoded string per the OpenAI spec; some servers send an object.
-    #[serde(default)]
-    arguments: Value,
 }
 
 #[derive(Serialize)]
@@ -309,9 +294,88 @@ struct ToolChatRequest<'a> {
     tool_choice: &'static str,
 }
 
+/// What a streamed tool-calling response has shown so far.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ToolStream {
+    /// Keep reading.
+    More,
+    /// The model is answering in text, not calling a tool: stop.
+    Text,
+    /// The stream ended.
+    Done,
+}
+
+/// Assembles tool calls from streamed OpenAI-style deltas (a call's name and
+/// arguments arrive in fragments, keyed by `index`).
+#[derive(Debug, Default)]
+pub struct ToolStreamParser {
+    calls: Vec<(String, String)>,
+    text: String,
+}
+
+impl ToolStreamParser {
+    /// Feeds one SSE line (`data: {...}`).
+    pub fn feed(&mut self, line: &str) -> ToolStream {
+        let Some(payload) = line.trim().strip_prefix("data:").map(str::trim) else {
+            return ToolStream::More;
+        };
+        if payload == "[DONE]" {
+            return ToolStream::Done;
+        }
+        let Ok(chunk) = serde_json::from_str::<Value>(payload) else {
+            return ToolStream::More;
+        };
+        let Some(delta) = chunk.pointer("/choices/0/delta") else {
+            return ToolStream::More;
+        };
+        if let Some(parts) = delta.get("tool_calls").and_then(Value::as_array) {
+            for part in parts {
+                let index = part.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                while self.calls.len() <= index {
+                    self.calls.push((String::new(), String::new()));
+                }
+                let function = part.get("function");
+                if let Some(name) = function.and_then(|f| f.get("name")).and_then(Value::as_str) {
+                    self.calls[index].0.push_str(name);
+                }
+                match function.and_then(|f| f.get("arguments")) {
+                    Some(Value::String(args)) => self.calls[index].1.push_str(args),
+                    Some(other) if !other.is_null() => {
+                        self.calls[index].1.push_str(&other.to_string())
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(text) = delta.get("content").and_then(Value::as_str) {
+            self.text.push_str(text);
+            if self.calls.is_empty() && !self.text.trim().is_empty() {
+                return ToolStream::Text;
+            }
+        }
+        ToolStream::More
+    }
+
+    pub fn finish(self) -> ToolTurn {
+        ToolTurn {
+            content: self.text,
+            calls: self
+                .calls
+                .into_iter()
+                .filter(|(name, _)| !name.is_empty())
+                .map(|(name, args)| crate::tools::ToolCall {
+                    name,
+                    arguments: parse_tool_arguments(Value::String(args)),
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Parses an OpenAI tool-call `arguments` field (string or object).
 fn parse_tool_arguments(raw: Value) -> Value {
     match raw {
+        Value::String(s) if s.trim().is_empty() => Value::Object(Map::new()),
         Value::String(s) => serde_json::from_str(&s).unwrap_or(Value::Object(Map::new())),
         Value::Null => Value::Object(Map::new()),
         other => other,
@@ -590,14 +654,15 @@ impl LlmBackend for OpenAiCompatBackend {
         tools: &'a Value,
     ) -> BoxFuture<'a, Result<Option<ToolTurn>, FernError>> {
         Box::pin(async move {
+            // Streamed, so a plain-text answer can be cut off at its first
+            // word: Fern only wants the call, and a text reply here would be
+            // thrown away (it can take seconds to generate).
             let payload = ToolChatRequest {
                 base: ChatRequest {
                     model: &self.config.model,
                     messages,
-                    // A call fits easily; a text reply here is only a fallback.
-                    // A call fits easily; a long text reply here would be thrown away.
-                    max_tokens: Some(self.config.max_tokens.unwrap_or(384).min(120)),
-                    stream: false,
+                    max_tokens: Some(self.config.max_tokens.unwrap_or(384).min(160)),
+                    stream: true,
                     cache_prompt: self.config.cache_prompt,
                     stream_options: None,
                     extra: &self.config.extra_body,
@@ -605,23 +670,30 @@ impl LlmBackend for OpenAiCompatBackend {
                 tools,
                 tool_choice: "auto",
             };
-            let response = self.send(&payload, true).await?;
-            let parsed: ChatResponse = response.json().await?;
-            self.set_usage(parsed.usage.map(Into::into));
-            let Some(message) = parsed.choices.into_iter().next().map(|c| c.message) else {
-                return Err(FernError::EmptyResponse);
-            };
-            Ok(Some(ToolTurn {
-                content: message.content.unwrap_or_default(),
-                calls: message
-                    .tool_calls
-                    .into_iter()
-                    .map(|c| crate::tools::ToolCall {
-                        name: c.function.name,
-                        arguments: parse_tool_arguments(c.function.arguments),
-                    })
-                    .collect(),
-            }))
+            let mut response = self.send(&payload, true).await?;
+            let mut parser = ToolStreamParser::default();
+            let mut buffer = String::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|e| FernError::StreamInterrupted(e.to_string()))?
+            {
+                buffer.push_str(&String::from_utf8_lossy(&chunk));
+                while let Some(pos) = buffer.find('\n') {
+                    let line = buffer[..pos].to_owned();
+                    buffer.drain(..=pos);
+                    match parser.feed(&line) {
+                        ToolStream::More => {}
+                        // Dropping the response closes the connection, which
+                        // stops the server generating.
+                        ToolStream::Text | ToolStream::Done => return Ok(Some(parser.finish())),
+                    }
+                }
+            }
+            if !buffer.is_empty() {
+                parser.feed(&buffer);
+            }
+            Ok(Some(parser.finish()))
         })
     }
 
