@@ -44,6 +44,19 @@ pub struct NeedleConfig {
     pub top_k_tools: Option<usize>,
     /// Remember Needle's routing decision for repeated wording (same day, 10 minutes).
     pub cache_decisions: bool,
+    /// v3: check calls that change things by validating their arguments
+    /// (required fields, parseable dates, valid choices, text taken from the
+    /// user's words) instead of the confidence head, which scores many correct
+    /// calls low. Unknown tools still use the confidence check.
+    pub validate_calls: bool,
+    /// v3: send Needle shorter tool schemas (no per-parameter descriptions or
+    /// min/max) except for tools whose argument formats need them (calendar,
+    /// reminders, timer, memory). Shorter prompts route faster.
+    pub compact_schemas: bool,
+    /// Reuse recent results of read-only tools (weather 10 min, search 10 min,
+    /// Wikipedia 1 day, calendar/reminder lists 1 min). Changes through a tool
+    /// clear that tool's cached results.
+    pub cache_tool_results: bool,
     /// v3: skip the confidence pass for read-only calls (weather, search, listing
     /// the calendar, ...) where a wrong call can't change anything. Calls that
     /// create, delete, or control things are always checked.
@@ -69,6 +82,9 @@ impl Default for NeedleConfig {
             top_k_tools: Some(5),
             skip_unmatched_queries: true,
             cache_decisions: true,
+            cache_tool_results: true,
+            compact_schemas: true,
+            validate_calls: true,
             skip_confidence_for_reads: true,
             skip_trivial_queries: true,
             enable_fast_router: true,
@@ -98,6 +114,7 @@ enum NeedleBackend {
 pub struct Needle {
     tools: BTreeMap<String, Arc<dyn Tool>>,
     decisions: Mutex<DecisionCache>,
+    results: Arc<Mutex<ResultCache>>,
     cached_schema: RwLock<Option<Arc<str>>>,
     cached_embeddings: Arc<EmbeddingCache>,
     backend: Option<Arc<NeedleBackend>>,
@@ -152,6 +169,7 @@ impl Needle {
         Ok(Self {
             tools: BTreeMap::new(),
             decisions: Mutex::new(DecisionCache::default()),
+            results: Arc::new(Mutex::new(ResultCache::default())),
             cached_schema: RwLock::new(None),
             cached_embeddings: Arc::new(RwLock::new(None)),
             backend: Some(Arc::new(backend)),
@@ -176,6 +194,7 @@ impl Needle {
         Self {
             tools: BTreeMap::new(),
             decisions: Mutex::new(DecisionCache::default()),
+            results: Arc::new(Mutex::new(ResultCache::default())),
             cached_schema: RwLock::new(None),
             cached_embeddings: Arc::new(RwLock::new(None)),
             backend: None,
@@ -246,7 +265,11 @@ impl Needle {
             return Arc::clone(existing);
         }
 
-        let schemas: Vec<&ToolSchema> = self.tools.values().map(|t| t.schema()).collect();
+        let schemas: Vec<serde_json::Value> = self
+            .tools
+            .values()
+            .map(|t| needle_schema(t.schema(), self.config.compact_schemas))
+            .collect();
         let serialized: Arc<str> =
             Arc::from(serde_json::to_string(&schemas).unwrap_or_else(|_| "[]".to_owned()));
 
@@ -346,10 +369,11 @@ impl Needle {
                 }
                 match config.top_k_tools {
                     Some(k) if k > 0 && self.tools.len() > k && !ranked.is_empty() => {
-                        let subset: Vec<&ToolSchema> = ranked
+                        let subset: Vec<serde_json::Value> = ranked
                             .iter()
                             .take(k)
-                            .filter_map(|(id, _)| self.tools.get(id).map(|t| t.schema()))
+                            .filter_map(|(id, _)| self.tools.get(id))
+                            .map(|t| needle_schema(t.schema(), config.compact_schemas))
                             .collect();
                         Arc::from(
                             serde_json::to_string(&subset).unwrap_or_else(|_| "[]".to_owned()),
@@ -383,13 +407,22 @@ impl Needle {
                 let calls = parse_tool_calls(&payload);
                 let needs_check = !calls.is_empty()
                     && !(config.skip_confidence_for_reads && calls.iter().all(is_read_only_call));
-                if needs_check
-                    && let Some(min_conf) = config.confidence_threshold
-                    && let Some(score) =
-                        v3.confidence_for(&owned_query, &fallback_schema, &res.text)
-                    && score < min_conf
-                {
-                    return None;
+                if needs_check {
+                    let verdicts: Vec<Option<bool>> = calls
+                        .iter()
+                        .map(|c| validate_call(c, &owned_query))
+                        .collect();
+                    if config.validate_calls && verdicts.iter().all(Option::is_some) {
+                        if verdicts.contains(&Some(false)) {
+                            return None;
+                        }
+                    } else if let Some(min_conf) = config.confidence_threshold
+                        && let Some(score) =
+                            v3.confidence_for(&owned_query, &fallback_schema, &res.text)
+                        && score < min_conf
+                    {
+                        return None;
+                    }
                 }
 
                 Some(payload)
@@ -495,20 +528,17 @@ impl Needle {
         if calls.is_empty() {
             return Ok(Vec::new());
         }
+        let cache = self
+            .config
+            .cache_tool_results
+            .then(|| Arc::clone(&self.results));
 
         if calls.len() == 1 {
             let call = calls.into_iter().next().unwrap();
-            let Some(tool) = self.tools.get(&call.name) else {
+            let Some(tool) = self.tools.get(&call.name).cloned() else {
                 return Ok(Vec::new());
             };
-            let output = match tool.execute(call.arguments).await {
-                Ok(out) => out,
-                Err(msg) => ToolOutput::Context(format!("tool '{}' error: {msg}", call.name)),
-            };
-            return Ok(vec![ToolExecution {
-                tool: call.name,
-                output,
-            }]);
+            return Ok(vec![run_call(tool, call, cache).await]);
         }
 
         let mut join_set = JoinSet::new();
@@ -516,19 +546,8 @@ impl Needle {
             let Some(tool) = self.tools.get(&call.name).cloned() else {
                 continue;
             };
-            join_set.spawn(async move {
-                let output = match tool.execute(call.arguments).await {
-                    Ok(out) => out,
-                    Err(msg) => ToolOutput::Context(format!("tool '{}' error: {msg}", call.name)),
-                };
-                (
-                    idx,
-                    ToolExecution {
-                        tool: call.name,
-                        output,
-                    },
-                )
-            });
+            let cache = cache.clone();
+            join_set.spawn(async move { (idx, run_call(tool, call, cache).await) });
         }
 
         let mut indexed = Vec::with_capacity(join_set.len());
@@ -537,6 +556,96 @@ impl Needle {
         }
         indexed.sort_by_key(|(idx, _)| *idx);
         Ok(indexed.into_iter().map(|(_, exec)| exec).collect())
+    }
+}
+
+/// Executes one call, serving fresh cached results for read-only tools and
+/// clearing a tool's cache when a call might change its data.
+async fn run_call(
+    tool: Arc<dyn Tool>,
+    call: ToolCall,
+    cache: Option<Arc<Mutex<ResultCache>>>,
+) -> ToolExecution {
+    let key = cache.as_ref().and_then(|_| {
+        result_ttl(&call).map(|ttl| (format!("{}:{}", call.name, call.arguments), ttl))
+    });
+    if let (Some(cache), Some((key, _))) = (&cache, &key)
+        && let Some(output) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(key)
+    {
+        return ToolExecution {
+            tool: call.name,
+            output,
+        };
+    }
+    if let Some(cache) = &cache
+        && !is_read_only_call(&call)
+    {
+        cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .invalidate_tool(&call.name);
+    }
+    let output = match tool.execute(call.arguments).await {
+        Ok(out) => {
+            if let (Some(cache), Some((key, ttl))) = (&cache, key) {
+                cache
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(key, ttl, out.clone());
+            }
+            out
+        }
+        Err(msg) => ToolOutput::Context(format!("tool '{}' error: {msg}", call.name)),
+    };
+    ToolExecution {
+        tool: call.name,
+        output,
+    }
+}
+
+/// How long a read-only call's result stays fresh (`None`: never cached).
+pub fn result_ttl(call: &ToolCall) -> Option<Duration> {
+    if !is_read_only_call(call) {
+        return None;
+    }
+    let secs = match call.name.as_str() {
+        "weather" | "web_search" => 600,
+        "wikipedia" => 86_400,
+        "calendar" | "reminders" | "file_search" => 60,
+        _ => return None,
+    };
+    Some(Duration::from_secs(secs))
+}
+
+/// Recent read-only tool results keyed by tool + arguments.
+#[derive(Default)]
+struct ResultCache {
+    entries: HashMap<String, (Instant, Duration, ToolOutput)>,
+}
+
+impl ResultCache {
+    fn get(&mut self, key: &str) -> Option<ToolOutput> {
+        match self.entries.get(key) {
+            Some((at, ttl, out)) if at.elapsed() < *ttl => Some(out.clone()),
+            Some(_) => {
+                self.entries.remove(key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn insert(&mut self, key: String, ttl: Duration, output: ToolOutput) {
+        self.entries.retain(|_, (at, ttl, _)| at.elapsed() < *ttl);
+        if self.entries.len() >= 128 {
+            self.entries.clear();
+        }
+        self.entries.insert(key, (Instant::now(), ttl, output));
+    }
+
+    fn invalidate_tool(&mut self, tool: &str) {
+        let prefix = format!("{tool}:");
+        self.entries.retain(|k, _| !k.starts_with(&prefix));
     }
 }
 
@@ -615,6 +724,131 @@ fn rank_tools_by_query(
 
 /// Returns `true` for short conversational greetings/acknowledgements that never
 /// require waking the Needle neural router (Tier -1 pre-filter).
+/// Tools whose parameter descriptions carry formats Needle needs ("YYYY-MM-DD
+/// HH:MM", seconds, snake_case keys), kept even in compact mode.
+const KEEP_PARAM_DOCS: &[&str] = &["calendar", "reminders", "timer", "memory"];
+
+/// A tool schema as sent to Needle, optionally compacted (see
+/// [`NeedleConfig::compact_schemas`]).
+pub fn needle_schema(schema: &ToolSchema, compact: bool) -> serde_json::Value {
+    let mut value = serde_json::to_value(schema).unwrap_or_default();
+    if compact
+        && !KEEP_PARAM_DOCS.contains(&schema.name())
+        && let Some(props) = value
+            .pointer_mut("/parameters/properties")
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        for prop in props.values_mut() {
+            if let Some(obj) = prop.as_object_mut() {
+                obj.remove("description");
+                obj.remove("minimum");
+                obj.remove("maximum");
+            }
+        }
+    }
+    value
+}
+
+/// Whether `value` is taken from the user's words: some word of 3+ letters in
+/// it appears in `query` (catches invented titles, apps, and names).
+fn grounded(value: &str, query: &str) -> bool {
+    let query = query.to_lowercase();
+    let words: Vec<String> = value
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3)
+        .map(str::to_owned)
+        .collect();
+    !words.is_empty() && words.iter().any(|w| query.contains(w.as_str()))
+}
+
+/// Deterministic check of a call that changes something: required fields for
+/// its action, parseable dates, valid choices, and text grounded in the query.
+/// `None` for tools it doesn't know (use the confidence check instead).
+pub fn validate_call(call: &ToolCall, query: &str) -> Option<bool> {
+    use crate::tools::productivity::parse_datetime_input;
+    let args = &call.arguments;
+    let text = |k: &str| {
+        args.get(k)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    let action = text("action").unwrap_or("");
+    let grounded_arg = |k: &str| text(k).is_some_and(|v| grounded(v, query));
+    let date_ok = |k: &str| text(k).is_some_and(|v| parse_datetime_input(v).is_ok());
+    let number = |k: &str| args.get(k).and_then(serde_json::Value::as_f64);
+    // The user must have said something about this tool, matched by whole words
+    // or word starts ("display" must not count as "play").
+    if let Some(keywords) = intent_keywords(&call.name) {
+        let words: Vec<String> = query
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric() && c != '\'')
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let padded = format!(" {} ", words.join(" "));
+        let mentioned = keywords.iter().any(|k| {
+            if k.contains(' ') {
+                padded.contains(&format!(" {} ", k.trim()))
+            } else {
+                words.iter().any(|w| w.starts_with(k))
+            }
+        });
+        if !mentioned {
+            return Some(false);
+        }
+    }
+    Some(match call.name.as_str() {
+        "calendar" => match action {
+            "create" => grounded_arg("title") && date_ok("start"),
+            "delete" => grounded_arg("title"),
+            "today" | "tomorrow" | "upcoming" => true,
+            _ => false,
+        },
+        "reminders" => match action {
+            "create" => grounded_arg("title") && text("due").is_none_or(|_| date_ok("due")),
+            "complete" | "delete" => grounded_arg("title"),
+            "list" => true,
+            _ => false,
+        },
+        "notes" => grounded_arg("title") || grounded_arg("body"),
+        "timer" => match action {
+            "set" => number("seconds").is_some_and(|s| s > 0.0),
+            "list" | "cancel" => true,
+            _ => false,
+        },
+        "memory" => match action {
+            "save" => text("key").is_some() && grounded_arg("value"),
+            "delete" => text("key").is_some(),
+            "list" | "stale" | "prune" => true,
+            _ => false,
+        },
+        "volume" => match action {
+            "set" => number("level").is_some_and(|l| (0.0..=100.0).contains(&l)),
+            "get" | "up" | "down" | "mute" | "unmute" => true,
+            _ => false,
+        },
+        "media_control" => matches!(
+            action,
+            "play_pause" | "play" | "pause" | "next" | "previous" | "current"
+        ),
+        "system_state" => matches!(action, "lock_screen" | "sleep_display"),
+        "app_control" => match action {
+            "open" | "quit" => grounded_arg("app"),
+            "dark_mode" => true,
+            _ => false,
+        },
+        "shortcuts" => match action {
+            "run" => grounded_arg("name"),
+            "list" => true,
+            _ => false,
+        },
+        "shell" => grounded_arg("command"),
+        _ => return None,
+    })
+}
+
 /// Whether a call only reads information (so a wrong call is harmless).
 /// Unknown and custom tools are treated as having side effects.
 pub fn is_read_only_call(call: &ToolCall) -> bool {
@@ -777,7 +1011,39 @@ fn intent_keywords(tool: &str) -> Option<&'static [&'static str]> {
         ],
         "notes" => &["note"],
         "timer" => &["timer", "countdown", "minute", "second", "hour"],
-        "memory" => &["remember", "forget", "memory", "recall", "know about me"],
+        "memory" => &[
+            "remember",
+            "forget",
+            "memory",
+            "recall",
+            "know about me",
+            "store",
+            "save",
+            "password",
+        ],
+        "calculator" => &[
+            "how many",
+            "how much",
+            "convert",
+            "times",
+            "divided",
+            "plus",
+            "minus",
+            "percent",
+            "square root",
+            "feet",
+            "miles",
+            "inches",
+            "meters",
+            "pounds",
+            "ounces",
+            "grams",
+            "liters",
+            "cups",
+            "celsius",
+            "fahrenheit",
+            "calculate",
+        ],
         "volume" => &["volume", "mute", "louder", "quieter", "sound", "audio"],
         "media_control" => &[
             "play", "pause", "song", "track", "music", "skip", "spotify", "playing",
@@ -792,6 +1058,9 @@ fn intent_keywords(tool: &str) -> Option<&'static [&'static str]> {
             "dark mode",
             "light mode",
             "app",
+            "fire up",
+            "shut down",
+            "boot up",
         ],
         "file_search" => &[
             "file",
@@ -816,6 +1085,10 @@ fn intent_keywords(tool: &str) -> Option<&'static [&'static str]> {
             "cold",
             "hot",
             "wind",
+            "like out",
+            "outside",
+            "degrees",
+            "humid",
         ],
         _ => return None,
     })
