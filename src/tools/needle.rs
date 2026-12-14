@@ -712,6 +712,15 @@ pub fn result_ttl(call: &ToolCall) -> Option<Duration> {
     if !is_read_only_call(call) {
         return None;
     }
+    // A re-check must read the store, not a cached answer.
+    if call
+        .arguments
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        == Some("check")
+    {
+        return None;
+    }
     let secs = match call.name.as_str() {
         "weather" | "web_search" => 600,
         "wikipedia" => 86_400,
@@ -943,6 +952,22 @@ pub fn validate_call(call: &ToolCall, query: &str) -> Option<bool> {
     let grounded_arg = |k: &str| text(k).is_some_and(|v| grounded(v, query));
     let date_ok = |k: &str| text(k).is_some_and(|v| parse_datetime_input(v).is_ok());
     let number = |k: &str| args.get(k).and_then(serde_json::Value::as_f64);
+    // Which event or reminder: its title from the user's words, or its id.
+    let target = || grounded_arg("title") || text("id").is_some();
+    // A relative move ("an hour later"): a nonzero whole number of minutes,
+    // with an amount the user actually said.
+    let shift_ok = || {
+        args.get("shift_minutes")
+            .and_then(serde_json::Value::as_i64)
+            .is_some_and(|m| m != 0)
+            && says_an_amount(query)
+    };
+    // An end time: a clock time ("10", "10 pm") or a full date/time.
+    let end_ok = |k: &str| {
+        text(k).is_none_or(|v| {
+            crate::tools::fast_router::parse_clock(v).is_some() || parse_datetime_input(v).is_ok()
+        })
+    };
     // The user must have said something about this tool, matched by whole words
     // or word starts ("display" must not count as "play").
     if let Some(keywords) = intent_keywords(&call.name) {
@@ -968,8 +993,13 @@ pub fn validate_call(call: &ToolCall, query: &str) -> Option<bool> {
         "calendar" => match action {
             "create" => grounded_arg("title") && date_ok("start"),
             // Find the event by its title or by when it starts ("my 3pm").
-            "delete" => grounded_arg("title") || date_ok("start"),
-            "move" => (grounded_arg("title") || date_ok("start")) && date_ok("new_start"),
+            "delete" => target() || date_ok("start"),
+            // A new start (and optionally a new end), or a shift in minutes.
+            "move" => {
+                (target() || date_ok("start"))
+                    && (date_ok("new_start") && end_ok("new_end") || shift_ok())
+            }
+            "rename" => (target() || date_ok("start")) && grounded_arg("new_title"),
             "day" => date_ok("date"),
             "today" | "tomorrow" | "upcoming" => true,
             _ => false,
@@ -977,7 +1007,8 @@ pub fn validate_call(call: &ToolCall, query: &str) -> Option<bool> {
         "reminders" => match action {
             "create" => grounded_arg("title") && text("due").is_none_or(|_| date_ok("due")),
             "complete" | "delete" => grounded_arg("title"),
-            "reschedule" => grounded_arg("title") && date_ok("due"),
+            "reschedule" => target() && (date_ok("due") || shift_ok()),
+            "rename" => target() && grounded_arg("new_title"),
             "list" => true,
             _ => false,
         },
@@ -1094,9 +1125,11 @@ pub fn is_read_only_call(call: &ToolCall) -> bool {
     match call.name.as_str() {
         "weather" | "web_search" | "wikipedia" | "calculator" | "screen_ocr" | "file_search"
         | "git_status" => true,
-        "calendar" => matches!(action, "today" | "tomorrow" | "upcoming" | "day"),
+        // "check" looks one event or reminder up again by id.
+        "calendar" => matches!(action, "today" | "tomorrow" | "upcoming" | "day" | "check"),
         "notes" => matches!(action, "search" | "read"),
-        "reminders" | "timer" => action == "list",
+        "reminders" => matches!(action, "list" | "check"),
+        "timer" => action == "list",
         "media_control" => action == "current",
         "volume" => action == "get",
         "memory" => matches!(action, "list" | "stale"),
@@ -1235,6 +1268,7 @@ fn intent_keywords(tool: &str) -> Option<&'static [&'static str]> {
             "calendar",
             "cal ",
             "move ",
+            "rename",
             "reschedule",
             "event",
             "meeting",
