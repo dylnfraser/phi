@@ -495,6 +495,67 @@ fn parse_datetime_ordered(raw: &str, now: NaiveDateTime) -> Result<NaiveDateTime
     ))
 }
 
+/// A new time for something that already has one ("move it to 7"): a time
+/// with no day keeps `original`'s day, and a bare hour ("7", "7:30") means
+/// whichever of AM/PM is closer to the original time. Anything naming a day
+/// ("friday at 7", "tomorrow") is parsed as usual.
+pub fn resolve_time_near(raw: &str, original: NaiveDateTime) -> Result<NaiveDateTime, String> {
+    use chrono::Timelike;
+    let lower = raw.trim().to_lowercase();
+    const DAY_WORDS: &[&str] = &[
+        "today",
+        "tonight",
+        "tomorrow",
+        "yesterday",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+        "mon",
+        "tue",
+        "tues",
+        "wed",
+        "thu",
+        "thur",
+        "thurs",
+        "fri",
+        "sat",
+        "sun",
+        "next",
+        "in",
+        "week",
+    ];
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    let names_day = words.iter().any(|w| DAY_WORDS.contains(w))
+        || lower.contains('-')
+        || lower.contains('/')
+        || words
+            .windows(2)
+            .any(|p| month_day(p[0], Some(p[1]), original.date()).is_some());
+    if names_day {
+        return parse_datetime_input(raw);
+    }
+    let time = parse_datetime_input(raw)?.time();
+    let explicit = lower.contains("am")
+        || lower.contains("pm")
+        || matches!(lower.as_str(), "noon" | "midnight")
+        || time.hour() > 12
+        || (lower.len() >= 3 && lower.chars().all(|c| c.is_ascii_digit()));
+    let time = if explicit {
+        time
+    } else {
+        // "7" for a 6 PM event means 7 PM.
+        let am = time.with_hour(time.hour() % 12).unwrap_or(time);
+        let pm = time.with_hour(time.hour() % 12 + 12).unwrap_or(time);
+        let dist = |t: NaiveTime| (t - original.time()).num_minutes().abs();
+        if dist(pm) < dist(am) { pm } else { am }
+    };
+    Ok(original.date().and_time(time))
+}
+
 /// "dec 20" / "20 dec" / "december 20th": that date this year, or next year
 /// if it has already passed.
 pub fn month_day(a: &str, b: Option<&str>, today: NaiveDate) -> Option<NaiveDate> {

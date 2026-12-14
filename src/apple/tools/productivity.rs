@@ -16,7 +16,10 @@ use crate::{
         },
         run_osascript,
     },
-    tools::{Tool, ToolOutput, ToolSchema, Undo, UndoSlot, productivity::parse_datetime_input},
+    tools::{
+        Tool, ToolOutput, ToolSchema, Undo, UndoSlot,
+        productivity::{parse_datetime_input, resolve_time_near},
+    },
 };
 
 /// Generates a locale-independent AppleScript block assigning `dt` to variable `var_name`.
@@ -318,8 +321,12 @@ impl Tool for RemindersTool {
                     if !native {
                         return Err(NEEDS_EVENTKIT.to_owned());
                     }
-                    let new_due = due.as_deref().map(parse_datetime_input).transpose()?;
                     let target = self.target(id, &title, false).await?;
+                    let new_due = match (due.as_deref(), target.due) {
+                        (Some(raw), Some(old)) => Some(resolve_time_near(raw, old)?),
+                        (Some(raw), None) => Some(parse_datetime_input(raw)?),
+                        (None, _) => None,
+                    };
                     let (before, after) =
                         eventkit::reschedule_reminder(target.id.clone(), new_due).await?;
                     let mut undo_args = json!({ "action": "reschedule", "id": before.id });
@@ -481,11 +488,19 @@ impl CalendarTool {
         if title.is_empty() && start.is_none() {
             return Err("which event? give its title or start time".to_owned());
         }
-        let matches = eventkit::find_events(EventQuery {
+        let mut matches = eventkit::find_events(EventQuery {
             title: (!title.is_empty()).then(|| title.to_owned()),
             at: start,
         })
         .await?;
+        // A guessed time shouldn't hide an event whose title matches.
+        if matches.is_empty() && !title.is_empty() && start.is_some() {
+            matches = eventkit::find_events(EventQuery {
+                title: Some(title.to_owned()),
+                at: None,
+            })
+            .await?;
+        }
         let what = match (title.is_empty(), start) {
             (false, _) => format!("calendar event matching '{title}'"),
             (true, Some(at)) => format!("calendar event at {}", at.format("%a %b %-d, %-I:%M %p")),
@@ -671,9 +686,10 @@ impl Tool for CalendarTool {
                     let to = new_start
                         .as_deref()
                         .ok_or("move needs 'new_start' (when it should start now)")?;
-                    let to = parse_datetime_input(to)?;
                     let at = start.as_deref().map(parse_datetime_input).transpose()?;
                     let target = self.target(id, &title, at).await?;
+                    // "7" means 7 on the event's own day (PM for an evening event).
+                    let to = resolve_time_near(to, target.start)?;
                     let (before, after) = eventkit::move_event(target.id.clone(), to).await?;
                     self.undo.set(
                         format!("moved '{}' back to {}", before.title, eventkit::format_span(before.start, before.end)),
