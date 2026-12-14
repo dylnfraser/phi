@@ -3,7 +3,8 @@
 //! - volume: Core Audio `IAudioEndpointVolume`
 //! - media: virtual media keys; current track via the system media session (GSMTC)
 //! - lock: `LockWorkStation`; display sleep: `SC_MONITORPOWER`
-//! - apps: `Start-Process` / `Stop-Process`
+//! - apps: `Start-Process` / `Stop-Process`; confirmed with `Get-Process` (name,
+//!   window title, or file description)
 //! - dark mode: `HKCU\...\Themes\Personalize` registry values
 //! - file search: Windows Search index, else a bounded home-directory walk
 //! - screenshot: .NET `Graphics.CopyFromScreen`
@@ -11,7 +12,7 @@
 
 use std::path::PathBuf;
 
-use super::{MediaAction, PowerAction, SysResult, SystemBackend, search};
+use super::{MediaAction, PowerAction, SysResult, SystemBackend, apps, search};
 use crate::{
     BoxFuture,
     platform::{escape_powershell, powershell, run},
@@ -111,6 +112,33 @@ $result.Lines | ForEach-Object {{ $_.Text }}"
     .await
 }
 
+/// Lists what [`apps::parse_windows_snapshot`] reads: the executable
+/// `Start-Process '<app>'` would run, if it is on `PATH` or in the App Paths
+/// registry (`X` line), and every process with its window title and file
+/// description (`P` lines). Tabs and line breaks in titles become spaces.
+fn running_apps_script(app: &str) -> String {
+    let name = escape_powershell(app);
+    format!(
+        r#"$ErrorActionPreference = 'SilentlyContinue'
+function Clean($s) {{ "$s" -replace '[\t\r\n]', ' ' }}
+$exe = (Get-Command -Name '{name}' -CommandType Application | Select-Object -First 1).Source
+if (-not $exe) {{
+  foreach ($root in 'HKCU:', 'HKLM:') {{
+    $key = $root + '\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{name}.exe'
+    $path = (Get-ItemProperty -LiteralPath $key).'(default)'
+    if ($path) {{ $exe = $path.Trim('"'); break }}
+  }}
+}}
+if ($exe) {{
+  $desc = (Get-Item -LiteralPath $exe).VersionInfo.FileDescription
+  "X`t$(Clean $exe)`t$(Clean $desc)"
+}}
+Get-Process | ForEach-Object {{
+  "P`t$($_.ProcessName)`t$(Clean $_.MainWindowTitle)`t$(Clean $_.Description)"
+}}"#
+    )
+}
+
 async fn ps(script: &str) -> SysResult<String> {
     run(powershell(script)).await
 }
@@ -203,6 +231,13 @@ if ($s) {{
                 }
             }
             Ok(())
+        })
+    }
+
+    fn is_app_running(&self, app: String) -> BoxFuture<'_, SysResult<bool>> {
+        Box::pin(async move {
+            let out = ps(&running_apps_script(&app)).await?;
+            apps::windows_app_running(&app, &apps::parse_windows_snapshot(&out))
         })
     }
 
