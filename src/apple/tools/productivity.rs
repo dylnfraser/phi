@@ -18,6 +18,7 @@ use crate::{
     },
     tools::{
         Tool, ToolOutput, ToolSchema, Undo, UndoSlot,
+        fast_router::resolve_time_range,
         productivity::{parse_datetime_input, resolve_time_near, with_day},
     },
 };
@@ -59,6 +60,13 @@ fn exact_time(dt: NaiveDateTime) -> String {
     dt.format("%Y-%m-%d %H:%M").to_string()
 }
 
+/// A nonzero `shift_minutes` argument.
+fn shift_arg(args: &Value) -> Option<i64> {
+    args.get("shift_minutes")
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+        .filter(|m| *m != 0)
+}
+
 const NEEDS_EVENTKIT: &str =
     "this needs native Calendar/Reminders access (EventKit), which isn't available here";
 
@@ -77,22 +85,30 @@ impl RemindersTool {
         Self {
             schema: ToolSchema::new(
                 "reminders",
-                "Create, list, complete, reschedule, or delete tasks in Apple Reminders (with optional due date, list name, and notes).",
+                "Create, list, complete, reschedule, rename, or delete tasks in Apple Reminders (with optional due date, list name, and notes).",
                 json!({
                     "type": "object",
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["create", "list", "complete", "reschedule", "delete"],
+                            "enum": ["create", "list", "complete", "reschedule", "rename", "delete"],
                             "description": "Reminder action"
                         },
                         "title": {
                             "type": "string",
-                            "description": "Title of the reminder (required for create/complete/reschedule/delete)"
+                            "description": "Title of the reminder (required for create/complete/reschedule/rename/delete)"
                         },
                         "due": {
                             "type": "string",
                             "description": "Due date/time ('YYYY-MM-DD HH:MM', 'tomorrow at 3pm', 'in 20 minutes'); the new one for reschedule"
+                        },
+                        "shift_minutes": {
+                            "type": "integer",
+                            "description": "For reschedule instead of 'due': move the due time by this many minutes (positive later, negative earlier)"
+                        },
+                        "new_title": {
+                            "type": "string",
+                            "description": "The new title for 'rename'"
                         },
                         "list": {
                             "type": "string",
@@ -194,6 +210,8 @@ impl Tool for RemindersTool {
         let due = str_arg(&args, "due");
         let list_name = str_arg(&args, "list");
         let notes = str_arg(&args, "notes");
+        let new_title = str_arg(&args, "new_title");
+        let shift = shift_arg(&args);
         // Undo calls address reminders by id (not part of the public schema).
         let id = str_arg(&args, "id");
 
@@ -322,10 +340,19 @@ impl Tool for RemindersTool {
                         return Err(NEEDS_EVENTKIT.to_owned());
                     }
                     let target = self.target(id, &title, false).await?;
-                    let new_due = match (due.as_deref(), target.due) {
-                        (Some(raw), Some(old)) => Some(resolve_time_near(raw, old)?),
-                        (Some(raw), None) => Some(parse_datetime_input(raw)?),
-                        (None, _) => None,
+                    let new_due = match (due.as_deref(), target.due, shift) {
+                        (Some(raw), Some(old), _) => Some(resolve_time_near(raw, old)?),
+                        (Some(raw), None, _) => Some(parse_datetime_input(raw)?),
+                        (None, Some(old), Some(minutes)) => {
+                            Some(old + chrono::Duration::minutes(minutes))
+                        }
+                        (None, None, Some(_)) => {
+                            return Err(format!(
+                                "{} has no due date to move; give the new one",
+                                target.describe()
+                            ));
+                        }
+                        (None, _, None) => None,
                     };
                     let (before, after) =
                         eventkit::reschedule_reminder(target.id.clone(), new_due).await?;
@@ -339,6 +366,39 @@ impl Tool for RemindersTool {
                         undo_args,
                     );
                     Ok(self.wrap_output(format!("rescheduled reminder {}", after.describe())))
+                }
+                "rename" => {
+                    if !native {
+                        return Err(NEEDS_EVENTKIT.to_owned());
+                    }
+                    let new_title = new_title.ok_or("rename needs 'new_title'")?;
+                    let target = self.target(id, &title, false).await?;
+                    let (before, after) =
+                        eventkit::rename_reminder(target.id.clone(), new_title).await?;
+                    self.undo.set(
+                        format!(
+                            "renamed reminder '{}' back to '{}'",
+                            after.title, before.title
+                        ),
+                        "reminders",
+                        json!({ "action": "rename", "id": before.id, "new_title": before.title }),
+                    );
+                    Ok(self.wrap_output(format!(
+                        "renamed reminder '{}' to {}",
+                        before.title,
+                        after.describe()
+                    )))
+                }
+                // Hidden: looks a reminder up again by id ("i don't see it").
+                "check" => {
+                    if !native {
+                        return Err(NEEDS_EVENTKIT.to_owned());
+                    }
+                    let id = id.ok_or("check needs the reminder's 'id'")?;
+                    Ok(self.wrap_output(match eventkit::get_reminder(id).await {
+                        Ok(r) => r.whereabouts(),
+                        Err(_) => "that reminder no longer exists in Reminders".to_owned(),
+                    }))
                 }
                 "delete" => {
                     if native {
@@ -396,13 +456,13 @@ impl CalendarTool {
         Self {
             schema: ToolSchema::new(
                 "calendar",
-                "Check the schedule in Apple Calendar (today, tomorrow, a given day, or the next N days), or create, move, or delete events. Find events to move/delete by title or by start time.",
+                "Check the schedule in Apple Calendar (today, tomorrow, a given day, or the next N days), or create, move, rename, or delete events. Find events to move/rename/delete by title or by start time. Move to a new start (and optionally a new end), or shift by minutes ('an hour later').",
                 json!({
                     "type": "object",
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["today", "tomorrow", "day", "upcoming", "create", "move", "delete"],
+                            "enum": ["today", "tomorrow", "day", "upcoming", "create", "move", "rename", "delete"],
                             "description": "Calendar action"
                         },
                         "date": {
@@ -417,15 +477,27 @@ impl CalendarTool {
                         },
                         "title": {
                             "type": "string",
-                            "description": "Event title (create; or which event to move/delete)"
+                            "description": "Event title (create; or which event to move/rename/delete)"
                         },
                         "start": {
                             "type": "string",
-                            "description": "Start date/time ('tomorrow at 3pm', 'friday at 10am'): the new event's for create, or the existing event's for move/delete ('my 3pm meeting')"
+                            "description": "Start date/time ('tomorrow at 3pm', 'friday at 10am'): the new event's for create, or the existing event's for move/rename/delete ('my 3pm meeting')"
                         },
                         "new_start": {
                             "type": "string",
-                            "description": "New start date/time for 'move'"
+                            "description": "New start date/time for 'move' ('7pm', 'friday at 10am')"
+                        },
+                        "new_end": {
+                            "type": "string",
+                            "description": "Optional new end time for 'move' ('10pm'), changing the length"
+                        },
+                        "shift_minutes": {
+                            "type": "integer",
+                            "description": "For 'move' instead of 'new_start': minutes to shift the event (positive later, negative earlier); keeps its length"
+                        },
+                        "new_title": {
+                            "type": "string",
+                            "description": "The new title for 'rename'"
                         },
                         "duration_minutes": {
                             "type": "integer",
@@ -585,6 +657,9 @@ impl Tool for CalendarTool {
         // Models sometimes split "thursday at 2pm" into date + start.
         let start = str_arg(&args, "start").map(|s| with_day(&s, date.as_deref()));
         let new_start = str_arg(&args, "new_start");
+        let new_end = str_arg(&args, "new_end");
+        let new_title = str_arg(&args, "new_title");
+        let shift = shift_arg(&args);
         let duration_minutes = args
             .get("duration_minutes")
             .and_then(Value::as_i64)
@@ -684,20 +759,73 @@ impl Tool for CalendarTool {
                     if !self.backend.use_native(eventkit::AVAILABLE)? {
                         return Err(NEEDS_EVENTKIT.to_owned());
                     }
-                    let to = new_start
-                        .as_deref()
-                        .ok_or("move needs 'new_start' (when it should start now)")?;
+                    if new_start.is_none() && shift.is_none() {
+                        return Err(
+                            "move needs 'new_start' (when it should start now) or 'shift_minutes'"
+                                .to_owned(),
+                        );
+                    }
                     let at = start.as_deref().map(parse_datetime_input).transpose()?;
                     let target = self.target(id, &title, at).await?;
-                    // "7" means 7 on the event's own day (PM for an evening event).
-                    let to = resolve_time_near(to, target.start)?;
-                    let (before, after) = eventkit::move_event(target.id.clone(), to).await?;
+                    let (to, end) = match (new_start.as_deref(), new_end.as_deref(), shift) {
+                        (Some(raw), Some(end_raw), _) => {
+                            let (s, e) = resolve_time_range(raw, end_raw, target.start)?;
+                            (s, Some(e))
+                        }
+                        // "7" means 7 on the event's own day (PM for an evening event).
+                        (Some(raw), None, _) => (resolve_time_near(raw, target.start)?, None),
+                        (None, _, Some(minutes)) => {
+                            (target.start + chrono::Duration::minutes(minutes), None)
+                        }
+                        (None, _, None) => unreachable!("checked above"),
+                    };
+                    let (before, after) = eventkit::move_event(target.id.clone(), to, end).await?;
                     self.undo.set(
-                        format!("moved '{}' back to {}", before.title, eventkit::format_span(before.start, before.end)),
+                        format!(
+                            "moved '{}' back to {}",
+                            before.title,
+                            eventkit::format_span(before.start, before.end)
+                        ),
                         "calendar",
-                        json!({ "action": "move", "id": before.id, "new_start": exact_time(before.start) }),
+                        json!({
+                            "action": "move",
+                            "id": before.id,
+                            "new_start": exact_time(before.start),
+                            "new_end": exact_time(before.end),
+                        }),
                     );
                     Ok(self.wrap_output(format!("moved {}", after.describe())))
+                }
+                "rename" => {
+                    if !self.backend.use_native(eventkit::AVAILABLE)? {
+                        return Err(NEEDS_EVENTKIT.to_owned());
+                    }
+                    let new_title = new_title.ok_or("rename needs 'new_title'")?;
+                    let at = start.as_deref().map(parse_datetime_input).transpose()?;
+                    let target = self.target(id, &title, at).await?;
+                    let (before, after) =
+                        eventkit::rename_event(target.id.clone(), new_title).await?;
+                    self.undo.set(
+                        format!("renamed '{}' back to '{}'", after.title, before.title),
+                        "calendar",
+                        json!({ "action": "rename", "id": before.id, "new_title": before.title }),
+                    );
+                    Ok(self.wrap_output(format!(
+                        "renamed '{}' to {}",
+                        before.title,
+                        after.describe()
+                    )))
+                }
+                // Hidden: looks an event up again by id ("i don't see it").
+                "check" => {
+                    if !self.backend.use_native(eventkit::AVAILABLE)? {
+                        return Err(NEEDS_EVENTKIT.to_owned());
+                    }
+                    let id = id.ok_or("check needs the event's 'id'")?;
+                    Ok(self.wrap_output(match eventkit::get_event(id).await {
+                        Ok(e) => e.whereabouts(),
+                        Err(_) => "that event no longer exists in your calendar".to_owned(),
+                    }))
                 }
                 "delete" => {
                     if self.backend.use_native(eventkit::AVAILABLE)? {

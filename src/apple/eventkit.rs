@@ -71,6 +71,20 @@ impl EventInfo {
         )
     }
 
+    /// Where the event is now: "'piano practice' is on Work, Mon Dec 14, 6:00-7:00 PM".
+    pub fn whereabouts(&self) -> String {
+        let cal = self
+            .calendar
+            .as_deref()
+            .map(|c| format!("on {c}"))
+            .unwrap_or_else(|| "on your calendar".to_owned());
+        format!(
+            "'{}' is {cal}, {}",
+            self.title,
+            format_span(self.start, self.end)
+        )
+    }
+
     pub fn duration_minutes(&self) -> i64 {
         (self.end - self.start).num_minutes().max(5)
     }
@@ -118,6 +132,21 @@ impl ReminderInfo {
             .unwrap_or_default();
         format!("'{}'{list}{due}", self.title)
     }
+
+    /// Where the reminder is now: "'call mom' is in Reminders, due Mon Dec 14, 8:00 PM".
+    pub fn whereabouts(&self) -> String {
+        let list = self
+            .list
+            .as_deref()
+            .map(|l| format!("in {l}"))
+            .unwrap_or_else(|| "in Reminders".to_owned());
+        let due = self
+            .due
+            .map(|d| format!(", due {}", d.format("%a %b %-d, %-I:%M %p")))
+            .unwrap_or_default();
+        let done = if self.completed { " (completed)" } else { "" };
+        format!("'{}' is {list}{due}{done}", self.title)
+    }
 }
 
 /// Which event(s) a delete or move refers to: by title, by start time, or both.
@@ -153,12 +182,27 @@ pub async fn delete_event_by_id(id: String) -> Result<EventInfo, String> {
     blocking(move || imp::delete_event_by_id(&id)).await
 }
 
-/// Moves an event to `new_start`, keeping its length. Returns (before, after).
+/// Moves an event to `new_start`, ending at `new_end` when given (otherwise
+/// keeping its length). Returns (before, after).
 pub async fn move_event(
     id: String,
     new_start: NaiveDateTime,
+    new_end: Option<NaiveDateTime>,
 ) -> Result<(EventInfo, EventInfo), String> {
-    blocking(move || imp::move_event(&id, new_start)).await
+    blocking(move || imp::move_event(&id, new_start, new_end)).await
+}
+
+/// Renames an event. Returns (before, after).
+pub async fn rename_event(id: String, title: String) -> Result<(EventInfo, EventInfo), String> {
+    blocking(move || imp::rename_event(&id, &title)).await
+}
+
+/// Renames a reminder. Returns (before, after).
+pub async fn rename_reminder(
+    id: String,
+    title: String,
+) -> Result<(ReminderInfo, ReminderInfo), String> {
+    blocking(move || imp::rename_reminder(&id, &title)).await
 }
 
 /// Lists open reminder titles joined by `", "`, from one list or all lists.
@@ -411,11 +455,16 @@ mod imp {
     pub fn move_event(
         id: &str,
         new_start: NaiveDateTime,
+        new_end: Option<NaiveDateTime>,
     ) -> Result<(EventInfo, EventInfo), String> {
         let manager = EventsManager::new();
         let before = event_info(&manager.get_event(id).map_err(err)?);
         let start = to_local(new_start)?;
-        let end = start + Duration::minutes(before.duration_minutes());
+        let end = match new_end {
+            Some(end) if end > new_start => to_local(end)?,
+            Some(_) => return Err("the new end time must be after the new start".to_owned()),
+            None => start + Duration::minutes(before.duration_minutes()),
+        };
         manager
             .update_event(
                 id,
@@ -427,6 +476,38 @@ mod imp {
             )
             .map_err(err)?;
         let after = event_info(&manager.get_event(id).map_err(err)?);
+        Ok((before, after))
+    }
+
+    pub fn rename_event(id: &str, title: &str) -> Result<(EventInfo, EventInfo), String> {
+        let manager = EventsManager::new();
+        let before = event_info(&manager.get_event(id).map_err(err)?);
+        manager
+            .update_event(
+                id,
+                &EventPatch {
+                    title: Some(title),
+                    ..Default::default()
+                },
+            )
+            .map_err(err)?;
+        let after = event_info(&manager.get_event(id).map_err(err)?);
+        Ok((before, after))
+    }
+
+    pub fn rename_reminder(id: &str, title: &str) -> Result<(ReminderInfo, ReminderInfo), String> {
+        let manager = RemindersManager::new();
+        let before = reminder_info(&manager.get_reminder(id).map_err(err)?);
+        manager
+            .update_reminder(
+                id,
+                &ReminderPatch {
+                    title: Some(title),
+                    ..Default::default()
+                },
+            )
+            .map_err(err)?;
+        let after = reminder_info(&manager.get_reminder(id).map_err(err)?);
         Ok((before, after))
     }
 
@@ -564,7 +645,17 @@ mod imp {
     pub fn delete_event_by_id(_: &str) -> Result<EventInfo, String> {
         no()
     }
-    pub fn move_event(_: &str, _: NaiveDateTime) -> Result<(EventInfo, EventInfo), String> {
+    pub fn move_event(
+        _: &str,
+        _: NaiveDateTime,
+        _: Option<NaiveDateTime>,
+    ) -> Result<(EventInfo, EventInfo), String> {
+        no()
+    }
+    pub fn rename_event(_: &str, _: &str) -> Result<(EventInfo, EventInfo), String> {
+        no()
+    }
+    pub fn rename_reminder(_: &str, _: &str) -> Result<(ReminderInfo, ReminderInfo), String> {
         no()
     }
     pub fn list_reminders(_: Option<&str>) -> Result<String, String> {
