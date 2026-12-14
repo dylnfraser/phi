@@ -63,11 +63,37 @@ impl ToolOutput {
     }
 }
 
+/// How to reverse a change a tool just made ("undo that").
+#[derive(Debug, Clone, PartialEq)]
+pub struct Undo {
+    /// What undoing does, e.g. "remove 'piano practice' from Work".
+    pub description: String,
+    /// The call that reverses the change (may use arguments, like `id`, that
+    /// aren't in the tool's public schema).
+    pub call: ToolCall,
+}
+
 /// Completed execution record for a matched tool call.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ToolExecution {
     pub tool: String,
     pub output: ToolOutput,
+    /// The call succeeded and may have changed something (not a read).
+    pub changed: bool,
+    /// How to reverse the change, when the tool supports it.
+    pub undo: Option<Undo>,
+}
+
+impl ToolExecution {
+    /// A read or informational result with nothing to undo.
+    pub fn read(tool: impl Into<String>, output: ToolOutput) -> Self {
+        Self {
+            tool: tool.into(),
+            output,
+            changed: false,
+            undo: None,
+        }
+    }
 }
 
 /// Extensible, stateful, asynchronous tool interface.
@@ -80,6 +106,36 @@ pub trait Tool: Send + Sync {
 
     /// Executes the tool with its parsed JSON `arguments` object (not the raw router array).
     fn execute(&self, args: Value) -> BoxFuture<'_, Result<ToolOutput, String>>;
+
+    /// After a successful change, how to reverse it. Tools record this during
+    /// `execute`; it is taken right after, once per call. Default: no undo.
+    fn take_undo(&self) -> Option<Undo> {
+        None
+    }
+}
+
+/// One-slot holder tools use to record the undo for their latest change.
+#[derive(Default)]
+pub struct UndoSlot(std::sync::Mutex<Option<Undo>>);
+
+impl UndoSlot {
+    pub fn set(&self, description: impl Into<String>, name: &str, arguments: Value) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(Undo {
+            description: description.into(),
+            call: ToolCall {
+                name: name.to_owned(),
+                arguments,
+            },
+        });
+    }
+
+    pub fn clear(&self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    pub fn take(&self) -> Option<Undo> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
 }
 
 /// Ergonomic closure-backed [`Tool`] adapter for quick synchronous tools.

@@ -17,5 +17,5 @@ pub use productivity::{TimerTool, fuzzy_match_title};
 pub use system::{
     AppLauncherTool, FileSearchTool, MediaControlTool, ScreenOcrTool, SystemStateTool, VolumeTool,
 };
-pub use tool::{FnTool, Tool, ToolCall, ToolExecution, ToolOutput, ToolSchema};
+pub use tool::{FnTool, Tool, ToolCall, ToolExecution, ToolOutput, ToolSchema, Undo, UndoSlot};
 pub use web::{SearchBackend, WeatherTool, WebSearchTool, WikipediaTool};
