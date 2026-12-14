@@ -13,7 +13,7 @@ panic = "abort"
 strip = true
 
 [dependencies]
-needle-core = "0.3.0"
+needle-core = { version = "0.3.0", features = ["parallel"] }
 needle-infer = "0.3.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
