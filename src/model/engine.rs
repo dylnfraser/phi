@@ -3,6 +3,7 @@ use std::{
     time::Instant,
 };
 
+use serde_json::json;
 use tokio::task::JoinSet;
 
 use crate::{
@@ -23,6 +24,39 @@ something required is missing, reply with one short question instead of calling.
 const UNDO_DEPTH: usize = 20;
 /// Tools offered to the LLM per tool-calling request.
 const LLM_TOOL_COUNT: usize = 4;
+/// Tools offered to Needle for a self-contained request to do something.
+const NEEDLE_ACTION_TOOLS: usize = 3;
+
+/// Who picks tools for requests (`action_router` setting).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActionRouter {
+    /// The LLM when the server can call tools; Needle (local) when it can't.
+    #[default]
+    Auto,
+    /// Only the LLM: if the server can't pick tools, nothing runs.
+    Llm,
+    /// Only Needle (to compare, or to keep requests off the LLM server).
+    Needle,
+}
+
+impl ActionRouter {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "llm" => Some(Self::Llm),
+            "needle" => Some(Self::Needle),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Llm => "llm",
+            Self::Needle => "needle",
+        }
+    }
+}
 
 const DEFAULT_MAX_HISTORY_MESSAGES: usize = 40;
 
@@ -132,6 +166,14 @@ pub struct Model {
     last_changes: Vec<String>,
     /// Turns an unfinished request stays open for (see `track_pending`).
     pending_action: u8,
+    /// The calendar event or reminder the last change touched: (tool, id).
+    last_item: Option<(String, String)>,
+    /// Where every tool call is logged (JSON lines), if anywhere.
+    tool_log: Option<std::path::PathBuf>,
+    /// Who picks tools for requests to do something.
+    action_router: ActionRouter,
+    /// Which router produced this turn's calls (for the tool log).
+    router: std::sync::Mutex<&'static str>,
 }
 
 impl Model {
@@ -180,6 +222,10 @@ impl Model {
             undo_stack: Vec::new(),
             last_changes: Vec::new(),
             pending_action: 0,
+            last_item: None,
+            tool_log: None,
+            action_router: ActionRouter::Auto,
+            router: std::sync::Mutex::new(""),
         }
     }
 
@@ -188,6 +234,54 @@ impl Model {
     pub fn with_llm_tool_calls(mut self, enabled: bool) -> Self {
         self.llm_tool_calls = enabled;
         self
+    }
+
+    /// Appends every tool call (request, tool, arguments, result) to `path` as
+    /// JSON lines, to see exactly what ran.
+    pub fn with_tool_log(mut self, path: Option<std::path::PathBuf>) -> Self {
+        self.tool_log = path;
+        self
+    }
+
+    fn log_executions(&self, request: &str, executions: &[ToolExecution]) {
+        use std::io::Write as _;
+        let Some(path) = &self.tool_log else {
+            return;
+        };
+        if executions.iter().all(|e| e.tool == "instant") {
+            return;
+        }
+        let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        else {
+            return;
+        };
+        let router = self.router.lock().map(|r| *r).unwrap_or("");
+        for exec in executions.iter().filter(|e| e.tool != "instant") {
+            let output: String = exec.output.as_str().chars().take(500).collect();
+            let line = json!({
+                "time": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                "request": request,
+                "router": router,
+                "tool": exec.tool,
+                "arguments": exec.arguments,
+                "changed": exec.changed,
+                "result": output,
+            });
+            let _ = writeln!(file, "{line}");
+        }
+    }
+
+    /// Chooses who picks tools for requests to do something (see [`ActionRouter`]).
+    pub fn with_action_router(mut self, router: ActionRouter) -> Self {
+        self.action_router = router;
+        self
+    }
+
+    pub fn set_action_router(&mut self, router: ActionRouter) {
+        self.action_router = router;
     }
 
     pub fn set_llm_tool_calls(&mut self, enabled: bool) {
@@ -306,7 +400,11 @@ impl Model {
 
     /// Whether these instant answers should be phrased by the LLM.
     fn phrase_direct(&self, executions: &[ToolExecution]) -> bool {
+        // Confirmed changes are shown exactly as the tool read them back
+        // ("deleted 'piano practice' on Work, ..."): rephrasing could misstate
+        // what happened, and it costs an LLM call.
         self.conversational_direct
+            && !executions.iter().any(|e| e.changed)
             && executions.iter().any(|e| {
                 self.conversational_tools
                     .iter()
@@ -405,21 +503,31 @@ impl Model {
     ) -> Result<(Vec<ToolExecution>, Option<Vec<(String, String)>>), FernError> {
         // "try again" / "it isn't added" after a turn where nothing ran:
         // route the request it refers to.
+        // "move it to 7", "remove it": the item the last change touched.
+        if let Some(call) = self.follow_up_on_item(req) {
+            self.set_router("follow-up");
+            return Ok((self.needle.execute_calls(vec![call]).await?, None));
+        }
         let retried = self.retry_target(req);
         let req = retried.as_deref().unwrap_or(req);
         if try_fast_route(req).is_some() {
+            self.set_router("instant");
             return Ok((self.evaluate_tools_chained(req).await?, None));
         }
-        // Requests to do something: the LLM picks tools faster (~1 s) and more
-        // accurately than Needle (~2-5 s) and sees the conversation. Needle is
-        // the fallback when the server can't call tools.
-        if self.llm_tool_calls && self.wants_action(req) {
-            let (llm, context) =
-                tokio::join!(self.llm_tool_executions(req), self.collect_dynamic(req));
-            if let Some(executions) = llm? {
-                return Ok((executions, Some(context)));
+        // Requests to do something, and questions some tool could answer: see
+        // `pick_action_calls`. Needle alone handles them when tool calling is
+        // off or the router is set to `needle`.
+        if self.llm_tool_calls
+            && self.action_router != ActionRouter::Needle
+            && (self.wants_action(req) || self.needle.has_relevant_tools(req))
+        {
+            let (calls, context) =
+                tokio::join!(self.pick_action_calls(req), self.collect_dynamic(req));
+            if let Some(calls) = calls? {
+                return Ok((self.run_in_order(calls).await?, Some(context)));
             }
         }
+        self.set_router("needle");
         // Headed for Needle (1-2 s): meanwhile fetch context and have the LLM
         // server process system + history + the user's words, so the final
         // request only needs to process tool results and context.
@@ -477,13 +585,10 @@ impl Model {
         parts.join("\n")
     }
 
-    /// Offers the most relevant tools to the LLM and runs the calls it makes,
-    /// after the same argument checks Needle's calls get. `None` when the
-    /// server can't call tools (or the request failed), so Needle can try.
-    async fn llm_tool_executions(
-        &self,
-        req: &str,
-    ) -> Result<Option<Vec<ToolExecution>>, FernError> {
+    /// Offers the most relevant tools to the LLM and returns the calls it makes
+    /// that pass the same argument checks Needle's calls get. `None` when the
+    /// server can't call tools (or the request failed).
+    async fn llm_action_calls(&self, req: &str) -> Result<Option<Vec<ToolCall>>, FernError> {
         let grounding = self.recent_user_text(req);
         let last_tools: Vec<String> = self
             .stats
@@ -509,12 +614,75 @@ impl Model {
             Ok(Some(turn)) => turn.calls,
             _ => return Ok(None),
         };
-        let calls: Vec<ToolCall> = calls
+        Ok(Some(self.checked(calls, &grounding)))
+    }
+
+    /// Needle's calls for a self-contained request, over the few most relevant
+    /// tools, after the same checks.
+    async fn needle_action_calls(&self, req: &str) -> Result<Vec<ToolCall>, FernError> {
+        let calls = self.needle.route_action(req, NEEDLE_ACTION_TOOLS).await?;
+        Ok(self.checked(calls, req))
+    }
+
+    fn checked(&self, calls: Vec<ToolCall>, grounding: &str) -> Vec<ToolCall> {
+        calls
             .into_iter()
-            .map(|call| crate::tools::fast_router::fill_calendar_name(call, &grounding))
-            .filter(|call| crate::tools::needle::validate_call(call, &grounding) != Some(false))
-            .collect();
-        Ok(Some(self.needle.execute_calls(calls).await?))
+            .map(|call| crate::tools::fast_router::fill_calendar_name(call, grounding))
+            .filter(|call| crate::tools::needle::validate_call(call, grounding) != Some(false))
+            .collect()
+    }
+
+    /// Picks the calls for a request: the LLM when the server can call tools
+    /// (about 1 s, accurate, and it sees the conversation). If it can't (server
+    /// down, no tool support), `auto` hands the request to Needle, which runs
+    /// locally; `llm` doesn't. `None` means fall through to Needle.
+    async fn pick_action_calls(&self, req: &str) -> Result<Option<Vec<ToolCall>>, FernError> {
+        let from_llm = self.llm_action_calls(req).await?;
+        self.set_router("llm");
+        match (from_llm, self.action_router) {
+            (Some(calls), _) => Ok(Some(calls)),
+            (None, ActionRouter::Llm) => Ok(Some(Vec::new())),
+            (None, _) if self.depends_on_conversation(req) => {
+                // Needle can't resolve "it"/"that" without the conversation.
+                Ok(Some(Vec::new()))
+            }
+            (None, _) => {
+                self.set_router("needle");
+                Ok(Some(self.needle_action_calls(req).await?))
+            }
+        }
+    }
+
+    /// Whether the request only makes sense with the conversation: pronouns
+    /// ("move it"), answers to Fern's question, or details for an open request.
+    fn depends_on_conversation(&self, req: &str) -> bool {
+        const REFS: &[&str] = &[
+            "it", "that", "this", "them", "those", "these", "again", "back", "one", "same",
+        ];
+        let lower = req.to_lowercase();
+        lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| REFS.contains(&w))
+            || self
+                .history
+                .last()
+                .is_some_and(|m| m.role == Role::Assistant && m.content.trim_end().ends_with('?'))
+            || (self.pending_action > 0 && !is_action_request(req) && !mentions_action(req))
+    }
+
+    fn set_router(&self, name: &'static str) {
+        if let Ok(mut router) = self.router.lock() {
+            *router = name;
+        }
+    }
+
+    /// Runs calls one at a time, in order ("update" may arrive as delete + create).
+    async fn run_in_order(&self, calls: Vec<ToolCall>) -> Result<Vec<ToolExecution>, FernError> {
+        let mut executions = Vec::with_capacity(calls.len());
+        for call in calls {
+            executions.extend(self.needle.execute_calls(vec![call]).await?);
+        }
+        Ok(executions)
     }
 
     /// Handles "undo that": reverses the most recent change.
@@ -543,8 +711,133 @@ impl Model {
         }))
     }
 
+    /// A short follow-up about the calendar event or reminder the last change
+    /// touched: "remove it", "update it to 7", "move that to friday", "mark it
+    /// done". Resolved by id, so it can't hit the wrong item.
+    fn follow_up_on_item(&self, req: &str) -> Option<ToolCall> {
+        let (tool, id) = self.last_item.clone()?;
+        let mut norm: String = req
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric() || c.is_whitespace() || *c == ':')
+            .collect();
+        for filler in [
+            "actually ",
+            "please ",
+            "can you ",
+            "could you ",
+            "ok ",
+            "okay ",
+            "now ",
+        ] {
+            norm = norm.replace(filler, "");
+        }
+        let norm = norm.split_whitespace().collect::<Vec<_>>().join(" ");
+        let norm = norm.trim_end_matches(" please").trim();
+        const REFS: [&str; 7] = [
+            "it",
+            "that",
+            "this",
+            "the event",
+            "that event",
+            "the reminder",
+            "that reminder",
+        ];
+        let (verb, rest) = norm.split_once(' ')?;
+        let rest = rest.trim();
+        let call = |args: serde_json::Value| ToolCall {
+            name: tool.clone(),
+            arguments: args,
+        };
+        // Delete: "remove it", "cancel that event", "get rid of it".
+        let rest_del = rest.strip_prefix("rid of ").unwrap_or(rest);
+        if matches!(
+            verb,
+            "remove" | "delete" | "cancel" | "drop" | "scrap" | "trash" | "get"
+        ) && REFS.contains(&rest_del)
+        {
+            return Some(call(json!({ "action": "delete", "id": id })));
+        }
+        if tool == "reminders"
+            && matches!(
+                norm,
+                "mark it done"
+                    | "mark that done"
+                    | "complete it"
+                    | "check it off"
+                    | "mark it complete"
+            )
+        {
+            return Some(call(json!({ "action": "complete", "id": id })));
+        }
+        // Move: "update it to 7", "make it 7:30pm", "push that to friday".
+        if matches!(
+            verb,
+            "move"
+                | "update"
+                | "change"
+                | "push"
+                | "reschedule"
+                | "make"
+                | "set"
+                | "shift"
+                | "bump"
+        ) {
+            let mut when = rest;
+            for r in REFS
+                .iter()
+                .chain(["the time", "the time of it", "its time"].iter())
+            {
+                if let Some(after) = when.strip_prefix(r) {
+                    when = after.trim();
+                    break;
+                }
+            }
+            let when = when
+                .trim_start_matches("back ")
+                .trim_start_matches("to ")
+                .trim_start_matches("for ")
+                .trim_start_matches("at ")
+                .trim();
+            if when.is_empty()
+                || when == rest
+                || !when.chars().any(|c| c.is_ascii_digit())
+                    && !when.split_whitespace().any(|w| {
+                        matches!(w, "noon" | "midnight" | "tomorrow" | "today" | "tonight")
+                            || w.ends_with("day")
+                    })
+            {
+                return None;
+            }
+            let action = if tool == "reminders" {
+                "reschedule"
+            } else {
+                "move"
+            };
+            let key = if tool == "reminders" {
+                "due"
+            } else {
+                "new_start"
+            };
+            return Some(call(json!({ "action": action, "id": id, key: when })));
+        }
+        None
+    }
+
     /// Records this turn's confirmed changes, returning the previous turn's.
-    fn note_changes(&mut self, executions: &[ToolExecution]) -> Vec<String> {
+    fn note_changes(&mut self, request: &str, executions: &[ToolExecution]) -> Vec<String> {
+        // Remember the calendar event or reminder just touched, for "it".
+        for exec in executions.iter().filter(|e| e.changed) {
+            if exec.tool == "calendar" || exec.tool == "reminders" {
+                self.last_item = exec
+                    .undo
+                    .as_ref()
+                    .and_then(|u| u.call.arguments.get("id"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(|id| (exec.tool.clone(), id.to_owned()));
+            }
+        }
+        self.log_executions(request, executions);
         let now = executions
             .iter()
             .filter(|e| e.changed)
@@ -582,11 +875,14 @@ impl Model {
         let wants_action = self.wants_action(req);
         let (tool_executions, prefetched_context) = self.tools_and_context(req).await?;
         self.record_undos(&tool_executions);
-        let previous_changes = self.note_changes(&tool_executions);
+        let previous_changes = self.note_changes(req, &tool_executions);
         self.track_pending(req, &tool_executions);
         // Any reply that says something was done when nothing changed gets
         // corrected (unless it's about the previous turn's confirmed change).
-        let unconfirmed = !tool_executions.iter().any(|e| e.changed) && previous_changes.is_empty();
+        // Only "it isn't added" right after a confirmed change may talk about
+        // that earlier change without a correction.
+        let unconfirmed = !tool_executions.iter().any(|e| e.changed)
+            && (previous_changes.is_empty() || !is_retry_request(req));
         let tool_ms = turn_start.elapsed().as_millis() as u64;
         let tools_invoked: Vec<String> = tool_executions.iter().map(|e| e.tool.clone()).collect();
 
@@ -671,11 +967,14 @@ impl Model {
         let wants_action = self.wants_action(req);
         let (tool_executions, prefetched_context) = self.tools_and_context(req).await?;
         self.record_undos(&tool_executions);
-        let previous_changes = self.note_changes(&tool_executions);
+        let previous_changes = self.note_changes(req, &tool_executions);
         self.track_pending(req, &tool_executions);
         // Any reply that says something was done when nothing changed gets
         // corrected (unless it's about the previous turn's confirmed change).
-        let unconfirmed = !tool_executions.iter().any(|e| e.changed) && previous_changes.is_empty();
+        // Only "it isn't added" right after a confirmed change may talk about
+        // that earlier change without a correction.
+        let unconfirmed = !tool_executions.iter().any(|e| e.changed)
+            && (previous_changes.is_empty() || !is_retry_request(req));
         let tool_ms = turn_start.elapsed().as_millis() as u64;
         let tools_invoked: Vec<String> = tool_executions.iter().map(|e| e.tool.clone()).collect();
 
@@ -1247,6 +1546,33 @@ fn mentions_action(req: &str) -> bool {
         "push",
         "undo",
         "set",
+        "start",
+        "stop",
+        "turn",
+        "flip",
+        "switch",
+        "crank",
+        "bump",
+        "raise",
+        "lower",
+        "mute",
+        "unmute",
+        "open",
+        "close",
+        "quit",
+        "launch",
+        "play",
+        "pause",
+        "skip",
+        "lock",
+        "enable",
+        "disable",
+        "toggle",
+        "run",
+        "increase",
+        "decrease",
+        "dim",
+        "silence",
     ];
     req.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())

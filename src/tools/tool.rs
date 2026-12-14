@@ -82,6 +82,8 @@ pub struct ToolExecution {
     pub changed: bool,
     /// How to reverse the change, when the tool supports it.
     pub undo: Option<Undo>,
+    /// The arguments the tool was called with (`Null` for instant answers).
+    pub arguments: Value,
 }
 
 impl ToolExecution {
@@ -92,6 +94,7 @@ impl ToolExecution {
             output,
             changed: false,
             undo: None,
+            arguments: Value::Null,
         }
     }
 }

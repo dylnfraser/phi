@@ -595,7 +595,8 @@ impl LlmBackend for OpenAiCompatBackend {
                     model: &self.config.model,
                     messages,
                     // A call fits easily; a text reply here is only a fallback.
-                    max_tokens: Some(self.config.max_tokens.unwrap_or(384).min(200)),
+                    // A call fits easily; a long text reply here would be thrown away.
+                    max_tokens: Some(self.config.max_tokens.unwrap_or(384).min(120)),
                     stream: false,
                     cache_prompt: self.config.cache_prompt,
                     stream_options: None,
