@@ -112,7 +112,7 @@ File search always falls back to a bounded home-directory walk when no OS index 
    ```
 5. **Run Fern**:
    ```bash
-   cargo run --release                  # Interactive REPL
+   cargo run --release                  # Full-screen chat UI (or `-- --plain` for a line REPL)
    cargo run --release -- "2 + 2 * 10"  # Single-shot query
    cargo run --release -- --daemon      # Voice daemon (global hotkey or Enter)
    cargo run --release -- --listen      # One voice turn, then exit (bind to a desktop shortcut)
@@ -153,6 +153,7 @@ disabled_tools = ["screen_ocr"]
 | `eventkit` | ✅ | Native Calendar & Reminders via EventKit (implies `macos`). Without it, those tools use AppleScript. |
 | `vision` | ✅ | On-device screen OCR via Apple Vision (implies `macos`). Without it, OCR uses Tesseract. |
 | `hotkey` | ✅ | Global hotkey on Linux (X11) and Windows via `global-hotkey`. Without it, the daemon uses Enter. |
+| `tui` | ✅ | Full-screen terminal UI (`ratatui`). Without it, `fern` uses the line REPL. |
 
 ```bash
 cargo build --release --no-default-features                 # minimal cross-platform core
@@ -172,7 +173,8 @@ src/
 ├── platform.rs            # Os detection, notifications, speech commands, PowerShell, `which`
 ├── error.rs               # Unified FernError enum
 ├── cli/
-│   ├── repl.rs            # Interactive REPL & slash commands
+│   ├── tui.rs             # Full-screen chat UI (ratatui): chat, input box, status bar
+│   ├── repl.rs            # Line REPL fallback & shared slash commands
 │   ├── server.rs          # Zero-dep localhost HTTP API (/health, /prompt, /stats)
 │   └── doctor.rs          # `fern --doctor` capability report
 ├── context/               # Ambient facts, live providers (system.rs), tiered MemoryStore + MemoryTool
@@ -208,19 +210,54 @@ tests/                     # core_tests.rs, caldav_tests.rs (all OSes), macos_te
 
 ---
 
-## REPL Commands & Local HTTP API
+## Terminal UI, Commands & Local HTTP API
 
-### REPL Commands
+### Terminal UI
+
+Running `fern` in a terminal starts an inline chat. The conversation prints into your terminal's normal scrollback, so you scroll, search, and select with the terminal as usual; only the input box and a one-line status stay pinned at the bottom:
+
+```
+you
+  what's on my calendar today?
+
+fern
+  you've got riley's birthday today, and pilates at 8:30.
+  llm · calendar · 1.1 s · first token 380 ms · 310 tok
+
+system
+  saved city: Springfield, OH
+
+╭──────────────────────────────────────────────────────────────────╮
+│› ask fern anything · / for commands                              │
+╰──────────────────────────────────────────────────────────────────╯
+ ● gemma-4-E2B-it · Q8_0                          18 tools · ctx 310/2048
+```
+
+- **Replies stream in line by line**, with a footer showing how they were answered: `⚡ instant` (no LLM) or `llm`, plus tools used, time, time to first token, and tokens.
+- **Personality:** Fern answers like a quick, warm friend texting back: lowercase, short, no filler, no unprompted offers. Device context (battery, network, clipboard) is only shared with the model when you ask about it, and emoji are stripped unless you use them first (`emoji` setting).
+- **Conversational replies** (on by default): instant tool answers such as calendar events, timers, or math are handed to the LLM to phrase naturally. If the LLM is unreachable you get the raw answer instead. Turn it off with `/config set conversational_replies false` for raw, zero-LLM answers.
+- **The status line** shows server state (green online, yellow loading, red offline), the model, tool count, and context use against the server's window.
+- **Command menu:** type `/` to open it. Each entry shows the command, its arguments, a description, and its category and alias; it filters as you type and continues into subcommands (`/memory ` → list, set, delete…), setting keys with their current values (`/config set `), and memory keys (`/memory delete `). `↑`/`↓` select, `tab` completes, `enter` runs (or completes when arguments are needed), `esc` closes.
+- **Settings editor:** `/config` opens an editor grouped by category. `↑`/`↓` move, `enter` toggles on/off settings or edits text, `←`/`→` cycle choices, typing filters, `esc` closes. Each setting shows its description and whether it applies immediately or after a restart (↻); changes are saved to your config file right away.
+- **Keys:** `enter` send · `alt+enter`/`ctrl+j` newline · `↑`/`↓` input history · `ctrl+c` stop the reply, then clear input, then quit · `esc` stop/clear.
+- `fern --plain`, piped input, or a terminal that can't report its cursor position uses the line-based REPL instead.
+
+### Commands
 | Command | Action |
 |---|---|
+| `/help` | List commands and keys |
 | `/reset` | Clear conversation history |
-| `/context` | Show pinned ambient facts and history length |
-| `/tools` | List all registered tools |
-| `/remember <key> <fact>` | Save a permanent `Core` memory fact |
-| `/forget <key>` | Delete a persisted memory fact |
+| `/context` | Show pinned facts and history length |
+| `/tools` | List registered tools |
+| `/memory` | List saved memories (key, tier, value, expiry) |
+| `/memory set <key> <value>` | Add or edit a memory (keeps an existing memory's tier and expiry) |
+| `/memory delete <key>` | Delete a memory (`/forget <key>` also works) |
+| `/remember <key> <fact>` | Save a `Core` fact that is always in context |
 | `/memory stale` / `/memory prune` | Inspect or delete expired & stale (>90d) non-core memories |
-| `/stats` | Session turn count, zero-LLM %, average latency, last turn breakdown |
-| `/speak` | Toggle sentence-pipelined TTS output |
+| `/config` | Open the settings editor (lists settings in the plain REPL) |
+| `/config set <key> <value>` | Change a setting and save it to that file (`conversational_replies` applies immediately; others on restart) |
+| `/stats` | Turns, zero-LLM %, average latency, and last turn breakdown |
+| `/speak` | Toggle spoken replies |
 | `/listen` | Capture and transcribe a voice prompt |
 | `/exit` | Quit Fern |
 

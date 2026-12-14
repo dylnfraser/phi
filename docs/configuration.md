@@ -12,6 +12,19 @@ Start from [`fern.example.toml`](../fern.example.toml). Unknown keys are ignored
 
 Run `fern --doctor` to see the effective toolsets, backends, and hotkey.
 
+## Editing settings
+
+- **`/config`** opens the settings editor: settings grouped by category with their current values and descriptions. Enter toggles on/off settings or edits text, ←/→ cycle choices, typing filters, Esc closes. Settings marked ↻ apply after a restart; the rest apply immediately.
+- **`/config set <key> <value>`** does the same from the prompt (the `/` menu completes keys and shows current values).
+- Both validate the value for the setting's type before saving, then update only that line of the config file, keeping your comments and other settings.
+- **`fern --config-schema`** prints a JSON Schema of every setting, for editor autocomplete and validation. With [Taplo](https://taplo.tamasfe.dev/) / Even Better TOML, save it and point your config at it:
+  ```bash
+  fern --config-schema > ~/.config/fern/schema.json
+  ```
+  ```toml
+  #:schema ./schema.json
+  ```
+
 ---
 
 ## LLM backend
@@ -36,12 +49,14 @@ Run `fern --doctor` to see the effective toolsets, backends, and hotkey.
 | `weights_path` | `FERN_WEIGHTS` | `weights/needle3.cact` (or `needle2.cact` if only v2 exists) | Needle weights. |
 | `needle_max_new_tokens` | | `96` | |
 | `needle_top_k_tools` | | `5` | Tools shown to Needle per query (`0` = all). v2 ranks tools with its retrieval head; v3 ranks by keyword overlap and skips Needle entirely when no tool matches (small talk goes straight to the LLM). Fewer tools means a much shorter prompt: on an 8-core laptop v3 takes ~2-7 s with 5 tools vs ~15 s with all 18. |
-| `needle_confidence_threshold` | | `0.55` | v3 only: calls its confidence head scores below this are dropped and the query goes to the LLM (it reliably rejects calls with missing or misplaced arguments). v2 weights have no usable confidence head and use keyword checks instead. |
+| `needle_confidence_threshold` | | `0.55` | v3 only: calls its confidence head scores below this are dropped and the query goes to the LLM (it reliably rejects calls with missing or misplaced arguments). The check costs about as much as routing itself, so it only runs for calls that change something (create, delete, play, open, ...); read-only calls (weather, search, listing the calendar) skip it. Routing decisions are also cached for 10 minutes, so repeated wording returns instantly. v2 weights have no usable confidence head and use keyword checks instead. |
 
 ## Tools
 
 | Key | Env | Default | Description |
 |---|---|---|---|
+| `emoji` | `FERN_EMOJI` | `mirror` | When replies may contain emoji: `mirror` (only if your message has one), `never`, or `allow`. Enforced by Fern, since small models don't reliably follow "no emoji" instructions. |
+| `conversational_replies` | `FERN_CONVERSATIONAL_REPLIES` | `true` | Have the LLM phrase instant tool answers (calendar, timers, math, ...) as natural replies. Falls back to the raw answer if the LLM is unreachable. `false` keeps instant answers zero-LLM. |
 | `toolsets` | `FERN_TOOLSETS` | every toolset available on this platform | Any of `core`, `web`, `dev`, `system`, `apple`, `caldav` (`macos` is an alias for `apple`). Unknown or unavailable names are skipped with a warning. If two toolsets provide the same tool id, the later one wins. |
 | `disabled_tools` | `FERN_DISABLED_TOOLS` | none | Tool ids to leave out, e.g. `["shell", "screen_ocr"]`. |
 | `media_player` | `FERN_MEDIA_PLAYER` | macOS: `Music`; Linux: active MPRIS player | Default player for `media_control` when a request doesn't name one. On Linux this is a `playerctl` player name (`spotify`, `firefox`, `vlc`). Ignored on Windows. |
@@ -71,7 +86,7 @@ Tool ids: `calculator`, `memory`, `timer`, `weather`, `wikipedia`, `web_search`,
 | Key | Env | Default | Description |
 |---|---|---|---|
 | `memory_path` | `FERN_MEMORY_PATH` | `<config dir>/memory.json` | Persistent memory store. |
-| `context_providers` | `FERN_CONTEXT_PROVIDERS` | `["time", "battery", "network"]` | Live context sent with LLM turns: any of `time`, `battery`, `network`, `clipboard`, `active_app`. Works on macOS, Linux, and Windows. |
+| `context_providers` | `FERN_CONTEXT_PROVIDERS` | `["time", "battery", "network"]` | Live context available to LLM turns: any of `time`, `battery`, `network`, `clipboard`, `active_app`. Works on macOS, Linux, and Windows. Only `time` is always sent; the others are included only when your message is about them (battery/charging, wifi/internet, clipboard/copied, app/window), so the model doesn't bring them up unprompted. |
 | `clipboard_context` | `FERN_CLIPBOARD_CONTEXT` | `false` | Shortcut for adding `clipboard` to `context_providers`. |
 
 ## Voice

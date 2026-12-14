@@ -19,6 +19,13 @@ loading_wait_secs = 120
 needle_confidence_threshold = 0.55
 needle_top_k_tools = 5
 
+# Emoji in replies: "mirror" (only if you used one), "never", or "allow".
+emoji = "mirror"
+
+# Have the LLM phrase instant answers (calendar, timers, math) conversationally.
+# false = raw zero-LLM answers.
+conversational_replies = true
+
 # --- Tools -------------------------------------------------------------------
 # Default: every toolset available on this platform.
 # core = calculator, memory, timer      web = weather, wikipedia, web_search
