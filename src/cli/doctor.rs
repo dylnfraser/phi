@@ -26,9 +26,23 @@ fn helper_commands(os: Os) -> &'static [(&'static str, &'static [&'static str])]
         Os::Linux => &[
             ("volume", &["wpctl", "pactl", "amixer"]),
             ("media", &["playerctl"]),
-            ("lock/sleep", &["loginctl", "xdg-screensaver", "xset"]),
+            ("lock", &["loginctl", "xdg-screensaver"]),
+            (
+                "display sleep",
+                &[
+                    "xset",
+                    "kscreen-doctor",
+                    "swaymsg",
+                    "hyprctl",
+                    "wlopm",
+                    "busctl",
+                ],
+            ),
             ("apps", &["gtk-launch", "pkill"]),
-            ("dark mode", &["gsettings"]),
+            ("dark mode", &["gsettings", "plasma-apply-colorscheme"]),
+            ("clipboard context", &["wl-paste", "xclip", "xsel"]),
+            ("network context", &["nmcli", "iwgetid"]),
+            ("active window context", &["xdotool"]),
             ("file search", &["plocate", "locate"]),
             (
                 "screenshot",
@@ -41,8 +55,8 @@ fn helper_commands(os: Os) -> &'static [(&'static str, &'static [&'static str])]
             ("speech-to-text", &["whisper-cli", "whisper-server"]),
         ],
         Os::Windows => &[
-            ("system control", &["powershell"]),
-            ("ocr", &["tesseract"]),
+            ("system control, ocr, context", &["powershell"]),
+            ("ocr fallback", &["tesseract"]),
             ("microphone", &["rec", "ffmpeg"]),
             ("speech-to-text", &["whisper-cli", "whisper-server"]),
         ],

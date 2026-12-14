@@ -4,9 +4,9 @@
 //! - volume: `wpctl` (PipeWire), `pactl` (PulseAudio), `amixer` (ALSA)
 //! - media: `playerctl` (any MPRIS player: Spotify, browsers, VLC, ...)
 //! - lock: `loginctl lock-session`, `xdg-screensaver lock`
-//! - display sleep: `xset dpms force off`
+//! - display sleep: `xset` (X11); `kscreen-doctor`, `swaymsg`, `hyprctl`, `wlopm`, or Mutter via `busctl` (Wayland)
 //! - apps: `gtk-launch <desktop-id>`, else exec the binary; quit with `pkill`
-//! - dark mode: `gsettings` (GNOME and GTK desktops)
+//! - dark mode: `gsettings` (GNOME/GTK) or `plasma-apply-colorscheme` (KDE)
 //! - file search: `plocate` / `locate`, else a bounded home-directory walk
 //! - screenshot: `grim`, `gnome-screenshot`, `spectacle`, `scrot`, `import`
 
@@ -23,6 +23,48 @@ use crate::{
 };
 
 pub struct LinuxSystem;
+
+/// `busctl` arguments putting GNOME (Mutter) displays into power-save mode.
+const GNOME_POWER_SAVE: [&str; 8] = [
+    "--user",
+    "set-property",
+    "org.gnome.Mutter.DisplayConfig",
+    "/org/gnome/Mutter/DisplayConfig",
+    "org.gnome.Mutter.DisplayConfig",
+    "PowerSaveMode",
+    "i",
+    "1",
+];
+
+/// Lowercased `XDG_CURRENT_DESKTOP` (e.g. `"kde"`, `"ubuntu:gnome"`).
+fn current_desktop() -> String {
+    std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .to_lowercase()
+}
+
+/// Switches KDE Plasma between Breeze Dark and Breeze (Light).
+async fn kde_dark_mode(dark: Option<bool>) -> SysResult<()> {
+    let dark = match dark {
+        Some(d) => d,
+        None => {
+            let mut current = String::new();
+            for reader in ["kreadconfig6", "kreadconfig5"] {
+                if has(reader)
+                    && let Ok(out) =
+                        run_cmd(reader, &["--group", "General", "--key", "ColorScheme"]).await
+                {
+                    current = out;
+                    break;
+                }
+            }
+            !current.to_lowercase().contains("dark")
+        }
+    };
+    let scheme = if dark { "BreezeDark" } else { "BreezeLight" };
+    run_cmd("plasma-apply-colorscheme", &[scheme]).await?;
+    Ok(())
+}
 
 fn missing(what: &str, tools: &str) -> String {
     format!("{what} needs one of: {tools}")
@@ -142,9 +184,36 @@ impl SystemBackend for LinuxSystem {
                         .map_err(|_| missing("locking the screen", "loginctl, xdg-screensaver"))?;
                 }
                 PowerAction::SleepDisplay => {
-                    run_cmd("xset", &["dpms", "force", "off"])
-                        .await
-                        .map_err(|_| missing("sleeping the display", "xset (X11)"))?;
+                    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+                    let desktop = current_desktop();
+                    let attempts: Vec<(&str, Vec<&str>)> = if wayland {
+                        vec![
+                            ("kscreen-doctor", vec!["--dpms", "off"]),
+                            ("swaymsg", vec!["output * dpms off"]),
+                            ("hyprctl", vec!["dispatch", "dpms", "off"]),
+                            ("wlopm", vec!["--off", "*"]),
+                            ("busctl", GNOME_POWER_SAVE.to_vec()),
+                        ]
+                    } else {
+                        vec![("xset", vec!["dpms", "force", "off"])]
+                    };
+                    let mut slept = false;
+                    for (tool, args) in attempts {
+                        // Only use busctl's Mutter call on GNOME.
+                        if tool == "busctl" && !desktop.contains("gnome") {
+                            continue;
+                        }
+                        if has(tool) && run_cmd(tool, &args).await.is_ok() {
+                            slept = true;
+                            break;
+                        }
+                    }
+                    if !slept {
+                        return Err(missing(
+                            "sleeping the display",
+                            "xset (X11), kscreen-doctor (KDE), swaymsg, hyprctl, wlopm, busctl (GNOME)",
+                        ));
+                    }
                 }
             }
             Ok(())
@@ -182,8 +251,14 @@ impl SystemBackend for LinuxSystem {
 
     fn set_dark_mode(&self, dark: Option<bool>) -> BoxFuture<'_, SysResult<()>> {
         Box::pin(async move {
+            if current_desktop().contains("kde") && has("plasma-apply-colorscheme") {
+                return kde_dark_mode(dark).await;
+            }
             if !has("gsettings") {
-                return Err(missing("switching dark mode", "gsettings (GNOME/GTK)"));
+                return Err(missing(
+                    "switching dark mode",
+                    "gsettings (GNOME/GTK) or plasma-apply-colorscheme (KDE)",
+                ));
             }
             const SCHEMA: &str = "org.gnome.desktop.interface";
             let dark = match dark {
