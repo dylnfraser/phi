@@ -130,6 +130,13 @@ pub const SETTINGS: &[SettingSpec] = &[
         "How long to keep retrying while the server is still loading its model.",
     ),
     spec(
+        "llm_tool_calls",
+        "Routing",
+        Bool,
+        true,
+        "When instant routing and Needle find no tool for a request to do something, let the LLM pick one (its calls get the same argument checks).",
+    ),
+    spec(
         "needle_validate_calls",
         "Routing",
         Bool,
@@ -289,6 +296,13 @@ pub const SETTINGS: &[SettingSpec] = &[
         false,
         "Where memories are saved.",
     ),
+    spec(
+        "chat_only",
+        "Interface",
+        Bool,
+        true,
+        "Just the chat: hide the model, tool count, and context bar, and the timing line under replies. Server problems still show.",
+    ),
 ];
 
 /// Looks up a setting by key.
@@ -304,6 +318,8 @@ impl FernConfig {
         let lower = |v: String| v.to_lowercase();
         Some(match key {
             "conversational_replies" => self.conversational_replies.to_string(),
+            "chat_only" => self.chat_only.to_string(),
+            "llm_tool_calls" => self.llm_tool_calls.to_string(),
             "conversational_tools" => list(&self.conversational_tools),
             "tool_result_cache" => self.tool_result_cache.to_string(),
             "needle_compact_schemas" => self.needle_compact_schemas.to_string(),

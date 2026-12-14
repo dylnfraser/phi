@@ -59,6 +59,10 @@ pub struct FernConfig {
     /// Have the LLM phrase instant tool answers (calendar, timers, math, ...)
     /// as natural replies instead of returning raw data.
     pub conversational_replies: bool,
+    /// Hide the model/status bar and per-reply timings: just the chat.
+    pub chat_only: bool,
+    /// Let the LLM call tools for requests fast routing and Needle missed.
+    pub llm_tool_calls: bool,
     /// Reuse recent results of read-only tools (weather, search, calendar lists).
     pub tool_result_cache: bool,
     /// Send Needle compact tool schemas (faster routing).
@@ -112,6 +116,8 @@ impl Default for FernConfig {
             caldav_password: String::new(),
             media_player: None,
             conversational_replies: true,
+            chat_only: false,
+            llm_tool_calls: true,
             tool_result_cache: true,
             needle_compact_schemas: true,
             needle_validate_calls: true,
@@ -129,6 +135,14 @@ impl Default for FernConfig {
 }
 
 impl FernConfig {
+    /// Where running timers are saved (next to the memory file).
+    pub fn timers_path(&self) -> PathBuf {
+        self.memory_path.parent().map_or_else(
+            || PathBuf::from("timers.json"),
+            |dir| dir.join("timers.json"),
+        )
+    }
+
     /// Loads configuration by checking `./fern.toml`, then `~/.config/fern/config.toml`,
     /// falling back to defaults, and finally applying `FERN_*` environment overrides.
     pub fn load() -> Result<Self, FernError> {
@@ -350,6 +364,16 @@ impl FernConfig {
                     self.tool_result_cache = v;
                 }
             }
+            "llm_tool_calls" => {
+                if let Ok(v) = val.parse() {
+                    self.llm_tool_calls = v;
+                }
+            }
+            "chat_only" => {
+                if let Ok(v) = val.parse() {
+                    self.chat_only = v;
+                }
+            }
             "conversational_replies" => {
                 if let Ok(v) = val.parse() {
                     self.conversational_replies = v;
@@ -500,6 +524,16 @@ impl FernConfig {
             && let Ok(b) = v.parse::<bool>()
         {
             self.conversational_replies = b;
+        }
+        if let Ok(v) = env::var("FERN_LLM_TOOL_CALLS")
+            && let Ok(b) = v.parse::<bool>()
+        {
+            self.llm_tool_calls = b;
+        }
+        if let Ok(v) = env::var("FERN_CHAT_ONLY")
+            && let Ok(b) = v.parse::<bool>()
+        {
+            self.chat_only = b;
         }
         if let Ok(v) = env::var("FERN_CONTEXT_PROVIDERS") {
             self.context_providers = parse_list(&v);

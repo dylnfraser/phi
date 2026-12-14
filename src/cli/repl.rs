@@ -362,6 +362,7 @@ pub fn apply_command(
                     model.set_conversational_tools(config.conversational_tools.clone());
                 }
                 "emoji" => model.set_emoji_policy(config.emoji),
+                "llm_tool_calls" => model.set_llm_tool_calls(config.llm_tool_calls),
                 _ => {}
             }
             let shown = config.display_value(key);
