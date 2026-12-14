@@ -17,8 +17,11 @@ use crate::{
 const TOOL_ROUTER_PROMPT: &str = "you route requests for a personal assistant. when the user \
 wants something done or looked up, call the matching tool. use the conversation to fill in \
 details from earlier messages. pass dates and times the way the user said them \
-(\"tomorrow at 6pm\", \"thursday at 2pm\"). use short titles in the user's words. if \
-something required is missing, reply with one short question instead of calling.";
+(\"tomorrow at 6pm\", \"thursday at 2pm\"); never add a day or date the user didn't \
+say: a time with no day (\"6:30pm\") is fine as is, it means the next one, so call the \
+tool without asking which day. to change something just added (\"it\", \"that\"), call move/rename/delete with \
+its title. use short titles in the user's words. if something required is missing, reply \
+with one short question instead of calling.";
 
 /// How many recent changes "undo" can step back through.
 const UNDO_DEPTH: usize = 20;
@@ -170,6 +173,11 @@ pub struct Model {
     pending_action: u8,
     /// The calendar event or reminder the last change touched: (tool, id).
     last_item: Option<(String, String)>,
+    /// How that item was last confirmed ("added 'piano' on Work, ..."), for
+    /// telling the LLM what "it" is.
+    last_item_desc: String,
+    /// Turns since the item was last changed; "it" stays in play for a few.
+    item_age: u8,
     /// Where every tool call is logged (JSON lines), if anywhere.
     tool_log: Option<std::path::PathBuf>,
     /// Who picks tools for requests to do something.
@@ -227,6 +235,8 @@ impl Model {
             last_changes: Vec::new(),
             pending_action: 0,
             last_item: None,
+            last_item_desc: String::new(),
+            item_age: u8::MAX,
             tool_log: None,
             action_router: ActionRouter::Auto,
             tool_backend: None,
@@ -515,6 +525,27 @@ impl Model {
         &self,
         req: &str,
     ) -> Result<(Vec<ToolExecution>, Option<Vec<(String, String)>>), FernError> {
+        // Texting shorthand spelled out once, for every router ("what about
+        // tmr" -> "what about tomorrow").
+        let expanded = crate::tools::fast_router::expand_shorthand(req);
+        let req = expanded.as_str();
+        let (mut executions, context) = self.route_tools_and_context(req).await?;
+        // A question about the schedule that nothing looked up ("what do i have
+        // tn"): read the calendar, so the answer can't come from memory.
+        if !executions.iter().any(|e| e.tool == "calendar")
+            && !executions.iter().any(|e| e.changed)
+            && self.needle.tool_names().iter().any(|t| t == "calendar")
+            && let Some(call) = crate::tools::fast_router::schedule_lookup(req)
+        {
+            executions.extend(self.needle.execute_calls(vec![call]).await?);
+        }
+        Ok((executions, context))
+    }
+
+    async fn route_tools_and_context(
+        &self,
+        req: &str,
+    ) -> Result<(Vec<ToolExecution>, Option<Vec<(String, String)>>), FernError> {
         // "it isn't added" right after changing an item: look it up again
         // and say exactly where it is (or that it's gone).
         if let Some(call) = self.recheck_item(req) {
@@ -531,6 +562,15 @@ impl Model {
         if try_fast_route(req).is_some() {
             self.set_router("instant");
             return Ok((self.evaluate_tools_chained(req).await?, None));
+        }
+        // "what about tomorrow?" after a calendar answer, "and in paris?" after
+        // the weather: same tool, new details, decided without a model.
+        if let Some(call) = self.follow_up_call(req) {
+            let executions = self.needle.execute_calls(vec![call]).await?;
+            if !executions.is_empty() {
+                self.set_router("follow-up");
+                return Ok((executions, None));
+            }
         }
         // Requests to do something, and questions some tool could answer: see
         // `pick_action_calls`. Needle alone handles them when tool calling is
@@ -641,7 +681,16 @@ impl Model {
         // in text instead of calling the tool.
         // The last few turns are enough to pick a tool and resolve references,
         // and keep the request small for a small, fast tool model.
-        let messages = self.assemble_recent(TOOL_ROUTER_PROMPT, Cow::Borrowed(req), TOOL_HISTORY);
+        // Today's date, and what "it" means, go after the request (not in the
+        // system prompt) so the server's cached prefix stays valid.
+        let mut request = format!(
+            "{req}\n\n[now: {}]",
+            chrono::Local::now().format("%A %b %-d %Y, %-I:%M %p")
+        );
+        if self.last_item.is_some() && self.item_age <= 2 {
+            let _ = write!(request, "\n[\"it\"/\"that\" = {}]", self.last_item_desc);
+        }
+        let messages = self.assemble_recent(TOOL_ROUTER_PROMPT, Cow::Owned(request), TOOL_HISTORY);
         let picker = self.tool_backend.as_ref().unwrap_or(&self.backend);
         let calls = match picker.complete_with_tools(&messages, &tools).await {
             Ok(Some(turn)) => turn.calls,
@@ -661,6 +710,7 @@ impl Model {
         calls
             .into_iter()
             .map(|call| crate::tools::fast_router::fill_calendar_name(call, grounding))
+            .map(|call| without_unsaid_days(call, grounding))
             .filter(|call| crate::tools::needle::validate_call(call, grounding) != Some(false))
             .collect()
     }
@@ -761,12 +811,13 @@ impl Model {
 
     /// Whether the previous turn changed the item "it" refers to.
     fn item_just_changed(&self, tool: &str) -> bool {
-        !self.last_changes.is_empty()
+        // In play for the turn after a change and two more ("what time?" ->
+        // "6:30, move it"), unless another item has been changed since.
+        self.item_age <= 2
             && self
-                .stats
-                .last_turn
+                .last_item
                 .as_ref()
-                .is_some_and(|t| t.tools_invoked.iter().any(|x| x == tool))
+                .is_some_and(|(item_tool, _)| item_tool == tool)
     }
 
     /// A short follow-up about the calendar event or reminder the last change
@@ -815,6 +866,47 @@ impl Model {
         };
         // A bare time or range right after changing the item: "8pm", "7-10 pm".
         if self.item_just_changed(&tool) {
+            // A day and/or time with nothing else, or wrapped in "move it":
+            // "today instead", "on friday", "at 6:30", "6:30, move it".
+            let mut bare = norm;
+            for wrap in [
+                " move it",
+                " do it",
+                " change it",
+                " make it",
+                " move that",
+                " instead",
+            ] {
+                bare = bare.strip_suffix(wrap).unwrap_or(bare).trim();
+            }
+            for wrap in [
+                "move it ",
+                "do it ",
+                "change it ",
+                "make it ",
+                "move that ",
+                "make that ",
+            ] {
+                bare = bare.strip_prefix(wrap).unwrap_or(bare).trim();
+            }
+            let bare = bare
+                .trim_start_matches("to ")
+                .trim_start_matches("at ")
+                .trim_start_matches("on ")
+                .trim_start_matches("for ")
+                .trim();
+            if is_when_phrase(bare) && (bare != norm || names_day_or_time(bare)) {
+                if let Some((from, to)) = crate::tools::fast_router::time_range_in(bare) {
+                    return is_calendar.then(|| {
+                        call(
+                            json!({ "action": "move", "id": id, "new_start": from, "new_end": to }),
+                        )
+                    });
+                }
+                return Some(call(
+                    json!({ "action": move_action, "id": id, time_key: bare }),
+                ));
+            }
             if let Some((from, to)) = crate::tools::fast_router::time_range_in(norm) {
                 return is_calendar.then(|| {
                     call(json!({ "action": "move", "id": id, "new_start": from, "new_end": to }))
@@ -865,6 +957,12 @@ impl Model {
         if matches!(
             verb,
             "move"
+                | "add"
+                | "put"
+                | "do"
+                | "have"
+                | "schedule"
+                | "switch"
                 | "update"
                 | "change"
                 | "push"
@@ -912,6 +1010,7 @@ impl Model {
                 .trim_start_matches("to ")
                 .trim_start_matches("for ")
                 .trim_start_matches("at ")
+                .trim_start_matches("on ")
                 .trim();
             if when.is_empty()
                 || when == rest
@@ -939,8 +1038,11 @@ impl Model {
     /// Records this turn's confirmed changes, returning the previous turn's.
     fn note_changes(&mut self, request: &str, executions: &[ToolExecution]) -> Vec<String> {
         // Remember the calendar event or reminder just touched, for "it".
+        self.item_age = self.item_age.saturating_add(1);
         for exec in executions.iter().filter(|e| e.changed) {
             if exec.tool == "calendar" || exec.tool == "reminders" {
+                self.item_age = 0;
+                self.last_item_desc = exec.output.as_str().to_owned();
                 self.last_item = exec
                     .undo
                     .as_ref()
@@ -1312,7 +1414,11 @@ impl Model {
                 out,
                 "\n\n[abilities] you can act only through these tools: {}. \
                  you can't do anything else; say so if asked. never say you did \
-                 something unless a tool result in the user's message confirms it.",
+                 something unless a tool result in the user's message confirms it. \
+                 never state facts about the user's calendar, reminders, notes, or \
+                 files (events, times, people) unless a tool result in the current \
+                 message includes them; earlier turns may be out of date, so if there's \
+                 no result, say you'd need to check.",
                 self.needle.capability_summary()
             );
         }
@@ -1641,6 +1747,105 @@ pub fn is_undo_request(req: &str) -> bool {
     )
 }
 
+/// Whether every word of `text` is part of a day or time ("today", "friday
+/// at 6:30", "7-10 pm", "dec 20"), so a short message like that can only be
+/// a new time for the item in play.
+fn is_when_phrase(text: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "today",
+        "tonight",
+        "tomorrow",
+        "tmr",
+        "tmrw",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+        "next",
+        "this",
+        "at",
+        "on",
+        "am",
+        "pm",
+        "noon",
+        "midnight",
+        "morning",
+        "afternoon",
+        "evening",
+        "night",
+        "to",
+        "from",
+        "and",
+        "between",
+        "jan",
+        "feb",
+        "mar",
+        "apr",
+        "may",
+        "jun",
+        "jul",
+        "aug",
+        "sep",
+        "sept",
+        "oct",
+        "nov",
+        "dec",
+        "january",
+        "february",
+        "march",
+        "april",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+    ];
+    let parses = crate::tools::productivity::parse_datetime_input(text).is_ok()
+        || crate::tools::fast_router::time_range_in(text).is_some();
+    !text.is_empty()
+        && parses
+        && text.split_whitespace().all(|w| {
+            WORDS.contains(&w)
+                || w.chars().next().is_some_and(|c| c.is_ascii_digit())
+                    && w.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-'))
+        })
+}
+
+/// Whether a when-phrase is clearly a day or a clock time (not a lone number,
+/// which is more likely an answer to something else).
+fn names_day_or_time(text: &str) -> bool {
+    crate::tools::productivity::names_a_day(text)
+        || text.contains(':')
+        || text.contains("am")
+        || text.contains("pm")
+        || text.contains("noon")
+        || crate::tools::fast_router::time_range_in(text).is_some()
+}
+
+/// Removes days the model added on its own from a call's date fields.
+fn without_unsaid_days(mut call: ToolCall, said: &str) -> ToolCall {
+    let keys: &[&str] = match call.name.as_str() {
+        "calendar" => &["start", "new_start"],
+        "reminders" => &["due"],
+        _ => &[],
+    };
+    for key in keys {
+        if let Some(value) = call.arguments.get(*key).and_then(serde_json::Value::as_str) {
+            let fixed = crate::tools::productivity::drop_unsaid_day(value, said);
+            if fixed != value {
+                call.arguments[*key] = serde_json::Value::String(fixed);
+            }
+        }
+    }
+    call
+}
+
 /// Whether a reply says something was done: "added piano at 6pm", "i've
 /// set a timer", "it's on your calendar now". Questions ("should i add it?")
 /// and descriptions ("you have pilates scheduled") don't count.
@@ -1899,7 +2104,15 @@ fn build_user_payload<'a>(
     out.push_str(req);
 
     if !tool_executions.is_empty() {
-        out.push_str("\n\n[tool results] (answer the user from these; cite specifics)");
+        let lists_items = tool_executions
+            .iter()
+            .any(|e| matches!(e.tool.as_str(), "calendar" | "reminders") && !e.changed);
+        out.push_str(if lists_items {
+            "\n\n[tool results] (answer only from these. name every item with its day and time, \
+             briefly; don't summarize them away, and don't add anything that isn't here)"
+        } else {
+            "\n\n[tool results] (answer the user from these; cite specifics)"
+        });
         for exec in tool_executions {
             let _ = write!(out, "\n{}: {}", exec.tool, exec.output.as_str());
         }
