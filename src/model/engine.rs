@@ -572,7 +572,7 @@ fn build_user_payload<'a>(
     }
 
     if !tool_executions.is_empty() {
-        out.push_str("[tool results]");
+        out.push_str("[tool results] (answer the user from these; cite specifics)");
         for exec in tool_executions {
             let _ = write!(out, "\n{}: {}", exec.tool, exec.output.as_str());
         }
