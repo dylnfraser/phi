@@ -358,6 +358,9 @@ pub fn apply_command(
                 "conversational_replies" => {
                     model.set_conversational_replies(config.conversational_replies);
                 }
+                "conversational_tools" => {
+                    model.set_conversational_tools(config.conversational_tools.clone());
+                }
                 "emoji" => model.set_emoji_policy(config.emoji),
                 _ => {}
             }

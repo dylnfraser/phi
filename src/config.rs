@@ -59,6 +59,14 @@ pub struct FernConfig {
     /// Have the LLM phrase instant tool answers (calendar, timers, math, ...)
     /// as natural replies instead of returning raw data.
     pub conversational_replies: bool,
+    /// Reuse recent results of read-only tools (weather, search, calendar lists).
+    pub tool_result_cache: bool,
+    /// Send Needle compact tool schemas (faster routing).
+    pub needle_compact_schemas: bool,
+    /// Validate Needle's calls by their arguments instead of its confidence score.
+    pub needle_validate_calls: bool,
+    /// Tools whose instant answers get phrased (`all` for every tool).
+    pub conversational_tools: Vec<String>,
     /// Live context providers: any of `time`, `battery`, `network`, `clipboard`, `active_app`.
     /// `clipboard` is also added when `clipboard_context = true`.
     pub context_providers: Vec<String>,
@@ -104,6 +112,10 @@ impl Default for FernConfig {
             caldav_password: String::new(),
             media_player: None,
             conversational_replies: true,
+            tool_result_cache: true,
+            needle_compact_schemas: true,
+            needle_validate_calls: true,
+            conversational_tools: crate::model::engine::default_conversational_tools(),
             emoji: crate::model::EmojiPolicy::Mirror,
             context_providers: vec![
                 "time".to_owned(),
@@ -322,6 +334,22 @@ impl FernConfig {
                     self.emoji = p;
                 }
             }
+            "conversational_tools" => self.conversational_tools = parse_list(raw_val),
+            "needle_compact_schemas" => {
+                if let Ok(v) = val.parse() {
+                    self.needle_compact_schemas = v;
+                }
+            }
+            "needle_validate_calls" => {
+                if let Ok(v) = val.parse() {
+                    self.needle_validate_calls = v;
+                }
+            }
+            "tool_result_cache" => {
+                if let Ok(v) = val.parse() {
+                    self.tool_result_cache = v;
+                }
+            }
             "conversational_replies" => {
                 if let Ok(v) = val.parse() {
                     self.conversational_replies = v;
@@ -465,6 +493,9 @@ impl FernConfig {
         {
             self.emoji = p;
         }
+        if let Ok(v) = env::var("FERN_CONVERSATIONAL_TOOLS") {
+            self.conversational_tools = parse_list(&v);
+        }
         if let Ok(v) = env::var("FERN_CONVERSATIONAL_REPLIES")
             && let Ok(b) = v.parse::<bool>()
         {
@@ -505,6 +536,9 @@ impl FernConfig {
             max_new_tokens: self.needle_max_new_tokens,
             top_k_tools: self.needle_top_k_tools,
             confidence_threshold: self.needle_confidence_threshold,
+            cache_tool_results: self.tool_result_cache,
+            compact_schemas: self.needle_compact_schemas,
+            validate_calls: self.needle_validate_calls,
             ..NeedleConfig::default()
         }
     }

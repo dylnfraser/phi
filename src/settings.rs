@@ -56,7 +56,14 @@ pub const SETTINGS: &[SettingSpec] = &[
         "Conversation",
         Bool,
         true,
-        "Have the LLM phrase instant answers (calendar, timers, math) as natural replies. Off: raw, zero-LLM answers.",
+        "Have the LLM phrase instant answers from data-heavy tools (calendar, reminders, ...) as natural replies. Off: raw, zero-LLM answers.",
+    ),
+    spec(
+        "conversational_tools",
+        "Conversation",
+        List,
+        true,
+        "Which tools' instant answers get phrased (or \"all\"). Math, timers, and volume stay exact by default.",
     ),
     spec(
         "emoji",
@@ -121,6 +128,27 @@ pub const SETTINGS: &[SettingSpec] = &[
         Number,
         false,
         "How long to keep retrying while the server is still loading its model.",
+    ),
+    spec(
+        "needle_validate_calls",
+        "Routing",
+        Bool,
+        false,
+        "Check Needle's calls by their arguments (required fields, dates, words you used) instead of its confidence score.",
+    ),
+    spec(
+        "needle_compact_schemas",
+        "Routing",
+        Bool,
+        false,
+        "Send Needle shorter tool descriptions for faster routing (keeps details for calendar, reminders, timers, memory).",
+    ),
+    spec(
+        "tool_result_cache",
+        "Routing",
+        Bool,
+        false,
+        "Reuse recent read-only results: weather and search 10 min, Wikipedia 1 day, calendar and reminder lists 1 min.",
     ),
     // Routing
     spec(
@@ -276,6 +304,10 @@ impl FernConfig {
         let lower = |v: String| v.to_lowercase();
         Some(match key {
             "conversational_replies" => self.conversational_replies.to_string(),
+            "conversational_tools" => list(&self.conversational_tools),
+            "tool_result_cache" => self.tool_result_cache.to_string(),
+            "needle_compact_schemas" => self.needle_compact_schemas.to_string(),
+            "needle_validate_calls" => self.needle_validate_calls.to_string(),
             "emoji" => lower(format!("{:?}", self.emoji)),
             "context_providers" => list(&self.context_providers),
             "clipboard_context" => self.clipboard_context.to_string(),
