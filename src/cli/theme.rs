@@ -113,12 +113,19 @@ pub fn palette() -> &'static Palette {
     }
 }
 
-/// Best guess at whether the terminal has a light background: `COLORFGBG`
-/// when the terminal sets it, else (for Terminal.app, whose default profile
-/// follows the system appearance) the macOS appearance. Dark otherwise.
+/// The background the terminal reported (light or not), if it was asked.
+static PROBED: OnceLock<bool> = OnceLock::new();
+
+/// Best guess at whether the terminal has a light background: what the
+/// terminal reported to [`probe_background`], else `COLORFGBG` when the
+/// terminal sets it, else (for Terminal.app, whose default profile follows
+/// the system appearance) the macOS appearance. Dark otherwise.
 fn detect_light() -> bool {
-    static LIGHT: OnceLock<bool> = OnceLock::new();
-    *LIGHT.get_or_init(|| {
+    if let Some(&light) = PROBED.get() {
+        return light;
+    }
+    static GUESS: OnceLock<bool> = OnceLock::new();
+    *GUESS.get_or_init(|| {
         if let Ok(v) = std::env::var("COLORFGBG")
             && let Some(bg) = v.rsplit(';').next().and_then(|b| b.parse::<u8>().ok())
         {
@@ -135,6 +142,96 @@ fn detect_light() -> bool {
         }
         false
     })
+}
+
+/// Asks the terminal for its background color (OSC 11) and remembers whether
+/// it is light. Call once, in raw mode, before anything else reads input.
+///
+/// A cursor-position request follows the question; every terminal answers
+/// that one, and in order, so there's no waiting out a timeout on terminals
+/// that ignore OSC 11. Keys typed during the (few-millisecond) exchange are
+/// lost.
+#[cfg(unix)]
+pub fn probe_background() {
+    use std::{
+        io::Write,
+        time::{Duration, Instant},
+    };
+    let mut out = std::io::stdout();
+    if out
+        .write_all(b"\x1b]11;?\x1b\\\x1b[6n")
+        .and_then(|()| out.flush())
+        .is_err()
+    {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_millis(300);
+    let mut reply = Vec::new();
+    while !cursor_reply_seen(&reply) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let mut pfd = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd, and a buffer of the length passed to read.
+        let ready = unsafe { libc::poll(&raw mut pfd, 1, left.as_millis() as libc::c_int) };
+        if ready <= 0 {
+            break;
+        }
+        let mut chunk = [0u8; 256];
+        let n = unsafe { libc::read(libc::STDIN_FILENO, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if n <= 0 {
+            break;
+        }
+        reply.extend_from_slice(&chunk[..n as usize]);
+    }
+    if let Some(rgb) = parse_background_reply(&reply) {
+        let _ = PROBED.set(is_light(rgb));
+    }
+}
+
+#[cfg(not(unix))]
+pub fn probe_background() {}
+
+/// Whether `bytes` holds a cursor position report (`ESC [ row ; col R`).
+fn cursor_reply_seen(bytes: &[u8]) -> bool {
+    bytes.windows(2).enumerate().any(|(i, w)| {
+        w == b"\x1b["
+            && bytes[i + 2..]
+                .iter()
+                .position(|&b| b == b'R')
+                .is_some_and(|end| {
+                    let body = &bytes[i + 2..i + 2 + end];
+                    !body.is_empty() && body.iter().all(|b| b.is_ascii_digit() || *b == b';')
+                })
+    })
+}
+
+/// The color in an OSC 11 reply: `ESC ] 11 ; rgb:RRRR/GGGG/BBBB` (1-4 hex
+/// digits per channel), ended by BEL or ST.
+pub fn parse_background_reply(bytes: &[u8]) -> Option<Rgb> {
+    let text = String::from_utf8_lossy(bytes);
+    let start = text.find("]11;rgb:")? + "]11;rgb:".len();
+    let body: String = text[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_hexdigit() || *c == '/')
+        .collect();
+    let mut channels = body.split('/').map(|h| {
+        let max = 16u32.checked_pow(h.len() as u32)?.checked_sub(1)?;
+        let v = u32::from_str_radix(h, 16).ok()?;
+        (!h.is_empty() && h.len() <= 4).then(|| (v * 255 / max) as u8)
+    });
+    let rgb = (channels.next()??, channels.next()??, channels.next()??);
+    channels.next().is_none().then_some(rgb)
+}
+
+/// Perceived brightness above the midpoint.
+pub fn is_light((r, g, b): Rgb) -> bool {
+    0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b) > 127.5
 }
 
 pub fn accent() -> Rgb {
@@ -305,5 +402,18 @@ mod tests {
         assert_eq!(mix((0, 0, 0), (200, 100, 50), 0.0), (0, 0, 0));
         assert_eq!(mix((0, 0, 0), (200, 100, 50), 1.0), (200, 100, 50));
         assert_eq!(mix((0, 0, 0), (200, 100, 50), 0.5), (100, 50, 25));
+    }
+
+    #[test]
+    fn background_replies_parse() {
+        let white = b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[12;1R";
+        assert_eq!(parse_background_reply(white), Some((255, 255, 255)));
+        assert!(is_light((255, 255, 255)));
+        let dark = b"\x1b]11;rgb:1e/1e/2e\x07";
+        assert_eq!(parse_background_reply(dark), Some((30, 30, 46)));
+        assert!(!is_light((30, 30, 46)));
+        assert_eq!(parse_background_reply(b"\x1b[3;1R"), None);
+        assert!(cursor_reply_seen(b"junk\x1b[3;14R"));
+        assert!(!cursor_reply_seen(b"\x1b]11;rgb:ffff/ffff/ffff\x07"));
     }
 }

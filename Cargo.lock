@@ -626,6 +626,7 @@ dependencies = [
  "embed_plist",
  "eventkit-rs",
  "global-hotkey",
+ "libc",
  "needle-core",
  "needle-infer",
  "objc2",

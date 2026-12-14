@@ -24,6 +24,10 @@ abacus = { git = "https://github.com/SimplyPickles/abacus", branch = "main", def
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "layout-cache", "scrolling-regions"], optional = true }
 unicode-width = { version = "0.2", optional = true }
 
+[target.'cfg(unix)'.dependencies]
+# Reading the terminal's reply to the background-color query (theme detection).
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # Apple ecosystem hooks. Each is optional and gated behind a Cargo feature so
 # Fern can be built without them (tools then fall back to AppleScript).
