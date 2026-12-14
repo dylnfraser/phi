@@ -23,8 +23,8 @@ Fern routes every query through a cascading, KV-cache-friendly pipeline:
                                 │ (if not handled deterministically)
                                 ▼
 ┌────────────────────────────────────────────────────────────────────┐
-│ Requests to do something: LLM tool calling (~1 s, sees the convo)  │
-│ Everything else, or no tool-calling server: Needle 3 (V3Engine)    │
+│ Tool requests it misses: LLM tool calling (~1 s, sees the convo)   │
+│ Server down or no tool calling: Needle 3 (V3Engine, local)         │
 │ • Every call's arguments are checked against the user's words      │
 │ • Concurrent multi-tool execution (JoinSet)                        │
 │ • Changes are read back from the store before they're reported     │
@@ -58,7 +58,9 @@ Fern routes every query through a cascading, KV-cache-friendly pipeline:
 - **Fern only says it did what it did**: calendar and reminder changes are read back from the store before Fern reports them ("added 'piano practice' on Work, Mon Dec 14, 6:00-7:00 PM"). If nothing changed, the LLM is told so, and a reply that still claims a change gets a correction appended. Every tool call, whether from the fast router, Needle, or the LLM, has its arguments checked first: required fields, parseable dates, and titles taken from the user's words.
 - **Every change is checked after it's made**: volume (level and mute) is read back, apps are confirmed running or quit (macOS), dark mode is read back, playback reports the player's state or the new track, and memories are read back after saving. A change that didn't take is reported as a failure, never as done.
 - **Undo**: "undo that" or "change it back" reverses the latest change (calendar adds, moves, and deletes; reminders; memories; timers; volume, including mute), up to 20 steps back. If the latest change can't be undone (say, opening an app), Fern says so instead of reversing an older one.
-- **LLM tool calling** (`llm_tool_calls`, on by default): requests to do something that the instant router doesn't recognize go to the LLM with the most relevant tools. It sees the conversation, so "can you add an event?" → "what and when?" → "piano practice at 6 tomorrow, work calendar" works. Needle is the fallback for servers without tool calling.
+- **Three routers, each where it's best**: the instant router handles common phrasings in under a millisecond. Requests it misses go to the LLM with the most relevant tools; it sees the conversation, so "can you add an event?" → "what and when?" → "piano at 6 tomorrow, work calendar" works. Needle, which runs locally, takes over when the LLM server is down or can't call tools, so Fern keeps working offline (`action_router`: `auto`, `llm`, or `needle`).
+- **"it" means the last thing you changed**: after adding or moving an event or reminder, "update it to 7", "move that to friday", and "remove it" act on that exact item. A bare time keeps its day ("7" for a 6 PM event is 7 PM).
+- **Tool log**: every tool call (request, router, tool, arguments, result) is appended to `tool_log.jsonl` next to the memory file (`tool_log` setting).
 - **Needle 3 (`V3Engine`) with V2 Fallback**: Int8 KV cache, constrained JSON decoding, argument checks (confidence gating at `0.55` only for tools without them), local date/time injection, and 1-turn follow-up context. Falls back to `V2Engine` if only `weights/needle2.cact` is present.
 - **Tiered, TTL-Decaying Memory (`MemoryStore`)**:
   - `Core` memories (≤15) stay pinned in the static leading `system` prompt (100% KV-cache reuse).
