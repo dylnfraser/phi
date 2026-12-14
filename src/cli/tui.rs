@@ -16,7 +16,7 @@ use std::{
 
 use ratatui::{
     DefaultTerminal, Frame, Terminal, TerminalOptions, Viewport,
-    backend::CrosstermBackend,
+    backend::{Backend, CrosstermBackend},
     crossterm::{
         cursor::MoveTo,
         event::{
@@ -359,6 +359,49 @@ fn resize_viewport(terminal: &mut DefaultTerminal, height: u16) -> io::Result<()
     Ok(())
 }
 
+/// How to fix up the screen once a resize has settled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResizeAction {
+    /// Only the height changed. Terminals don't reflow text for that, so the
+    /// transcript is intact: just find the pinned area again and redraw it.
+    Reanchor,
+    /// The width changed and the terminal may have reflowed everything:
+    /// reprint the transcript at the new width, purging scrollback if Fern had
+    /// printed anything into it.
+    Rebuild { purge: bool },
+}
+
+/// Decides how to handle a resize from `from` to `to` (width, height).
+/// `width_moved` is set if the width changed at any point during the drag,
+/// even if it ended up back where it started.
+fn resize_action(
+    from: (u16, u16),
+    to: (u16, u16),
+    width_moved: bool,
+    has_transcript: bool,
+) -> ResizeAction {
+    if width_moved || from.0 != to.0 {
+        ResizeAction::Rebuild {
+            purge: has_transcript,
+        }
+    } else {
+        ResizeAction::Reanchor
+    }
+}
+
+/// Moves the inline viewport to where the pinned area is after a height-only
+/// resize, without touching the transcript above it. The terminal keeps the
+/// cursor on the same line of text when its height changes (whether it
+/// pushes lines into scrollback, pulls them back, or adds blank rows), so the
+/// viewport's new top is the cursor's current row minus its old offset within
+/// the viewport. Ratatui's inline `resize` does exactly that: it queries the
+/// cursor, makes room at the bottom if needed, then clears from the new
+/// viewport top down, so no fragments of the old box are left behind.
+fn reanchor<B: Backend>(terminal: &mut Terminal<B>) -> Result<(), B::Error> {
+    let size = terminal.size()?;
+    terminal.resize(Rect::new(0, 0, size.width, size.height))
+}
+
 // ---------------------------------------------------------------------------
 // Command menu.
 // ---------------------------------------------------------------------------
@@ -686,7 +729,12 @@ impl App {
         let mut viewport_height = IDLE_HEIGHT;
         let start = terminal.size()?;
         let mut last_size = (start.width, start.height);
-        // Set when the window size changes; the screen is rebuilt once it settles.
+        // The size the screen was last laid out for, and whether the width moved
+        // away from it at any point during the current drag (the terminal may
+        // have reflowed the text even if the width ended up where it started).
+        let mut settled_size = last_size;
+        let mut width_moved = false;
+        // Set when the window size changes; the screen is fixed up once it settles.
         let mut resized_at: Option<Instant> = None;
         // Redraw only when something changed, so an idle UI does no work.
         let mut dirty = true;
@@ -695,6 +743,7 @@ impl App {
             (self.width, self.height) = (size.width, size.height);
             if (size.width, size.height) != last_size {
                 last_size = (size.width, size.height);
+                width_moved |= size.width != settled_size.0;
                 resized_at = Some(Instant::now());
             }
             if let Some(at) = resized_at {
@@ -713,9 +762,18 @@ impl App {
                     continue;
                 }
                 resized_at = None;
-                viewport_height = self.viewport_height();
+                let action =
+                    resize_action(settled_size, last_size, width_moved, self.has_transcript());
+                settled_size = last_size;
+                width_moved = false;
                 execute!(io::stdout(), BeginSynchronizedUpdate)?;
-                self.rebuild(terminal, viewport_height)?;
+                match action {
+                    ResizeAction::Reanchor => reanchor(terminal)?,
+                    ResizeAction::Rebuild { purge } => {
+                        viewport_height = self.viewport_height();
+                        self.rebuild(terminal, viewport_height, purge)?;
+                    }
+                }
                 execute!(io::stdout(), EndSynchronizedUpdate)?;
                 dirty = true;
             }
@@ -743,7 +801,7 @@ impl App {
                 resize_viewport(terminal, wanted)?;
                 viewport_height = wanted;
             }
-            terminal.draw(|f| self.draw(f))?;
+            self.draw_frame(terminal)?;
             execute!(io::stdout(), EndSynchronizedUpdate)?;
             if self.quit {
                 return Ok(());
@@ -789,7 +847,7 @@ impl App {
     /// Pushes finished transcript lines above the pinned area, into scrollback.
     /// With ratatui's `scrolling-regions` feature this scrolls only the region
     /// above the pinned area, so the input box isn't cleared and redrawn.
-    fn flush_pending(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
+    fn flush_pending<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<(), B::Error> {
         let lines = std::mem::take(&mut self.pending);
         for chunk in lines.chunks(32) {
             let chunk = chunk.to_vec();
@@ -800,17 +858,50 @@ impl App {
         Ok(())
     }
 
-    /// After a resize the terminal has reflowed (and often mangled) what was on
-    /// screen, and where the input area ended up can't be known reliably. So
-    /// start clean: clear the screen and scrollback, then reprint the
+    /// Draws the pinned area and leaves the terminal's cursor where ratatui
+    /// thinks it is, so [`reanchor`] can find the viewport again after a
+    /// resize. With the input box shown, the frame places the cursor itself;
+    /// the settings editor hides it, so park it at the viewport's top-left
+    /// (otherwise it could be left above the viewport by `insert_before`).
+    fn draw_frame<B: Backend>(&self, terminal: &mut Terminal<B>) -> Result<(), B::Error> {
+        terminal.draw(|f| self.draw(f))?;
+        if self.editor.is_some() {
+            let top = terminal.get_frame().area().as_position();
+            terminal.set_cursor_position(top)?;
+        }
+        Ok(())
+    }
+
+    /// Whether Fern has printed (or is printing) anything into scrollback.
+    fn has_transcript(&self) -> bool {
+        !self.log.is_empty() || self.reply.is_some()
+    }
+
+    /// After a width change the terminal has reflowed (and often mangled) what
+    /// was on screen, and where the input area ended up can't be known
+    /// reliably. So start clean: clear the screen, then reprint the
     /// conversation wrapped to the new width with the input area below it.
-    fn rebuild(&mut self, terminal: &mut DefaultTerminal, height: u16) -> io::Result<()> {
-        execute!(
-            io::stdout(),
-            Clear(ClearType::Purge),
-            Clear(ClearType::All),
-            MoveTo(0, 0)
-        )?;
+    ///
+    /// With `purge` the scrollback is cleared too. That also removes whatever
+    /// was there before Fern started, but it is the only way to avoid a second,
+    /// mangled copy of the conversation in scrollback: terminals offer no way
+    /// to erase part of the scrollback, and after a reflow the number of rows
+    /// Fern's lines take up there (and whether they were rewrapped or cut off)
+    /// depends on the terminal. Without a transcript there is nothing to
+    /// duplicate, so the scrollback is left alone.
+    fn rebuild(
+        &mut self,
+        terminal: &mut DefaultTerminal,
+        height: u16,
+        purge: bool,
+    ) -> io::Result<()> {
+        // Clear the screen before purging: some terminals push the cleared
+        // screen into scrollback, and the purge then removes that copy too.
+        execute!(io::stdout(), Clear(ClearType::All))?;
+        if purge {
+            execute!(io::stdout(), Clear(ClearType::Purge))?;
+        }
+        execute!(io::stdout(), MoveTo(0, 0))?;
         *terminal = Terminal::with_options(
             CrosstermBackend::new(io::stdout()),
             TerminalOptions {
@@ -1946,6 +2037,149 @@ mod tests {
         let flushed = app.reply.as_ref().unwrap().flushed;
         app.stream(" and more");
         assert!(app.reply.as_ref().unwrap().flushed >= flushed);
+    }
+
+    #[test]
+    fn only_width_changes_rebuild_and_only_a_transcript_is_purged() {
+        use ResizeAction::{Reanchor, Rebuild};
+        // Height-only changes, either way, never purge.
+        assert_eq!(resize_action((80, 24), (80, 40), false, true), Reanchor);
+        assert_eq!(resize_action((80, 24), (80, 10), false, true), Reanchor);
+        // A drag that wobbled the height and came back still re-anchors.
+        assert_eq!(resize_action((80, 24), (80, 24), false, true), Reanchor);
+        // Width changes rebuild, purging only what Fern printed would be duplicated.
+        assert_eq!(
+            resize_action((80, 24), (100, 24), false, true),
+            Rebuild { purge: true }
+        );
+        assert_eq!(
+            resize_action((80, 24), (60, 30), false, false),
+            Rebuild { purge: false }
+        );
+        // The width moved mid-drag (the terminal may have reflowed) but came back.
+        assert_eq!(
+            resize_action((80, 24), (80, 30), true, true),
+            Rebuild { purge: true }
+        );
+    }
+
+    /// Rows of a test terminal: its scrollback, then its screen.
+    fn rows(terminal: &Terminal<TestBackend>) -> (Vec<String>, Vec<String>) {
+        let dump = |buf: &ratatui::buffer::Buffer| -> Vec<String> {
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol().to_owned())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_owned()
+                })
+                .collect()
+        };
+        let backend = terminal.backend();
+        (dump(backend.scrollback()), dump(backend.buffer()))
+    }
+
+    /// An app with `messages` one-line messages printed above an inline viewport.
+    fn printed(width: u16, height: u16, messages: usize) -> (App, Terminal<TestBackend>) {
+        let mut app = sample_app();
+        (app.width, app.height) = (width, height);
+        let mut terminal = Terminal::with_options(
+            TestBackend::new(width, height),
+            TerminalOptions {
+                viewport: Viewport::Inline(app.viewport_height()),
+            },
+        )
+        .unwrap();
+        for i in 0..messages {
+            app.block(Who::User, &format!("message {i}"));
+        }
+        app.flush_pending(&mut terminal).unwrap();
+        app.draw_frame(&mut terminal).unwrap();
+        (app, terminal)
+    }
+
+    /// Checks that every message appears exactly once (scrollback or screen),
+    /// that the input box sits one blank row below the last one, and that
+    /// nothing but the pinned area follows it.
+    fn assert_anchored(terminal: &Terminal<TestBackend>, messages: usize) {
+        let (scrollback, screen) = rows(terminal);
+        let all: Vec<&String> = scrollback.iter().chain(&screen).collect();
+        for i in 0..messages {
+            let wanted = format!("{INDENT}message {i}");
+            let count = all.iter().filter(|r| r.as_str() == wanted).count();
+            assert_eq!(
+                count, 1,
+                "{wanted:?} x{count}:\n{scrollback:#?}\n{screen:#?}"
+            );
+        }
+        let last = screen
+            .iter()
+            .rposition(|r| r.contains(&format!("message {}", messages - 1)))
+            .expect("last message on screen");
+        let boxes: Vec<usize> = (0..screen.len())
+            .filter(|&y| screen[y].starts_with('╭'))
+            .collect();
+        assert_eq!(boxes, vec![last + 2], "{screen:#?}");
+        assert!(screen[last + 1].is_empty(), "{screen:#?}");
+        assert!(screen[last + 4].starts_with('╰'), "{screen:#?}");
+        // Status bar, then nothing.
+        assert!(
+            screen[last + 6..].iter().all(String::is_empty),
+            "{screen:#?}"
+        );
+    }
+
+    #[test]
+    fn taller_window_keeps_the_input_below_the_transcript() {
+        let (mut app, mut terminal) = printed(60, 20, 4);
+        assert_anchored(&terminal, 4);
+        terminal.backend_mut().resize(60, 30);
+        app.height = 30;
+        reanchor(&mut terminal).unwrap();
+        app.draw_frame(&mut terminal).unwrap();
+        assert_anchored(&terminal, 4);
+        assert!(
+            terminal
+                .backend()
+                .scrollback()
+                .content
+                .iter()
+                .all(|c| c.symbol() == " ")
+        );
+    }
+
+    #[test]
+    fn shorter_window_scrolls_the_transcript_up_without_fragments() {
+        // The viewport sits mid-screen; shrinking cuts off its bottom rows.
+        let (mut app, mut terminal) = printed(60, 20, 4);
+        let top = terminal.get_frame().area().y;
+        terminal.backend_mut().resize(60, top + 3);
+        app.height = top + 3;
+        reanchor(&mut terminal).unwrap();
+        app.draw_frame(&mut terminal).unwrap();
+        assert_anchored(&terminal, 4);
+        let (scrollback, _) = rows(&terminal);
+        assert!(
+            scrollback
+                .iter()
+                .all(|r| !r.contains('╭') && !r.contains('│')),
+            "no box pieces in scrollback: {scrollback:#?}"
+        );
+    }
+
+    #[test]
+    fn the_editor_parks_the_cursor_in_the_viewport() {
+        let (mut app, mut terminal) = printed(60, 30, 2);
+        app.editor = Some(Editor::default());
+        app.draw_frame(&mut terminal).unwrap();
+        // A line printed while the editor is open moves the real cursor above
+        // the viewport; the next frame must bring it back.
+        app.pending.push(Line::from("note"));
+        app.flush_pending(&mut terminal).unwrap();
+        app.draw_frame(&mut terminal).unwrap();
+        let top = terminal.get_frame().area().as_position();
+        terminal.backend_mut().assert_cursor_position(top);
     }
 
     #[test]
