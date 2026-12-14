@@ -416,8 +416,9 @@ impl Model {
         // Confirmed changes are shown exactly as the tool read them back
         // ("deleted 'piano practice' on Work, ..."): rephrasing could misstate
         // what happened, and it costs an LLM call.
+        // Re-checks ("'piano' is on Work, ...") are shown as read, too.
         self.conversational_direct
-            && !executions.iter().any(|e| e.changed)
+            && !executions.iter().any(|e| e.changed || is_item_check(e))
             && executions.iter().any(|e| {
                 self.conversational_tools
                     .iter()
@@ -514,8 +515,12 @@ impl Model {
         &self,
         req: &str,
     ) -> Result<(Vec<ToolExecution>, Option<Vec<(String, String)>>), FernError> {
-        // "try again" / "it isn't added" after a turn where nothing ran:
-        // route the request it refers to.
+        // "it isn't added" right after changing an item: look it up again
+        // and say exactly where it is (or that it's gone).
+        if let Some(call) = self.recheck_item(req) {
+            self.set_router("re-check");
+            return Ok((self.needle.execute_calls(vec![call]).await?, None));
+        }
         // "move it to 7", "remove it": the item the last change touched.
         if let Some(call) = self.follow_up_on_item(req) {
             self.set_router("follow-up");
@@ -739,15 +744,51 @@ impl Model {
         }))
     }
 
+    /// For "it isn't added" / "i don't see it" right after a turn that used
+    /// the tool of the item the last change touched: a read-only lookup of
+    /// that item by id.
+    fn recheck_item(&self, req: &str) -> Option<ToolCall> {
+        if !is_retry_request(req) {
+            return None;
+        }
+        let (tool, id) = self.last_item.clone()?;
+        let last = self.stats.last_turn.as_ref()?;
+        last.tools_invoked.contains(&tool).then(|| ToolCall {
+            name: tool,
+            arguments: json!({ "action": "check", "id": id }),
+        })
+    }
+
+    /// Whether the previous turn changed the item "it" refers to.
+    fn item_just_changed(&self, tool: &str) -> bool {
+        !self.last_changes.is_empty()
+            && self
+                .stats
+                .last_turn
+                .as_ref()
+                .is_some_and(|t| t.tools_invoked.iter().any(|x| x == tool))
+    }
+
     /// A short follow-up about the calendar event or reminder the last change
     /// touched: "remove it", "update it to 7", "move that to friday", "mark it
-    /// done". Resolved by id, so it can't hit the wrong item.
+    /// done", "rename it to piano lesson", "push it back an hour", "change it
+    /// to 7-10 pm". Resolved by id, so it can't hit the wrong item.
     fn follow_up_on_item(&self, req: &str) -> Option<ToolCall> {
         let (tool, id) = self.last_item.clone()?;
+        let call = |args: serde_json::Value| ToolCall {
+            name: tool.clone(),
+            arguments: args,
+        };
+        if let Some(new_title) = rename_follow_up(req) {
+            return Some(call(
+                json!({ "action": "rename", "id": id, "new_title": new_title }),
+            ));
+        }
         let mut norm: String = req
             .to_lowercase()
+            .replace(['–', '—'], "-")
             .chars()
-            .filter(|c| c.is_alphanumeric() || c.is_whitespace() || *c == ':')
+            .filter(|c| c.is_alphanumeric() || c.is_whitespace() || matches!(c, ':' | '-'))
             .collect();
         for filler in [
             "actually ",
@@ -761,7 +802,32 @@ impl Model {
             norm = norm.replace(filler, "");
         }
         let norm = norm.split_whitespace().collect::<Vec<_>>().join(" ");
-        let norm = norm.trim_end_matches(" please").trim();
+        let mut norm = norm.trim_end_matches(" please").trim();
+        for lead in ["i mean ", "sorry ", "no ", "oh "] {
+            norm = norm.strip_prefix(lead).unwrap_or(norm);
+        }
+        let norm = norm.trim_end_matches(" i mean").trim();
+        let is_calendar = tool != "reminders";
+        let (move_action, time_key) = if is_calendar {
+            ("move", "new_start")
+        } else {
+            ("reschedule", "due")
+        };
+        // A bare time or range right after changing the item: "8pm", "7-10 pm".
+        if self.item_just_changed(&tool) {
+            if let Some((from, to)) = crate::tools::fast_router::time_range_in(norm) {
+                return is_calendar.then(|| {
+                    call(json!({ "action": "move", "id": id, "new_start": from, "new_end": to }))
+                });
+            }
+            if crate::tools::fast_router::parse_clock(norm).is_some()
+                && (norm.contains(':') || crate::tools::fast_router::mentions_clock_time(norm))
+            {
+                return Some(call(
+                    json!({ "action": move_action, "id": id, time_key: norm }),
+                ));
+            }
+        }
         const REFS: [&str; 7] = [
             "it",
             "that",
@@ -773,10 +839,6 @@ impl Model {
         ];
         let (verb, rest) = norm.split_once(' ')?;
         let rest = rest.trim();
-        let call = |args: serde_json::Value| ToolCall {
-            name: tool.clone(),
-            arguments: args,
-        };
         // Delete: "remove it", "cancel that event", "get rid of it".
         let rest_del = rest.strip_prefix("rid of ").unwrap_or(rest);
         if matches!(
@@ -798,7 +860,8 @@ impl Model {
         {
             return Some(call(json!({ "action": "complete", "id": id })));
         }
-        // Move: "update it to 7", "make it 7:30pm", "push that to friday".
+        // Move: "update it to 7", "make it 7:30pm", "push that to friday",
+        // "push it back an hour", "change it to 7-10 pm".
         if matches!(
             verb,
             "move"
@@ -810,6 +873,8 @@ impl Model {
                 | "set"
                 | "shift"
                 | "bump"
+                | "delay"
+                | "postpone"
         ) {
             let mut when = rest;
             for r in REFS
@@ -819,6 +884,27 @@ impl Model {
                 if let Some(after) = when.strip_prefix(r) {
                     when = after.trim();
                     break;
+                }
+            }
+            // Relative: "back an hour", "30 minutes later", "by 15 minutes".
+            if when != rest {
+                let shift = if matches!(verb, "delay" | "postpone") {
+                    crate::tools::fast_router::shift_minutes_in(&format!("{when} later"))
+                } else {
+                    crate::tools::fast_router::shift_minutes_in(when)
+                };
+                if let Some(minutes) = shift {
+                    return Some(call(
+                        json!({ "action": move_action, "id": id, "shift_minutes": minutes }),
+                    ));
+                }
+                // An amount without a direction ("push it 15 minutes"), or a
+                // direction without an amount ("push it back"): don't guess.
+                if when
+                    .split_whitespace()
+                    .any(|w| w.starts_with("min") || w.starts_with("hour") || w.starts_with("hr"))
+                {
+                    return None;
                 }
             }
             let when = when
@@ -837,17 +923,15 @@ impl Model {
             {
                 return None;
             }
-            let action = if tool == "reminders" {
-                "reschedule"
-            } else {
-                "move"
-            };
-            let key = if tool == "reminders" {
-                "due"
-            } else {
-                "new_start"
-            };
-            return Some(call(json!({ "action": action, "id": id, key: when })));
+            // A range: "7-10", "7 to 10 pm", "from 7 to 10".
+            if let Some((from, to)) = crate::tools::fast_router::time_range_in(when) {
+                return is_calendar.then(|| {
+                    call(json!({ "action": "move", "id": id, "new_start": from, "new_end": to }))
+                });
+            }
+            return Some(call(
+                json!({ "action": move_action, "id": id, time_key: when }),
+            ));
         }
         None
     }
@@ -1406,6 +1490,80 @@ pub fn is_retry_request(req: &str) -> bool {
     )
 }
 
+/// Whether an execution is a re-check of an item ("check" by id).
+fn is_item_check(exec: &ToolExecution) -> bool {
+    exec.arguments
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        == Some("check")
+}
+
+/// The new title in "rename it to piano lesson", "call it piano lesson",
+/// "change the name to piano lesson" (in the user's own casing).
+pub fn rename_follow_up(req: &str) -> Option<String> {
+    let mut text = crate::tools::fast_router::strip_politeness(req).trim();
+    loop {
+        let lower = text.to_ascii_lowercase();
+        let Some(filler) = [
+            "actually", "ok", "okay", "no", "sorry", "oh", "and", "hmm", "wait", "please",
+        ]
+        .iter()
+        .find(|f| lower.starts_with(*f) && lower[f.len()..].starts_with([' ', ','])) else {
+            break;
+        };
+        text = text[filler.len()..].trim_start_matches([' ', ',']);
+    }
+    let lower = text.to_ascii_lowercase();
+    const PREFIXES: [&str; 22] = [
+        "rename it to ",
+        "rename that to ",
+        "rename this to ",
+        "rename the event to ",
+        "rename the reminder to ",
+        "rename it as ",
+        "rename it ",
+        "rename that ",
+        "call it ",
+        "call that ",
+        "name it ",
+        "title it ",
+        "change the name to ",
+        "change its name to ",
+        "change it's name to ",
+        "change the name of it to ",
+        "change the title to ",
+        "change its title to ",
+        "change it's title to ",
+        "change the title of it to ",
+        "make the title ",
+        "make the name ",
+    ];
+    let prefix = PREFIXES.iter().find(|p| lower.starts_with(*p))?;
+    // Lowercasing is ASCII-only, so byte offsets match the original string.
+    let title = text[prefix.len()..]
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .trim();
+    let title = title
+        .strip_suffix(" instead")
+        .unwrap_or(title)
+        .trim()
+        .trim_matches(['"', '\'', '“', '”', '‘', '’'])
+        .trim();
+    let lower_title = title.to_ascii_lowercase();
+    // "call it a day" isn't a rename.
+    if title.is_empty()
+        || title.split_whitespace().count() > 10
+        || matches!(
+            lower_title.as_str(),
+            "a day" | "a night" | "quits" | "even" | "off" | "done" | "a deal"
+        )
+    {
+        return None;
+    }
+    Some(title.to_owned())
+}
+
 /// Appended when a reply claims a change that didn't happen.
 const NOT_DONE_NOTE: &str = "\n\n(that didn't go through: nothing was actually changed.)";
 
@@ -1417,6 +1575,23 @@ pub fn is_undo_request(req: &str) -> bool {
         .filter(|c| c.is_alphanumeric() || c.is_whitespace())
         .collect();
     let norm = norm.split_whitespace().collect::<Vec<_>>().join(" ");
+    // "never mind, keep it" (after a delete) means undo; a bare "keep it" doesn't.
+    if let Some(rest) = [
+        "never mind ",
+        "nevermind ",
+        "actually ",
+        "oh wait ",
+        "wait ",
+    ]
+    .iter()
+    .find_map(|p| norm.strip_prefix(p))
+        && matches!(
+            rest.trim_start_matches("no ").trim_end_matches(" please"),
+            "keep it" | "keep that" | "keep it after all" | "dont delete it"
+        )
+    {
+        return true;
+    }
     let norm = norm
         .trim_start_matches("never mind ")
         .trim_start_matches("nevermind ")
@@ -1446,6 +1621,23 @@ pub fn is_undo_request(req: &str) -> bool {
             | "switch it back"
             | "go back to how it was"
             | "put it back how it was"
+            // After a delete: restore it.
+            | "add it back"
+            | "add that back"
+            | "add it back on"
+            | "add it back to my calendar"
+            | "bring it back"
+            | "bring that back"
+            | "restore it"
+            | "restore that"
+            | "readd it"
+            | "re add it"
+            | "readd that"
+            | "put it back on my calendar"
+            | "put it back in my calendar"
+            | "undo that delete"
+            | "undo the delete"
+            | "undo the deletion"
     )
 }
 
