@@ -9,8 +9,20 @@ use crate::{
     context::{Ambient, ContextProvider, MemoryStore},
     error::FernError,
     model::backend::{BackendConfig, LlmBackend, Message, MessageRef, OpenAiCompatBackend, Role},
-    tools::{Needle, Tool, ToolExecution, follow_up_route, try_fast_route},
+    tools::{Needle, Tool, ToolCall, ToolExecution, Undo, follow_up_route, try_fast_route},
 };
+
+/// System prompt for tool-calling requests.
+const TOOL_ROUTER_PROMPT: &str = "you route requests for a personal assistant. when the user \
+wants something done or looked up, call the matching tool. use the conversation to fill in \
+details from earlier messages. pass dates and times the way the user said them \
+(\"tomorrow at 6pm\", \"thursday at 2pm\"). use short titles in the user's words. if \
+something required is missing, reply with one short question instead of calling.";
+
+/// How many recent changes "undo" can step back through.
+const UNDO_DEPTH: usize = 20;
+/// Tools offered to the LLM per tool-calling request.
+const LLM_TOOL_COUNT: usize = 4;
 
 const DEFAULT_MAX_HISTORY_MESSAGES: usize = 40;
 
@@ -112,6 +124,14 @@ pub struct Model {
     /// Tools whose instant answers get phrased (`"all"` for every tool).
     conversational_tools: Vec<String>,
     emoji_policy: crate::model::style::EmojiPolicy,
+    /// Let the LLM call tools when fast routing and Needle found none.
+    llm_tool_calls: bool,
+    /// Recent reversible changes, newest last.
+    undo_stack: Vec<Undo>,
+    /// What the previous turn changed (tool confirmations), for "it isn't added".
+    last_changes: Vec<String>,
+    /// Turns an unfinished request stays open for (see `track_pending`).
+    pending_action: u8,
 }
 
 impl Model {
@@ -156,7 +176,31 @@ impl Model {
             conversational_direct: false,
             conversational_tools: default_conversational_tools(),
             emoji_policy: crate::model::style::EmojiPolicy::default(),
+            llm_tool_calls: true,
+            undo_stack: Vec::new(),
+            last_changes: Vec::new(),
+            pending_action: 0,
         }
+    }
+
+    /// Lets the LLM call tools for requests the fast router and Needle missed
+    /// (on by default; needs a server with tool-calling support).
+    pub fn with_llm_tool_calls(mut self, enabled: bool) -> Self {
+        self.llm_tool_calls = enabled;
+        self
+    }
+
+    pub fn set_llm_tool_calls(&mut self, enabled: bool) {
+        self.llm_tool_calls = enabled;
+    }
+
+    /// Descriptions of the changes "undo" would reverse, newest first.
+    pub fn undo_history(&self) -> Vec<String> {
+        self.undo_stack
+            .iter()
+            .rev()
+            .map(|u| u.description.clone())
+            .collect()
     }
 
     /// Sets the maximum number of messages retained in conversation history.
@@ -359,8 +403,22 @@ impl Model {
         &self,
         req: &str,
     ) -> Result<(Vec<ToolExecution>, Option<Vec<(String, String)>>), FernError> {
+        // "try again" / "it isn't added" after a turn where nothing ran:
+        // route the request it refers to.
+        let retried = self.retry_target(req);
+        let req = retried.as_deref().unwrap_or(req);
         if try_fast_route(req).is_some() {
             return Ok((self.evaluate_tools_chained(req).await?, None));
+        }
+        // Requests to do something: the LLM picks tools faster (~1 s) and more
+        // accurately than Needle (~2-5 s) and sees the conversation. Needle is
+        // the fallback when the server can't call tools.
+        if self.llm_tool_calls && self.wants_action(req) {
+            let (llm, context) =
+                tokio::join!(self.llm_tool_executions(req), self.collect_dynamic(req));
+            if let Some(executions) = llm? {
+                return Ok((executions, Some(context)));
+            }
         }
         // Headed for Needle (1-2 s): meanwhile fetch context and have the LLM
         // server process system + history + the user's words, so the final
@@ -375,11 +433,160 @@ impl Model {
         Ok((tools?, Some(context)))
     }
 
+    /// Whether `req` asks Fern to do something, or answers a question Fern just
+    /// asked ("what time?" -> "6pm tomorrow, work calendar").
+    fn wants_action(&self, req: &str) -> bool {
+        self.asks_for_action(req) || (self.pending_action > 0 && looks_like_details(req))
+    }
+
+    /// The message itself asks for something, or answers Fern's question.
+    fn asks_for_action(&self, req: &str) -> bool {
+        is_action_request(req)
+            || mentions_action(req)
+            || self
+                .history
+                .last()
+                .is_some_and(|m| m.role == Role::Assistant && m.content.trim_end().ends_with('?'))
+    }
+
+    /// Keeps an unfinished request open for two more turns ("add an event" ->
+    /// "what?" -> "piano at 6 tomorrow"), and closes it once something changes.
+    fn track_pending(&mut self, req: &str, executions: &[ToolExecution]) {
+        self.pending_action = if executions.iter().any(|e| e.changed) {
+            0
+        } else if self.asks_for_action(req) {
+            2
+        } else {
+            self.pending_action.saturating_sub(1)
+        };
+    }
+
+    /// The user's recent words (this message and the previous two), which a
+    /// call's arguments must come from.
+    fn recent_user_text(&self, req: &str) -> String {
+        let mut parts: Vec<&str> = self
+            .history
+            .iter()
+            .rev()
+            .filter(|m| m.role == Role::User)
+            .take(2)
+            .map(|m| m.content.as_str())
+            .collect();
+        parts.reverse();
+        parts.push(req);
+        parts.join("\n")
+    }
+
+    /// Offers the most relevant tools to the LLM and runs the calls it makes,
+    /// after the same argument checks Needle's calls get. `None` when the
+    /// server can't call tools (or the request failed), so Needle can try.
+    async fn llm_tool_executions(
+        &self,
+        req: &str,
+    ) -> Result<Option<Vec<ToolExecution>>, FernError> {
+        let grounding = self.recent_user_text(req);
+        let last_tools: Vec<String> = self
+            .stats
+            .last_turn
+            .as_ref()
+            .map(|t| t.tools_invoked.clone())
+            .unwrap_or_default();
+        let rank_text = match self.history.last() {
+            Some(m) if m.role == Role::Assistant => format!("{grounding}\n{}", m.content),
+            _ => grounding.clone(),
+        };
+        let specs = self
+            .needle
+            .llm_tool_specs(&rank_text, LLM_TOOL_COUNT, &last_tools);
+        if specs.is_empty() {
+            return Ok(None);
+        }
+        let tools = serde_json::Value::Array(specs);
+        // A short, focused prompt: the chatty persona makes small models reply
+        // in text instead of calling the tool.
+        let messages = self.assemble_messages(TOOL_ROUTER_PROMPT, Cow::Borrowed(req));
+        let calls = match self.backend.complete_with_tools(&messages, &tools).await {
+            Ok(Some(turn)) => turn.calls,
+            _ => return Ok(None),
+        };
+        let calls: Vec<ToolCall> = calls
+            .into_iter()
+            .map(|call| crate::tools::fast_router::fill_calendar_name(call, &grounding))
+            .filter(|call| crate::tools::needle::validate_call(call, &grounding) != Some(false))
+            .collect();
+        Ok(Some(self.needle.execute_calls(calls).await?))
+    }
+
+    /// Handles "undo that": reverses the most recent change.
+    async fn try_undo(&mut self, req: &str) -> Result<Option<String>, FernError> {
+        if !is_undo_request(req) {
+            return Ok(None);
+        }
+        let Some(undo) = self.undo_stack.pop() else {
+            return Ok(Some("there's nothing to undo".to_owned()));
+        };
+        if undo.call.name.is_empty() {
+            return Ok(Some(format!(
+                "i can't undo the last change ({})",
+                undo.description
+            )));
+        }
+        let executions = self.needle.execute_calls(vec![undo.call.clone()]).await?;
+        Ok(Some(match executions.first() {
+            Some(exec) if exec.changed => format!("undone: {}", undo.description),
+            Some(exec) => format!(
+                "couldn't undo ({}): {}",
+                undo.description,
+                exec.output.as_str()
+            ),
+            None => format!("couldn't undo ({}): tool unavailable", undo.description),
+        }))
+    }
+
+    /// Records this turn's confirmed changes, returning the previous turn's.
+    fn note_changes(&mut self, executions: &[ToolExecution]) -> Vec<String> {
+        let now = executions
+            .iter()
+            .filter(|e| e.changed)
+            .map(|e| e.output.as_str().to_owned())
+            .collect();
+        std::mem::replace(&mut self.last_changes, now)
+    }
+
+    /// Remembers how to reverse this turn's changes.
+    fn record_undos(&mut self, executions: &[ToolExecution]) {
+        for exec in executions.iter().filter(|e| e.changed) {
+            // A change that can't be undone still goes on the stack, so "undo"
+            // never skips past it and reverses an older, unrelated change.
+            let undo = exec.undo.clone().unwrap_or_else(|| Undo {
+                description: exec.output.as_str().to_owned(),
+                call: ToolCall {
+                    name: String::new(),
+                    arguments: serde_json::Value::Null,
+                },
+            });
+            self.undo_stack.push(undo);
+        }
+        let excess = self.undo_stack.len().saturating_sub(UNDO_DEPTH);
+        self.undo_stack.drain(..excess);
+    }
+
     /// Sends `req` through zero-LLM fast routing, conversation-aware Needle routing
     /// (with bounded multi-step chaining), and—only when needed—the LLM backend.
     pub async fn prompt(&mut self, req: &str) -> Result<String, FernError> {
         let turn_start = Instant::now();
+        if let Some(answer) = self.try_undo(req).await? {
+            let ms = turn_start.elapsed().as_millis() as u64;
+            return Ok(self.finish_direct(req, answer, turn_start, ms, vec!["undo".to_owned()]));
+        }
+        let wants_action = self.wants_action(req);
         let (tool_executions, prefetched_context) = self.tools_and_context(req).await?;
+        self.record_undos(&tool_executions);
+        let previous_changes = self.note_changes(&tool_executions);
+        self.track_pending(req, &tool_executions);
+        // Any reply that says something was done when nothing changed gets
+        // corrected (unless it's about the previous turn's confirmed change).
+        let unconfirmed = !tool_executions.iter().any(|e| e.changed) && previous_changes.is_empty();
         let tool_ms = turn_start.elapsed().as_millis() as u64;
         let tools_invoked: Vec<String> = tool_executions.iter().map(|e| e.tool.clone()).collect();
 
@@ -402,6 +609,13 @@ impl Model {
         let system_prompt = self.build_system_prompt();
         let user_payload =
             build_user_payload(req, &dynamic_values, &relevant_memories, &tool_executions);
+        let user_payload = with_no_action_note(
+            user_payload,
+            req,
+            wants_action,
+            &tool_executions,
+            &previous_changes,
+        );
         let messages = self.assemble_messages(&system_prompt, user_payload);
 
         let llm_start = Instant::now();
@@ -415,11 +629,14 @@ impl Model {
             }
             (Err(err), None) => return Err(err),
         };
-        let answer = if self.emoji_policy.strips_for(req) {
+        let mut answer = if self.emoji_policy.strips_for(req) {
             crate::model::style::strip_emoji(&answer)
         } else {
             answer
         };
+        if unconfirmed && claims_change(&answer) {
+            answer.push_str(NOT_DONE_NOTE);
+        }
         let llm_ms = llm_start.elapsed().as_millis() as u64;
         self.record_turn(req, &answer);
         self.stats.record(TurnMetrics {
@@ -446,7 +663,19 @@ impl Model {
         F: FnMut(&str) + Send,
     {
         let turn_start = Instant::now();
+        if let Some(answer) = self.try_undo(req).await? {
+            on_token(&answer);
+            let ms = turn_start.elapsed().as_millis() as u64;
+            return Ok(self.finish_direct(req, answer, turn_start, ms, vec!["undo".to_owned()]));
+        }
+        let wants_action = self.wants_action(req);
         let (tool_executions, prefetched_context) = self.tools_and_context(req).await?;
+        self.record_undos(&tool_executions);
+        let previous_changes = self.note_changes(&tool_executions);
+        self.track_pending(req, &tool_executions);
+        // Any reply that says something was done when nothing changed gets
+        // corrected (unless it's about the previous turn's confirmed change).
+        let unconfirmed = !tool_executions.iter().any(|e| e.changed) && previous_changes.is_empty();
         let tool_ms = turn_start.elapsed().as_millis() as u64;
         let tools_invoked: Vec<String> = tool_executions.iter().map(|e| e.tool.clone()).collect();
 
@@ -468,6 +697,13 @@ impl Model {
         let system_prompt = self.build_system_prompt();
         let user_payload =
             build_user_payload(req, &dynamic_values, &relevant_memories, &tool_executions);
+        let user_payload = with_no_action_note(
+            user_payload,
+            req,
+            wants_action,
+            &tool_executions,
+            &previous_changes,
+        );
         let messages = self.assemble_messages(&system_prompt, user_payload);
 
         let llm_start = Instant::now();
@@ -502,11 +738,16 @@ impl Model {
             }
             (Err(err), _) => return Err(err),
         };
-        let answer = if strip {
+        let mut answer = if strip {
             crate::model::style::strip_emoji(&answer)
         } else {
             answer
         };
+        // The reply says something was done, but nothing changed: say so.
+        if unconfirmed && claims_change(&answer) {
+            on_token(NOT_DONE_NOTE);
+            answer.push_str(NOT_DONE_NOTE);
+        }
         let llm_total = llm_start.elapsed().as_millis() as u64;
         self.record_turn(req, &answer);
         self.stats.record(TurnMetrics {
@@ -576,6 +817,26 @@ impl Model {
             .find_map(|tool| follow_up_route(req, tool))
     }
 
+    /// For a retry ("try again", "it isn't added") right after a turn in which
+    /// no tool ran, the earlier request it refers to. Turns where a tool did run
+    /// are not retried, so a successful create is never repeated.
+    fn retry_target(&self, req: &str) -> Option<String> {
+        if !is_retry_request(req) {
+            return None;
+        }
+        let last = self.stats.last_turn.as_ref()?;
+        if !last.tools_invoked.is_empty() {
+            return None;
+        }
+        self.history
+            .iter()
+            .rev()
+            .filter(|m| m.role == Role::User)
+            .map(|m| m.content.as_str())
+            .find(|text| !is_retry_request(text))
+            .map(str::to_owned)
+    }
+
     fn retrieve_memories(&self, req: &str) -> Vec<(String, String)> {
         self.memory_store
             .as_ref()
@@ -620,12 +881,20 @@ impl Model {
     }
 
     fn build_system_prompt(&self) -> String {
-        if self.ambient.is_empty() {
-            return self.system.clone();
-        }
-
-        let mut out = String::with_capacity(self.system.len() + self.ambient.len() * 48);
+        let mut out = String::with_capacity(self.system.len() + 400 + self.ambient.len() * 48);
         out.push_str(&self.system);
+        if self.needle.tool_count() > 0 {
+            let _ = write!(
+                out,
+                "\n\n[abilities] you can act only through these tools: {}. \
+                 you can't do anything else; say so if asked. never say you did \
+                 something unless a tool result in the user's message confirms it.",
+                self.needle.capability_summary()
+            );
+        }
+        if self.ambient.is_empty() {
+            return out;
+        }
         out.push_str("\n\n[ambient context]");
         for (alias, amb) in &self.ambient {
             let val = amb.read();
@@ -753,6 +1022,310 @@ fn format_direct_outputs(executions: &[ToolExecution]) -> String {
 /// memories, and tool results. Keeping the words first means a turn's prompt
 /// starts the same whether or not tools ran, so the server can reuse the KV
 /// cache from [`Model`]'s speculative prefill.
+/// "try again", "it isn't added", "that didn't work": the user saying the last
+/// request wasn't carried out.
+pub fn is_retry_request(req: &str) -> bool {
+    let norm: String = req
+        .to_lowercase()
+        .replace(['’', '\''], "")
+        .chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .collect();
+    let norm = norm.split_whitespace().collect::<Vec<_>>().join(" ");
+    let norm = norm
+        .trim_start_matches("nope ")
+        .trim_start_matches("no ")
+        .trim_start_matches("hmm ")
+        .trim_end_matches(" please");
+    matches!(
+        norm,
+        "try again"
+            | "try that again"
+            | "try it again"
+            | "retry"
+            | "do it again"
+            | "again"
+            | "one more time"
+            | "isnt added"
+            | "it isnt added"
+            | "its not added"
+            | "it wasnt added"
+            | "it didnt add"
+            | "not added"
+            | "it didnt work"
+            | "that didnt work"
+            | "didnt work"
+            | "its not there"
+            | "it isnt there"
+            | "i dont see it"
+            | "i dont see it there"
+            | "still not there"
+            | "still not added"
+            | "it still isnt added"
+            | "its still not there"
+    )
+}
+
+/// Appended when a reply claims a change that didn't happen.
+const NOT_DONE_NOTE: &str = "\n\n(that didn't go through: nothing was actually changed.)";
+
+/// "undo", "undo that", "never mind, undo it".
+pub fn is_undo_request(req: &str) -> bool {
+    let norm: String = req
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .collect();
+    let norm = norm.split_whitespace().collect::<Vec<_>>().join(" ");
+    let norm = norm
+        .trim_start_matches("never mind ")
+        .trim_start_matches("nevermind ")
+        .trim_start_matches("oops ")
+        .trim_start_matches("actually ")
+        .trim_start_matches("please ")
+        .trim_end_matches(" please");
+    matches!(
+        norm,
+        "undo"
+            | "undo that"
+            | "undo it"
+            | "undo the last thing"
+            | "undo the last change"
+            | "undo last"
+            | "undo what you just did"
+            | "revert that"
+            | "revert it"
+            | "revert"
+            | "take that back"
+            | "change it back"
+            | "change that back"
+            | "put it back"
+            | "put that back"
+            | "set it back"
+            | "turn it back"
+            | "switch it back"
+            | "go back to how it was"
+            | "put it back how it was"
+    )
+}
+
+/// Whether a reply says something was done: "added piano at 6pm", "i've
+/// set a timer", "it's on your calendar now". Questions ("should i add it?")
+/// and descriptions ("you have pilates scheduled") don't count.
+pub fn claims_change(answer: &str) -> bool {
+    const DONE: &[&str] = &[
+        "added",
+        "created",
+        "scheduled",
+        "saved",
+        "set",
+        "booked",
+        "deleted",
+        "removed",
+        "cancelled",
+        "canceled",
+        "moved",
+        "rescheduled",
+        "updated",
+        "marked",
+        "completed",
+        "put",
+        "noted",
+        "done",
+    ];
+    const SUBJECTS: &[&str] = &[
+        "i've ",
+        "i have ",
+        "i ",
+        "it's ",
+        "it is ",
+        "it's been ",
+        "it has been ",
+        "that's ",
+        "that is ",
+        "has been ",
+        "have been ",
+        "is now ",
+        "all ",
+        "you're all ",
+    ];
+    const PHRASES: &[&str] = &[
+        "on your calendar now",
+        "is on your calendar",
+        "it's on your calendar",
+        "it's in your",
+        "is in your calendar",
+        "now on your",
+    ];
+    answer
+        .to_lowercase()
+        .split_inclusive(['.', '!', '?', '\n'])
+        .filter(|s| !s.trim_end().ends_with('?'))
+        .any(|sentence| {
+            let s = sentence
+                .trim()
+                .trim_start_matches(|c: char| !c.is_alphanumeric())
+                .trim_start_matches("ok ")
+                .trim_start_matches("okay ")
+                .trim_start_matches("sure ")
+                .trim_start_matches("great ");
+            let first = s.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
+            // "set"/"put" opening a sentence is usually advice ("set an alarm").
+            (DONE.contains(&first) && !matches!(first, "set" | "put"))
+                || PHRASES.iter().any(|p| s.contains(p))
+                || SUBJECTS.iter().any(|subject| {
+                    DONE.iter().any(|verb| {
+                        s.contains(&format!("{subject}{verb} "))
+                            || s.contains(&format!("{subject}{verb}."))
+                            || s.contains(&format!("{subject}{verb}!"))
+                            || s.ends_with(&format!("{subject}{verb}"))
+                    })
+                })
+        })
+}
+
+/// Whether a message could be details for an open request: a time, a day,
+/// or a calendar/reminder word ("piano at 6 tomorrow", "the work one").
+fn looks_like_details(req: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "today",
+        "tomorrow",
+        "tonight",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+        "am",
+        "pm",
+        "noon",
+        "midnight",
+        "morning",
+        "afternoon",
+        "evening",
+        "calendar",
+        "cal",
+        "reminder",
+        "list",
+        "called",
+        "titled",
+        "work",
+        "home",
+        "personal",
+    ];
+    let lower = req.to_lowercase();
+    lower.chars().any(|c| c.is_ascii_digit())
+        || lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| WORDS.contains(&w))
+}
+
+/// Action verbs anywhere in the request ("piano at 6. add it to my calendar").
+fn mentions_action(req: &str) -> bool {
+    const VERBS: &[&str] = &[
+        "add",
+        "put",
+        "schedule",
+        "create",
+        "remind",
+        "delete",
+        "remove",
+        "cancel",
+        "move",
+        "reschedule",
+        "book",
+        "save",
+        "remember",
+        "forget",
+        "mark",
+        "change",
+        "update",
+        "rename",
+        "postpone",
+        "push",
+        "undo",
+        "set",
+    ];
+    req.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| VERBS.contains(&w))
+}
+
+/// Requests that ask Fern to do something (add, set, send, ...).
+fn is_action_request(req: &str) -> bool {
+    let lower = req.trim().to_lowercase();
+    let first = lower.split_whitespace().next().unwrap_or("");
+    matches!(
+        first,
+        "add"
+            | "put"
+            | "schedule"
+            | "create"
+            | "make"
+            | "set"
+            | "remind"
+            | "delete"
+            | "remove"
+            | "cancel"
+            | "move"
+            | "reschedule"
+            | "send"
+            | "text"
+            | "email"
+            | "book"
+            | "save"
+            | "remember"
+            | "forget"
+            | "mark"
+            | "turn"
+            | "open"
+            | "close"
+            | "quit"
+            | "play"
+            | "pause"
+    ) || is_retry_request(req)
+}
+
+/// When an action request reached the LLM and nothing was changed (no tool
+/// ran, or the one that ran failed), tell it plainly so it can't claim it did
+/// the thing.
+fn with_no_action_note<'a>(
+    payload: Cow<'a, str>,
+    req: &str,
+    wants_action: bool,
+    tool_executions: &[ToolExecution],
+    previous_changes: &[String],
+) -> Cow<'a, str> {
+    let failed = tool_executions
+        .iter()
+        .any(|e| e.output.as_str().starts_with("tool '"));
+    if !wants_action
+        || tool_executions.iter().any(|e| e.changed)
+        || !(tool_executions.is_empty() || failed)
+    {
+        return payload;
+    }
+    let mut out = payload.into_owned();
+    if is_retry_request(req) && !previous_changes.is_empty() {
+        // "it isn't added" right after a change that was confirmed.
+        let _ = write!(
+            out,
+            "\n\n[the last request did go through and was confirmed by reading it back: {}. \
+             tell the user where it is saved; don't add it again.]",
+            previous_changes.join("; ")
+        );
+    } else {
+        out.push_str(
+            "\n\n[nothing was added, changed, or sent for this message. don't say you did \
+             it. if details are missing (what, when), ask for them in one short question; \
+             if it failed or isn't something you can do, say so briefly.]",
+        );
+    }
+    Cow::Owned(out)
+}
+
 fn build_user_payload<'a>(
     req: &'a str,
     dynamic_values: &[(String, String)],

@@ -159,6 +159,17 @@ pub trait LlmBackend: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Asks the model to either call one of `tools` (OpenAI function format)
+    /// or reply in text. `Ok(None)` means the backend doesn't support tool
+    /// calling. Default: unsupported.
+    fn complete_with_tools<'a>(
+        &'a self,
+        _messages: &'a [MessageRef<'a>],
+        _tools: &'a Value,
+    ) -> BoxFuture<'a, Result<Option<ToolTurn>, FernError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Token usage reported for the most recent completion, if the server sent it.
     fn last_usage(&self) -> Option<TokenUsage> {
         None
@@ -178,6 +189,15 @@ pub trait LlmBackend: Send + Sync {
     fn model_name(&self) -> &str {
         ""
     }
+}
+
+/// The model's answer to a request that offered tools.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ToolTurn {
+    /// Text reply (often empty when tools are called).
+    pub content: String,
+    /// Requested calls, as tool name + arguments.
+    pub calls: Vec<crate::tools::ToolCall>,
 }
 
 /// Prompt/completion token counts for one completion.
@@ -264,6 +284,38 @@ struct ChatChoice {
 #[derive(Deserialize)]
 struct ChatChoiceMessage {
     content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<ToolCallPayload>,
+}
+
+#[derive(Deserialize)]
+struct ToolCallPayload {
+    function: FunctionPayload,
+}
+
+#[derive(Deserialize)]
+struct FunctionPayload {
+    name: String,
+    /// A JSON-encoded string per the OpenAI spec; some servers send an object.
+    #[serde(default)]
+    arguments: Value,
+}
+
+#[derive(Serialize)]
+struct ToolChatRequest<'a> {
+    #[serde(flatten)]
+    base: ChatRequest<'a>,
+    tools: &'a Value,
+    tool_choice: &'static str,
+}
+
+/// Parses an OpenAI tool-call `arguments` field (string or object).
+fn parse_tool_arguments(raw: Value) -> Value {
+    match raw {
+        Value::String(s) => serde_json::from_str(&s).unwrap_or(Value::Object(Map::new())),
+        Value::Null => Value::Object(Map::new()),
+        other => other,
+    }
 }
 
 #[derive(Deserialize)]
@@ -529,6 +581,46 @@ impl LlmBackend for OpenAiCompatBackend {
                 }
                 Err(StreamFailure::Fatal(err)) => Err(err),
             }
+        })
+    }
+
+    fn complete_with_tools<'a>(
+        &'a self,
+        messages: &'a [MessageRef<'a>],
+        tools: &'a Value,
+    ) -> BoxFuture<'a, Result<Option<ToolTurn>, FernError>> {
+        Box::pin(async move {
+            let payload = ToolChatRequest {
+                base: ChatRequest {
+                    model: &self.config.model,
+                    messages,
+                    // A call fits easily; a text reply here is only a fallback.
+                    max_tokens: Some(self.config.max_tokens.unwrap_or(384).min(200)),
+                    stream: false,
+                    cache_prompt: self.config.cache_prompt,
+                    stream_options: None,
+                    extra: &self.config.extra_body,
+                },
+                tools,
+                tool_choice: "auto",
+            };
+            let response = self.send(&payload, true).await?;
+            let parsed: ChatResponse = response.json().await?;
+            self.set_usage(parsed.usage.map(Into::into));
+            let Some(message) = parsed.choices.into_iter().next().map(|c| c.message) else {
+                return Err(FernError::EmptyResponse);
+            };
+            Ok(Some(ToolTurn {
+                content: message.content.unwrap_or_default(),
+                calls: message
+                    .tool_calls
+                    .into_iter()
+                    .map(|c| crate::tools::ToolCall {
+                        name: c.function.name,
+                        arguments: parse_tool_arguments(c.function.arguments),
+                    })
+                    .collect(),
+            }))
         })
     }
 
