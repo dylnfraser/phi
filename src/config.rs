@@ -54,6 +54,11 @@ pub struct FernConfig {
     pub caldav_password: String,
     /// Default media player for `media_control` (e.g. `Spotify`, `Music`, an MPRIS name like `vlc`).
     pub media_player: Option<String>,
+    /// When replies may use emoji: `mirror` (only if the user did), `never`, or `allow`.
+    pub emoji: crate::model::EmojiPolicy,
+    /// Have the LLM phrase instant tool answers (calendar, timers, math, ...)
+    /// as natural replies instead of returning raw data.
+    pub conversational_replies: bool,
     /// Live context providers: any of `time`, `battery`, `network`, `clipboard`, `active_app`.
     /// `clipboard` is also added when `clipboard_context = true`.
     pub context_providers: Vec<String>,
@@ -98,6 +103,8 @@ impl Default for FernConfig {
             caldav_username: String::new(),
             caldav_password: String::new(),
             media_player: None,
+            conversational_replies: true,
+            emoji: crate::model::EmojiPolicy::Mirror,
             context_providers: vec![
                 "time".to_owned(),
                 "battery".to_owned(),
@@ -128,6 +135,69 @@ impl FernConfig {
         Ok(cfg)
     }
 
+    /// The file `load` reads and `/config set` writes: `./fern.toml` if it
+    /// exists, otherwise the user config file (created on first save).
+    pub fn file_path() -> PathBuf {
+        let local = PathBuf::from("fern.toml");
+        if local.exists() {
+            local
+        } else {
+            default_config_dir().join("config.toml")
+        }
+    }
+
+    /// Current settings as `(key, value)` pairs for display (secrets redacted),
+    /// in the registry's category order.
+    pub fn display_entries(&self) -> Vec<(&'static str, String)> {
+        crate::settings::SETTINGS
+            .iter()
+            .map(|s| (s.key, self.display_value(s.key)))
+            .collect()
+    }
+
+    /// Applies `key = value` to this config and saves it to `path`, replacing an
+    /// existing line for `key` or appending one. Other lines and comments are kept.
+    pub fn set_and_save(&mut self, path: &Path, key: &str, value: &str) -> Result<(), FernError> {
+        if let Some(spec) = crate::settings::find(key) {
+            crate::settings::validate(spec, value).map_err(|msg| {
+                FernError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+            })?;
+        }
+        let mut probe = self.clone();
+        if !probe.apply_pair(key, value) {
+            return Err(FernError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unknown config key '{key}' (see /config)"),
+            )));
+        }
+        let rendered = format!("{key} = {}", toml_value(value));
+        let existing = fs::read_to_string(path).unwrap_or_default();
+        let mut replaced = false;
+        let mut lines: Vec<String> = existing
+            .lines()
+            .map(|line| {
+                let is_key = strip_toml_comment(line)
+                    .split_once('=')
+                    .is_some_and(|(k, _)| k.trim() == key);
+                if is_key && !replaced {
+                    replaced = true;
+                    rendered.clone()
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect();
+        if !replaced {
+            lines.push(rendered);
+        }
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(path, lines.join("\n") + "\n")?;
+        *self = probe;
+        Ok(())
+    }
+
     /// Parses a TOML configuration file on disk.
     pub fn from_toml_file(path: impl AsRef<Path>) -> Result<Self, FernError> {
         let content = fs::read_to_string(path)?;
@@ -147,106 +217,122 @@ impl FernConfig {
             let Some((raw_key, raw_val)) = line.split_once('=') else {
                 continue;
             };
-            let key = raw_key.trim();
-            let val = unquote_toml_value(raw_val.trim());
-
-            match key {
-                "endpoint" => cfg.endpoint = val,
-                "model" => cfg.model = val,
-                "api_key" => cfg.api_key = (!val.is_empty()).then_some(val),
-                "weights_path" => cfg.weights_path = PathBuf::from(val),
-                "memory_path" => cfg.memory_path = PathBuf::from(val),
-                "connect_timeout_secs" => {
-                    if let Ok(v) = val.parse() {
-                        cfg.connect_timeout_secs = v;
-                    }
-                }
-                "request_timeout_secs" => {
-                    if let Ok(v) = val.parse() {
-                        cfg.request_timeout_secs = v;
-                    }
-                }
-                "loading_wait_secs" => {
-                    if let Ok(v) = val.parse() {
-                        cfg.loading_wait_secs = v;
-                    }
-                }
-                "max_tokens" => {
-                    cfg.max_tokens = val.parse::<u32>().ok().filter(|&n| n > 0);
-                }
-                "cache_prompt" => {
-                    if let Ok(v) = val.parse() {
-                        cfg.cache_prompt = v;
-                    }
-                }
-                "max_history_messages" => {
-                    if let Ok(v) = val.parse() {
-                        cfg.max_history_messages = v;
-                    }
-                }
-                "max_history_tokens" => {
-                    if let Ok(v) = val.parse() {
-                        cfg.max_history_tokens = v;
-                    }
-                }
-                "needle_max_new_tokens" => {
-                    if let Ok(v) = val.parse() {
-                        cfg.needle_max_new_tokens = v;
-                    }
-                }
-                "needle_top_k_tools" => {
-                    cfg.needle_top_k_tools = val.parse::<usize>().ok().filter(|&n| n > 0);
-                }
-                "needle_confidence_threshold" => {
-                    cfg.needle_confidence_threshold =
-                        val.parse::<f32>().ok().filter(|&v| v > 0.0 && v <= 1.0);
-                }
-                "tts_enabled" => {
-                    if let Ok(v) = val.parse() {
-                        cfg.tts_enabled = v;
-                    }
-                }
-                "tts_voice" => cfg.tts_voice = (!val.is_empty()).then_some(val),
-                "whisper_model_path" => cfg.whisper_model_path = PathBuf::from(val),
-                "whisper_server_url" => {
-                    cfg.whisper_server_url = (!val.is_empty()).then_some(val);
-                }
-                "hotkey" => cfg.hotkey = (!val.is_empty()).then_some(val),
-                "clipboard_context" => {
-                    if let Ok(v) = val.parse() {
-                        cfg.clipboard_context = v;
-                    }
-                }
-                "calendar_backend" => {
-                    if let Some(b) = AppleBackend::parse(&val) {
-                        cfg.calendar_backend = b;
-                    }
-                }
-                "reminders_backend" => {
-                    if let Some(b) = AppleBackend::parse(&val) {
-                        cfg.reminders_backend = b;
-                    }
-                }
-                "ocr_backend" => {
-                    if let Some(b) = OcrBackend::parse(&val) {
-                        cfg.ocr_backend = b;
-                    }
-                }
-                "search_backend" => cfg.search_backend = val,
-                "searxng_url" => cfg.searxng_url = (!val.is_empty()).then_some(val),
-                "caldav_calendar_url" => cfg.caldav_calendar_url = (!val.is_empty()).then_some(val),
-                "caldav_tasks_url" => cfg.caldav_tasks_url = (!val.is_empty()).then_some(val),
-                "caldav_username" => cfg.caldav_username = val,
-                "caldav_password" => cfg.caldav_password = val,
-                "media_player" => cfg.media_player = (!val.is_empty()).then_some(val),
-                "context_providers" => cfg.context_providers = parse_list(raw_val.trim()),
-                "toolsets" => cfg.toolsets = parse_list(raw_val.trim()),
-                "disabled_tools" => cfg.disabled_tools = parse_list(raw_val.trim()),
-                _ => {}
-            }
+            cfg.apply_pair(raw_key.trim(), raw_val.trim());
         }
 
         cfg
+    }
+
+    /// Applies one `key = value` setting (value as written in TOML, quotes
+    /// optional). Returns `false` for unknown keys.
+    pub fn apply_pair(&mut self, key: &str, raw_val: &str) -> bool {
+        let raw_val = raw_val.trim();
+        let val = unquote_toml_value(raw_val);
+        match key {
+            "endpoint" => self.endpoint = val,
+            "model" => self.model = val,
+            "api_key" => self.api_key = (!val.is_empty()).then_some(val),
+            "weights_path" => self.weights_path = PathBuf::from(val),
+            "memory_path" => self.memory_path = PathBuf::from(val),
+            "connect_timeout_secs" => {
+                if let Ok(v) = val.parse() {
+                    self.connect_timeout_secs = v;
+                }
+            }
+            "request_timeout_secs" => {
+                if let Ok(v) = val.parse() {
+                    self.request_timeout_secs = v;
+                }
+            }
+            "loading_wait_secs" => {
+                if let Ok(v) = val.parse() {
+                    self.loading_wait_secs = v;
+                }
+            }
+            "max_tokens" => {
+                self.max_tokens = val.parse::<u32>().ok().filter(|&n| n > 0);
+            }
+            "cache_prompt" => {
+                if let Ok(v) = val.parse() {
+                    self.cache_prompt = v;
+                }
+            }
+            "max_history_messages" => {
+                if let Ok(v) = val.parse() {
+                    self.max_history_messages = v;
+                }
+            }
+            "max_history_tokens" => {
+                if let Ok(v) = val.parse() {
+                    self.max_history_tokens = v;
+                }
+            }
+            "needle_max_new_tokens" => {
+                if let Ok(v) = val.parse() {
+                    self.needle_max_new_tokens = v;
+                }
+            }
+            "needle_top_k_tools" => {
+                self.needle_top_k_tools = val.parse::<usize>().ok().filter(|&n| n > 0);
+            }
+            "needle_confidence_threshold" => {
+                self.needle_confidence_threshold =
+                    val.parse::<f32>().ok().filter(|&v| v > 0.0 && v <= 1.0);
+            }
+            "tts_enabled" => {
+                if let Ok(v) = val.parse() {
+                    self.tts_enabled = v;
+                }
+            }
+            "tts_voice" => self.tts_voice = (!val.is_empty()).then_some(val),
+            "whisper_model_path" => self.whisper_model_path = PathBuf::from(val),
+            "whisper_server_url" => {
+                self.whisper_server_url = (!val.is_empty()).then_some(val);
+            }
+            "hotkey" => self.hotkey = (!val.is_empty()).then_some(val),
+            "clipboard_context" => {
+                if let Ok(v) = val.parse() {
+                    self.clipboard_context = v;
+                }
+            }
+            "calendar_backend" => {
+                if let Some(b) = AppleBackend::parse(&val) {
+                    self.calendar_backend = b;
+                }
+            }
+            "reminders_backend" => {
+                if let Some(b) = AppleBackend::parse(&val) {
+                    self.reminders_backend = b;
+                }
+            }
+            "ocr_backend" => {
+                if let Some(b) = OcrBackend::parse(&val) {
+                    self.ocr_backend = b;
+                }
+            }
+            "search_backend" => self.search_backend = val,
+            "searxng_url" => self.searxng_url = (!val.is_empty()).then_some(val),
+            "caldav_calendar_url" => self.caldav_calendar_url = (!val.is_empty()).then_some(val),
+            "caldav_tasks_url" => self.caldav_tasks_url = (!val.is_empty()).then_some(val),
+            "caldav_username" => self.caldav_username = val,
+            "caldav_password" => self.caldav_password = val,
+            "media_player" => self.media_player = (!val.is_empty()).then_some(val),
+            "emoji" => {
+                if let Some(p) = crate::model::EmojiPolicy::parse(&val) {
+                    self.emoji = p;
+                }
+            }
+            "conversational_replies" => {
+                if let Ok(v) = val.parse() {
+                    self.conversational_replies = v;
+                }
+            }
+            "context_providers" => self.context_providers = parse_list(raw_val.trim()),
+            "toolsets" => self.toolsets = parse_list(raw_val.trim()),
+            "disabled_tools" => self.disabled_tools = parse_list(raw_val.trim()),
+            _ => return false,
+        }
+        true
     }
 
     /// Resolves the configured web search provider (falls back to DuckDuckGo
@@ -374,6 +460,16 @@ impl FernConfig {
         if let Ok(v) = env::var("FERN_MEDIA_PLAYER") {
             self.media_player = (!v.trim().is_empty()).then_some(v);
         }
+        if let Ok(v) = env::var("FERN_EMOJI")
+            && let Some(p) = crate::model::EmojiPolicy::parse(&v)
+        {
+            self.emoji = p;
+        }
+        if let Ok(v) = env::var("FERN_CONVERSATIONAL_REPLIES")
+            && let Ok(b) = v.parse::<bool>()
+        {
+            self.conversational_replies = b;
+        }
         if let Ok(v) = env::var("FERN_CONTEXT_PROVIDERS") {
             self.context_providers = parse_list(&v);
         }
@@ -482,4 +578,20 @@ fn parse_list(raw: &str) -> Vec<String> {
         .map(|item| unquote_toml_value(item.trim()).trim().to_owned())
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+/// Renders a user-typed value as TOML: booleans, numbers, and arrays stay bare;
+/// everything else is quoted.
+fn toml_value(raw: &str) -> String {
+    let raw = raw.trim();
+    let bare = raw == "true"
+        || raw == "false"
+        || raw.parse::<f64>().is_ok()
+        || (raw.starts_with('[') && raw.ends_with(']'))
+        || (raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2);
+    if bare {
+        raw.to_owned()
+    } else {
+        format!("\"{}\"", raw.replace('\\', "\\\\").replace('"', "\\\""))
+    }
 }

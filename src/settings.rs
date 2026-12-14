@@ -1,0 +1,388 @@
+//! Typed descriptions of every Fern setting. One registry drives the `/config`
+//! editor, `/config set` validation and completion, `fern --config-schema`
+//! (JSON Schema for editor autocomplete), and the docs.
+
+use serde_json::{Map, Value, json};
+
+use crate::FernConfig;
+
+/// How a setting's value is edited and validated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingKind {
+    Bool,
+    Choice(&'static [&'static str]),
+    Text,
+    Number,
+    /// Comma-separated or TOML array of strings.
+    List,
+    /// Text that is never displayed.
+    Secret,
+}
+
+/// One configurable setting.
+#[derive(Clone, Copy, Debug)]
+pub struct SettingSpec {
+    pub key: &'static str,
+    pub category: &'static str,
+    pub kind: SettingKind,
+    pub description: &'static str,
+    /// Takes effect immediately; otherwise on the next start.
+    pub live: bool,
+}
+
+const fn spec(
+    key: &'static str,
+    category: &'static str,
+    kind: SettingKind,
+    live: bool,
+    description: &'static str,
+) -> SettingSpec {
+    SettingSpec {
+        key,
+        category,
+        kind,
+        description,
+        live,
+    }
+}
+
+use SettingKind::{Bool, Choice, List, Number, Secret, Text};
+
+/// Every setting, grouped by category in display order.
+pub const SETTINGS: &[SettingSpec] = &[
+    // Conversation
+    spec(
+        "conversational_replies",
+        "Conversation",
+        Bool,
+        true,
+        "Have the LLM phrase instant answers (calendar, timers, math) as natural replies. Off: raw, zero-LLM answers.",
+    ),
+    spec(
+        "emoji",
+        "Conversation",
+        Choice(&["mirror", "never", "allow"]),
+        true,
+        "When replies may contain emoji. mirror: only if your message has one.",
+    ),
+    spec(
+        "context_providers",
+        "Conversation",
+        List,
+        false,
+        "Live context available to the model: time, battery, network, clipboard, active_app. Only time is always sent; the rest only when you ask about them.",
+    ),
+    spec(
+        "clipboard_context",
+        "Conversation",
+        Bool,
+        false,
+        "Let the model read your clipboard when you mention it.",
+    ),
+    spec(
+        "max_history_tokens",
+        "Conversation",
+        Number,
+        false,
+        "Approximate token budget for conversation history sent to the model.",
+    ),
+    // Model
+    spec(
+        "endpoint",
+        "Model",
+        Text,
+        false,
+        "OpenAI-compatible chat completions URL (llama-server, Ollama, LM Studio, hosted APIs).",
+    ),
+    spec(
+        "model",
+        "Model",
+        Text,
+        false,
+        "Model name sent with each request.",
+    ),
+    spec(
+        "api_key",
+        "Model",
+        Secret,
+        false,
+        "Bearer token for the LLM server, if it needs one.",
+    ),
+    spec(
+        "max_tokens",
+        "Model",
+        Number,
+        false,
+        "Cap on reply length in tokens (empty or 0: no cap).",
+    ),
+    spec(
+        "loading_wait_secs",
+        "Model",
+        Number,
+        false,
+        "How long to keep retrying while the server is still loading its model.",
+    ),
+    // Routing
+    spec(
+        "weights_path",
+        "Routing",
+        Text,
+        false,
+        "Needle router weights (.cact).",
+    ),
+    spec(
+        "needle_confidence_threshold",
+        "Routing",
+        Number,
+        false,
+        "Needle v3: drop tool calls that change things when confidence is below this (0-1).",
+    ),
+    spec(
+        "needle_top_k_tools",
+        "Routing",
+        Number,
+        false,
+        "How many of the most relevant tools Needle sees per query (0: all).",
+    ),
+    // Tools
+    spec(
+        "toolsets",
+        "Tools",
+        List,
+        false,
+        "Toolsets to load: core, web, dev, system, apple, caldav.",
+    ),
+    spec(
+        "disabled_tools",
+        "Tools",
+        List,
+        false,
+        "Tool ids to leave out (e.g. shell, screen_ocr).",
+    ),
+    spec(
+        "search_backend",
+        "Tools",
+        Choice(&["duckduckgo", "searxng"]),
+        false,
+        "Where web_search gets results.",
+    ),
+    spec(
+        "searxng_url",
+        "Tools",
+        Text,
+        false,
+        "SearXNG instance URL (JSON output enabled).",
+    ),
+    spec(
+        "media_player",
+        "Tools",
+        Text,
+        false,
+        "Default player for media control (Music, Spotify, or an MPRIS name on Linux).",
+    ),
+    spec(
+        "ocr_backend",
+        "Tools",
+        Choice(&["auto", "vision", "windows", "tesseract"]),
+        false,
+        "OCR engine for reading the screen.",
+    ),
+    spec(
+        "calendar_backend",
+        "Tools",
+        Choice(&["auto", "native", "applescript"]),
+        false,
+        "macOS calendar access: EventKit (native) or AppleScript.",
+    ),
+    spec(
+        "reminders_backend",
+        "Tools",
+        Choice(&["auto", "native", "applescript"]),
+        false,
+        "macOS reminders access: EventKit (native) or AppleScript.",
+    ),
+    spec(
+        "caldav_calendar_url",
+        "Tools",
+        Text,
+        false,
+        "CalDAV calendar collection URL.",
+    ),
+    spec(
+        "caldav_tasks_url",
+        "Tools",
+        Text,
+        false,
+        "CalDAV task-list collection URL.",
+    ),
+    spec("caldav_username", "Tools", Text, false, "CalDAV username."),
+    spec(
+        "caldav_password",
+        "Tools",
+        Secret,
+        false,
+        "CalDAV password or app password (FERN_CALDAV_PASSWORD keeps it out of the file).",
+    ),
+    // Voice
+    spec("tts_enabled", "Voice", Bool, false, "Speak replies aloud."),
+    spec(
+        "tts_voice",
+        "Voice",
+        Text,
+        false,
+        "Voice name for speech output.",
+    ),
+    spec(
+        "hotkey",
+        "Voice",
+        Text,
+        false,
+        "Voice daemon shortcut (option+space, ctrl+alt+space, ..., or enter).",
+    ),
+    spec(
+        "whisper_server_url",
+        "Voice",
+        Text,
+        false,
+        "Running whisper-server for speech-to-text.",
+    ),
+    spec(
+        "whisper_model_path",
+        "Voice",
+        Text,
+        false,
+        "Model for whisper-cli speech-to-text.",
+    ),
+    // Storage
+    spec(
+        "memory_path",
+        "Storage",
+        Text,
+        false,
+        "Where memories are saved.",
+    ),
+];
+
+/// Looks up a setting by key.
+pub fn find(key: &str) -> Option<&'static SettingSpec> {
+    SETTINGS.iter().find(|s| s.key == key)
+}
+
+impl FernConfig {
+    /// The value of `key` as you would type it into `/config set` (secrets empty).
+    pub fn raw_value(&self, key: &str) -> Option<String> {
+        let opt = |v: &Option<String>| v.clone().unwrap_or_default();
+        let list = |v: &[String]| v.join(", ");
+        let lower = |v: String| v.to_lowercase();
+        Some(match key {
+            "conversational_replies" => self.conversational_replies.to_string(),
+            "emoji" => lower(format!("{:?}", self.emoji)),
+            "context_providers" => list(&self.context_providers),
+            "clipboard_context" => self.clipboard_context.to_string(),
+            "max_history_tokens" => self.max_history_tokens.to_string(),
+            "endpoint" => self.endpoint.clone(),
+            "model" => self.model.clone(),
+            "api_key" | "caldav_password" => String::new(),
+            "max_tokens" => self.max_tokens.map(|n| n.to_string()).unwrap_or_default(),
+            "loading_wait_secs" => self.loading_wait_secs.to_string(),
+            "weights_path" => self.weights_path.display().to_string(),
+            "needle_confidence_threshold" => self
+                .needle_confidence_threshold
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            "needle_top_k_tools" => self
+                .needle_top_k_tools
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            "toolsets" => list(&self.toolsets),
+            "disabled_tools" => list(&self.disabled_tools),
+            "search_backend" => self.search_backend.clone(),
+            "searxng_url" => opt(&self.searxng_url),
+            "media_player" => opt(&self.media_player),
+            "ocr_backend" => lower(format!("{:?}", self.ocr_backend)),
+            "calendar_backend" => lower(format!("{:?}", self.calendar_backend)),
+            "reminders_backend" => lower(format!("{:?}", self.reminders_backend)),
+            "caldav_calendar_url" => opt(&self.caldav_calendar_url),
+            "caldav_tasks_url" => opt(&self.caldav_tasks_url),
+            "caldav_username" => self.caldav_username.clone(),
+            "tts_enabled" => self.tts_enabled.to_string(),
+            "tts_voice" => opt(&self.tts_voice),
+            "hotkey" => opt(&self.hotkey),
+            "whisper_server_url" => opt(&self.whisper_server_url),
+            "whisper_model_path" => self.whisper_model_path.display().to_string(),
+            "memory_path" => self.memory_path.display().to_string(),
+            _ => return None,
+        })
+    }
+
+    /// The value of `key` for display (secrets shown as set/unset).
+    pub fn display_value(&self, key: &str) -> String {
+        match key {
+            "api_key" => if self.api_key.is_some() {
+                "(set)"
+            } else {
+                "(unset)"
+            }
+            .to_owned(),
+            "caldav_password" => if self.caldav_password.is_empty() {
+                "(unset)"
+            } else {
+                "(set)"
+            }
+            .to_owned(),
+            _ => match self.raw_value(key) {
+                Some(v) if v.is_empty() => "(unset)".to_owned(),
+                Some(v) => v,
+                None => String::new(),
+            },
+        }
+    }
+}
+
+/// Checks a value against a setting's kind before it is saved.
+pub fn validate(spec: &SettingSpec, value: &str) -> Result<(), String> {
+    let value = value.trim();
+    match spec.kind {
+        Bool if !matches!(value, "true" | "false") => {
+            Err(format!("{} must be true or false", spec.key))
+        }
+        Choice(options) if !options.contains(&value) => Err(format!(
+            "{} must be one of: {}",
+            spec.key,
+            options.join(", ")
+        )),
+        Number if !value.is_empty() && value.parse::<f64>().is_err() => {
+            Err(format!("{} must be a number", spec.key))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// JSON Schema for the settings file, for editor autocomplete and validation
+/// (e.g. Taplo/Even Better TOML via a `#:schema` comment).
+pub fn json_schema() -> Value {
+    let mut properties = Map::new();
+    for s in SETTINGS {
+        let mut prop = match s.kind {
+            Bool => json!({ "type": "boolean" }),
+            Choice(options) => json!({ "type": "string", "enum": options }),
+            Text | Secret => json!({ "type": "string" }),
+            Number => json!({ "type": "number" }),
+            List => json!({
+                "oneOf": [
+                    { "type": "array", "items": { "type": "string" } },
+                    { "type": "string" }
+                ]
+            }),
+        };
+        prop["description"] = json!(format!("[{}] {}", s.category, s.description));
+        properties.insert(s.key.to_owned(), prop);
+    }
+    json!({
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "Fern configuration",
+        "type": "object",
+        "additionalProperties": true,
+        "properties": properties,
+    })
+}
