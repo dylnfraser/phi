@@ -63,6 +63,10 @@ pub struct FernConfig {
     pub chat_only: bool,
     /// Let the LLM call tools for requests fast routing and Needle missed.
     pub llm_tool_calls: bool,
+    /// Log every tool call (request, tool, arguments, result) to tool_log.jsonl.
+    pub tool_log: bool,
+    /// Who picks tools for requests to do something: auto, llm, or needle.
+    pub action_router: crate::model::ActionRouter,
     /// Reuse recent results of read-only tools (weather, search, calendar lists).
     pub tool_result_cache: bool,
     /// Send Needle compact tool schemas (faster routing).
@@ -118,6 +122,8 @@ impl Default for FernConfig {
             conversational_replies: true,
             chat_only: false,
             llm_tool_calls: true,
+            tool_log: true,
+            action_router: crate::model::ActionRouter::Auto,
             tool_result_cache: true,
             needle_compact_schemas: true,
             needle_validate_calls: true,
@@ -135,6 +141,14 @@ impl Default for FernConfig {
 }
 
 impl FernConfig {
+    /// Where tool calls are logged (next to the memory file).
+    pub fn tool_log_path(&self) -> PathBuf {
+        self.memory_path.parent().map_or_else(
+            || PathBuf::from("tool_log.jsonl"),
+            |dir| dir.join("tool_log.jsonl"),
+        )
+    }
+
     /// Where running timers are saved (next to the memory file).
     pub fn timers_path(&self) -> PathBuf {
         self.memory_path.parent().map_or_else(
@@ -364,6 +378,16 @@ impl FernConfig {
                     self.tool_result_cache = v;
                 }
             }
+            "action_router" => {
+                if let Some(r) = crate::model::ActionRouter::parse(&val) {
+                    self.action_router = r;
+                }
+            }
+            "tool_log" => {
+                if let Ok(v) = val.parse() {
+                    self.tool_log = v;
+                }
+            }
             "llm_tool_calls" => {
                 if let Ok(v) = val.parse() {
                     self.llm_tool_calls = v;
@@ -524,6 +548,11 @@ impl FernConfig {
             && let Ok(b) = v.parse::<bool>()
         {
             self.conversational_replies = b;
+        }
+        if let Ok(v) = env::var("FERN_ACTION_ROUTER")
+            && let Some(r) = crate::model::ActionRouter::parse(&v)
+        {
+            self.action_router = r;
         }
         if let Ok(v) = env::var("FERN_LLM_TOOL_CALLS")
             && let Ok(b) = v.parse::<bool>()

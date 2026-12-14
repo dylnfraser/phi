@@ -363,6 +363,7 @@ pub fn apply_command(
                 }
                 "emoji" => model.set_emoji_policy(config.emoji),
                 "llm_tool_calls" => model.set_llm_tool_calls(config.llm_tool_calls),
+                "action_router" => model.set_action_router(config.action_router),
                 _ => {}
             }
             let shown = config.display_value(key);

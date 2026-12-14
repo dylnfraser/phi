@@ -69,6 +69,8 @@ async fn run() -> Result<(), FernError> {
         .with_conversational_replies(config.conversational_replies)
         .with_conversational_tools(config.conversational_tools.clone())
         .with_llm_tool_calls(config.llm_tool_calls)
+        .with_tool_log(config.tool_log.then(|| config.tool_log_path()))
+        .with_action_router(config.action_router)
         .with_emoji_policy(config.emoji);
 
     // Live context providers (TTL-cached; see `fern::context::system`).

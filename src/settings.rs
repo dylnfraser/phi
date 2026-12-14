@@ -130,6 +130,13 @@ pub const SETTINGS: &[SettingSpec] = &[
         "How long to keep retrying while the server is still loading its model.",
     ),
     spec(
+        "action_router",
+        "Routing",
+        Choice(&["auto", "llm", "needle"]),
+        true,
+        "Who picks tools for requests to do something. auto: the LLM for follow-ups (\"move it to 7\"); Needle and the LLM race on self-contained requests; Needle alone when offline.",
+    ),
+    spec(
         "llm_tool_calls",
         "Routing",
         Bool,
@@ -297,6 +304,13 @@ pub const SETTINGS: &[SettingSpec] = &[
         "Where memories are saved.",
     ),
     spec(
+        "tool_log",
+        "Storage",
+        Bool,
+        false,
+        "Log every tool call (your request, the tool, its arguments, the result) to tool_log.jsonl next to your memory file, to see exactly what ran.",
+    ),
+    spec(
         "chat_only",
         "Interface",
         Bool,
@@ -320,6 +334,8 @@ impl FernConfig {
             "conversational_replies" => self.conversational_replies.to_string(),
             "chat_only" => self.chat_only.to_string(),
             "llm_tool_calls" => self.llm_tool_calls.to_string(),
+            "tool_log" => self.tool_log.to_string(),
+            "action_router" => self.action_router.name().to_owned(),
             "conversational_tools" => list(&self.conversational_tools),
             "tool_result_cache" => self.tool_result_cache.to_string(),
             "needle_compact_schemas" => self.needle_compact_schemas.to_string(),
