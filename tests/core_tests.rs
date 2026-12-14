@@ -3956,3 +3956,60 @@ fn typos_in_days_and_scheduling_words_are_fixed() {
         "add 'tomorow land' on friday"
     );
 }
+
+#[tokio::test]
+async fn the_tool_model_catches_schedule_questions_the_keywords_miss() {
+    let model_with = |backend: &Arc<MockBackend>, seen: &Arc<Mutex<Vec<Value>>>| {
+        let mut model = Model::with_components(
+            Arc::clone(backend) as Arc<dyn LlmBackend>,
+            "sys",
+            Needle::without_engine(),
+        );
+        model.register_tool(recording_calendar(Arc::clone(seen)));
+        model
+    };
+    let read = || ToolCall {
+        name: "calendar".to_owned(),
+        arguments: json!({ "action": "today" }),
+    };
+
+    // An unusual phrasing: the model, offered only the calendar, reads it.
+    let backend = Arc::new(MockBackend::new("you've got two things this afternoon."));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut model = model_with(&backend, &seen);
+    *backend.tool_calls.lock().unwrap() = vec![read()];
+    model.prompt("am i slammed later").await.unwrap();
+    assert_eq!(
+        seen.lock().unwrap().clone(),
+        vec![json!({ "action": "today" })]
+    );
+    let offers = backend.tool_offers.lock().unwrap().clone();
+    assert_eq!(offers.last().unwrap(), &vec!["calendar".to_owned()]);
+
+    // It only ever reads: a write it makes is dropped.
+    let backend = Arc::new(MockBackend::new("ok"));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut model = model_with(&backend, &seen);
+    *backend.tool_calls.lock().unwrap() = vec![ToolCall {
+        name: "calendar".to_owned(),
+        arguments: json!({ "action": "delete", "title": "standup" }),
+    }];
+    model.prompt("am i slammed later").await.unwrap();
+    assert!(seen.lock().unwrap().is_empty());
+
+    // Small talk with no hint of time or plans never asks the model.
+    let backend = Arc::new(MockBackend::new("doing well, you?"));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut model = model_with(&backend, &seen);
+    model.prompt("how's it going").await.unwrap();
+    assert!(backend.tool_offers.lock().unwrap().is_empty());
+    assert!(seen.lock().unwrap().is_empty());
+
+    // Off when the LLM may not call tools.
+    let backend = Arc::new(MockBackend::new("ok"));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut model = model_with(&backend, &seen).with_llm_tool_calls(false);
+    *backend.tool_calls.lock().unwrap() = vec![read()];
+    model.prompt("am i slammed later").await.unwrap();
+    assert!(seen.lock().unwrap().is_empty());
+}

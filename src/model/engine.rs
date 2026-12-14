@@ -23,6 +23,16 @@ tool without asking which day. to change something just added (\"it\", \"that\")
 its title. use short titles in the user's words. if something required is missing, reply \
 with one short question instead of calling.";
 
+/// For the schedule check: decide whether the message is about the user's
+/// schedule, and if so read the calendar. Short, so small models call the tool.
+const SCHEDULE_CHECK_PROMPT: &str = "you decide whether the user's last message asks about \
+their own schedule: events, meetings, plans, or free time. if it does, call the calendar \
+tool to read the day or days it means, using [now] to work out dates. if it doesn't, \
+reply with just: no";
+
+/// Longest the schedule check may hold up a reply.
+const SCHEDULE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// How many recent changes "undo" can step back through.
 const UNDO_DEPTH: usize = 20;
 /// Tools offered to the LLM per tool-calling request.
@@ -532,11 +542,27 @@ impl Model {
         let (mut executions, context) = self.route_tools_and_context(req).await?;
         // A question about the schedule that nothing looked up ("what do i have
         // tn"): read the calendar, so the answer can't come from memory.
+        let has_calendar = self.needle.tool_names().iter().any(|t| t == "calendar");
         if !executions.iter().any(|e| e.tool == "calendar")
             && !executions.iter().any(|e| e.changed)
-            && self.needle.tool_names().iter().any(|t| t == "calendar")
+            && has_calendar
             && let Some(call) = crate::tools::fast_router::schedule_lookup(req)
         {
+            executions.extend(self.needle.execute_calls(vec![call]).await?);
+        }
+        // Phrasings the keywords miss ("am i slammed later", "got anything
+        // after lunch"): when nothing ran and the message hints at a time or
+        // plans, the tool model decides, with only the calendar to call.
+        if executions.is_empty()
+            && has_calendar
+            && self.llm_tool_calls
+            && self.action_router != ActionRouter::Needle
+            && !self.wants_action(req)
+            && might_be_about_schedule(req)
+            && !crate::tools::needle::is_trivial_query(req)
+            && let Some(call) = self.llm_schedule_call(req).await
+        {
+            self.set_router("schedule-check");
             executions.extend(self.needle.execute_calls(vec![call]).await?);
         }
         Ok((executions, context))
@@ -697,6 +723,37 @@ impl Model {
             _ => return Ok(None),
         };
         Ok(Some(self.checked(calls, &grounding)))
+    }
+
+    /// Asks the tool model whether `req` is about the user's schedule, offering
+    /// only the calendar; returns the calendar read it makes, if any. Writes
+    /// are dropped (this only decides whether to look), and so is anything
+    /// slower than [`SCHEDULE_CHECK_TIMEOUT`] or a server error.
+    async fn llm_schedule_call(&self, req: &str) -> Option<ToolCall> {
+        let specs = self.needle.llm_tool_specs("", 0, &["calendar".to_owned()]);
+        if specs.is_empty() {
+            return None;
+        }
+        let tools = serde_json::Value::Array(specs);
+        let request = format!(
+            "{req}\n\n[now: {}]",
+            chrono::Local::now().format("%A %b %-d %Y, %-I:%M %p")
+        );
+        let messages =
+            self.assemble_recent(SCHEDULE_CHECK_PROMPT, Cow::Owned(request), TOOL_HISTORY);
+        let picker = self.tool_backend.as_ref().unwrap_or(&self.backend);
+        let turn = tokio::time::timeout(
+            SCHEDULE_CHECK_TIMEOUT,
+            picker.complete_with_tools(&messages, &tools),
+        )
+        .await
+        .ok()?
+        .ok()??;
+        let grounding = self.recent_user_text(req);
+        turn.calls
+            .into_iter()
+            .map(|call| crate::tools::fast_router::fill_calendar_name(call, &grounding))
+            .find(|call| call.name == "calendar" && crate::tools::needle::is_read_only_call(call))
     }
 
     /// Needle's calls for a self-contained request, over the few most relevant
@@ -1745,6 +1802,55 @@ pub fn is_undo_request(req: &str) -> bool {
             | "undo the delete"
             | "undo the deletion"
     )
+}
+
+/// Whether a message could be about the user's plans: it mentions a time of
+/// day, a day, or a plans word ("later", "after lunch", "slammed"). A cheap
+/// filter that decides when the schedule check is worth a model call.
+fn might_be_about_schedule(text: &str) -> bool {
+    const HINTS: &[&str] = &[
+        "today",
+        "tonight",
+        "tomorrow",
+        "later",
+        "morning",
+        "afternoon",
+        "evening",
+        "weekend",
+        "week",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+        "lunch",
+        "dinner",
+        "breakfast",
+        "noon",
+        "free",
+        "busy",
+        "booked",
+        "slammed",
+        "packed",
+        "swamped",
+        "plans",
+        "schedule",
+        "calendar",
+        "meeting",
+        "meetings",
+        "appointment",
+        "appointments",
+        "event",
+        "events",
+        "agenda",
+        "upcoming",
+    ];
+    let lower = text.to_lowercase();
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| HINTS.contains(&w))
 }
 
 /// Whether every word of `text` is part of a day or time ("today", "friday
