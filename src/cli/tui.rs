@@ -290,7 +290,13 @@ async fn health_poller(backend: Arc<dyn LlmBackend>, ev: UnboundedSender<Ev>) {
             have_window = true;
             let _ = ev.send(Ev::ContextWindow(n));
         }
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        // Check often while loading or offline; rarely once online.
+        let wait = if health == BackendHealth::Online {
+            15
+        } else {
+            3
+        };
+        tokio::time::sleep(Duration::from_secs(wait)).await;
     }
 }
 
@@ -301,7 +307,7 @@ fn spawn_input_thread() -> UnboundedReceiver<Event> {
     let (tx, rx) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
         loop {
-            match event::poll(Duration::from_millis(50)) {
+            match event::poll(Duration::from_millis(250)) {
                 Ok(true) => match event::read() {
                     Ok(event) => {
                         if tx.send(event).is_err() {
@@ -642,9 +648,30 @@ impl App {
     ) -> Result<(), FernError> {
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         let mut viewport_height = IDLE_HEIGHT;
+        let mut last_size = (0, 0);
+        // Redraw only when something changed, so an idle UI does no work.
+        let mut dirty = true;
         loop {
             let size = terminal.size()?;
             (self.width, self.height) = (size.width, size.height);
+            if (size.width, size.height) != last_size {
+                last_size = (size.width, size.height);
+                dirty = true;
+            }
+            if !dirty && self.pending.is_empty() {
+                // Nothing to show: wait for input, a worker event, or (only while
+                // a reply is in progress) the spinner tick.
+                tokio::select! {
+                    Some(event) = input.recv() => self.on_input(event, &cmds, &cancel),
+                    Some(ev) = events.recv() => self.on_event(ev),
+                    _ = tick.tick(), if self.live_active() => {
+                        self.frame = self.frame.wrapping_add(1);
+                    }
+                }
+                dirty = true;
+                continue;
+            }
+            dirty = false;
             // Present each frame atomically (scrollback lines, any resize, and the
             // redraw) so terminals that support synchronized output never show a
             // half-drawn state. Terminals without support ignore the markers.
@@ -659,15 +686,6 @@ impl App {
             execute!(io::stdout(), EndSynchronizedUpdate)?;
             if self.quit {
                 return Ok(());
-            }
-            tokio::select! {
-                Some(event) = input.recv() => self.on_input(event, &cmds, &cancel),
-                Some(ev) = events.recv() => self.on_event(ev),
-                _ = tick.tick() => {
-                    if self.busy {
-                        self.frame = self.frame.wrapping_add(1);
-                    }
-                }
             }
         }
     }
@@ -1908,7 +1926,8 @@ mod tests {
             cmd_rx.try_recv(),
             Ok(Cmd::Slash(SlashCommand::ConfigSet { key, value })) if key == "conversational_replies" && value == "false"
         ));
-        // Right cycles a choice.
+        // Right cycles a choice (emoji is two rows down, after conversational_tools).
+        press(&mut app, key(KeyCode::Down), &cmd_tx, &cancel_tx);
         press(&mut app, key(KeyCode::Down), &cmd_tx, &cancel_tx);
         press(&mut app, key(KeyCode::Right), &cmd_tx, &cancel_tx);
         assert!(matches!(
