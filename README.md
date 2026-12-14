@@ -75,14 +75,16 @@ Fern routes every query through a cascading, KV-cache-friendly pipeline:
 | `core`, `web`, `dev` toolsets | ✅ | ✅ | ✅ |
 | Volume / mute | ✅ AppleScript | ✅ `wpctl` / `pactl` / `amixer` | ✅ Core Audio |
 | Media play/pause/next/previous | ✅ Music, Spotify | ✅ any MPRIS player (`playerctl`) | ✅ media keys |
-| "What's playing?" | ✅ | ✅ | ❌ |
-| Lock screen / sleep display | ✅ | ✅ `loginctl` / `xset` (X11) | ✅ |
+| "What's playing?" | ✅ | ✅ | ✅ system media session |
+| Lock screen / sleep display | ✅ | ✅ `loginctl`; `xset` (X11), KDE/GNOME/sway/Hyprland (Wayland) | ✅ |
 | Open / quit apps | ✅ | ✅ `gtk-launch` / `pkill` | ✅ |
-| Dark mode | ✅ | ✅ GNOME/GTK (`gsettings`) | ✅ |
+| Dark mode | ✅ | ✅ GNOME/GTK, KDE Plasma | ✅ |
 | File search | ✅ Spotlight | ✅ `plocate`/`locate` | ✅ Windows Search |
-| Screen OCR | ✅ Apple Vision or Tesseract | ✅ Tesseract | ✅ Tesseract |
-| Calendar, Reminders, Notes, Shortcuts | ✅ (`apple` toolset) | ❌ | ❌ |
-| Global hotkey daemon | ✅ | ✅ X11 (Enter fallback on Wayland) | ✅ |
+| Screen OCR | ✅ Apple Vision or Tesseract | ✅ Tesseract | ✅ built-in Windows OCR or Tesseract |
+| Calendar & Reminders | ✅ EventKit or CalDAV | ✅ CalDAV | ✅ CalDAV |
+| Notes, Shortcuts | ✅ (`apple` toolset) | ❌ | ❌ |
+| Global hotkey daemon | ✅ | ✅ X11; Wayland via `fern --listen` bound to a desktop shortcut | ✅ |
+| Live context (battery, network, clipboard, active window) | ✅ | ✅ | ✅ |
 | Desktop notifications (timers) | ✅ | ✅ `notify-send` | ✅ |
 | Text-to-speech | ✅ `say` | ✅ `espeak-ng` / `spd-say` | ✅ SAPI |
 
@@ -93,7 +95,12 @@ File search always falls back to a bounded home-directory walk when no OS index 
 ## Quick Start
 
 1. **Install Rust** (2024 edition, 1.85+).
-2. **Needle weights**: place Needle 3 weights at `weights/needle3.cact` (or set `FERN_WEIGHTS`; `weights/needle2.cact` is used as a fallback).
+2. **Needle weights**: download Needle 3 (Apache-2.0, 35 MB) from [Cactus-Compute/needle3](https://huggingface.co/Cactus-Compute/needle3) into `weights/` (or set `FERN_WEIGHTS`; `weights/needle2.cact` is used as a fallback):
+   ```bash
+   mkdir -p weights && curl -fL -o weights/needle3.cact \
+     https://huggingface.co/Cactus-Compute/needle3/resolve/c95d25b4efa1e9601e785d92438e4ade0dbddbf8/needle3.cact
+   shasum -a 256 weights/needle3.cact  # c9d915eca282ed42d1a09b143b592adb4cc6744ffe2d294adf5cfc5548170c38
+   ```
 3. **Start the local LLM server**:
    ```bash
    llama serve -hf ggml-org/gemma-4-E2B-it-GGUF:Q8_0 --port 9931 -c 2048 -fa on -ctk q8_0 -ctv q8_0
@@ -108,6 +115,7 @@ File search always falls back to a bounded home-directory walk when no OS index 
    cargo run --release                  # Interactive REPL
    cargo run --release -- "2 + 2 * 10"  # Single-shot query
    cargo run --release -- --daemon      # Voice daemon (global hotkey or Enter)
+   cargo run --release -- --listen      # One voice turn, then exit (bind to a desktop shortcut)
    cargo run --release -- --serve 9932  # Localhost HTTP API for scripts, launchers & Shortcuts
    ```
 
@@ -123,12 +131,13 @@ On macOS, the first Calendar/Reminders request shows the system permission promp
 | Toolset | Tools | Platforms | Mode |
 |---|---|---|---|
 | `core` | `calculator` (`abacus`), `memory` (tiers & TTL), `timer` (async timers + desktop notifications), instant clock/date | all | Direct |
-| `web` | `weather` (`wttr.in`), `wikipedia`, `web_search` (DuckDuckGo) | all | LLM context |
+| `web` | `weather` (`wttr.in`), `wikipedia`, `web_search` (DuckDuckGo or SearXNG) | all | LLM context |
 | `dev` | `git_status`, `shell` (destructive blocklist + `[y/N]` confirmation) | all | LLM context |
 | `system` | `volume`, `media_control`, `system_state`, `app_control`, `file_search`, `screen_ocr` | macOS, Linux, Windows | Direct (`screen_ocr`: LLM context) |
 | `apple` | `shortcuts`, `calendar`, `reminders`, `notes` | macOS (`macos` feature) | Direct |
+| `caldav` | `calendar`, `reminders` on any CalDAV server (Fastmail, Nextcloud, iCloud, ...) | all (needs `caldav_*` config) | Direct |
 
-Every toolset available on the current platform loads by default. `macos` is accepted as an alias for `apple`.
+Every toolset available on the current platform loads by default (`caldav` adds tools only once a CalDAV URL is configured). `macos` is accepted as an alias for `apple`. If two loaded toolsets provide the same tool id, the one listed later wins, so a configured CalDAV account replaces the Apple calendar and reminders tools.
 
 ```toml
 # fern.toml
@@ -140,7 +149,7 @@ disabled_tools = ["screen_ocr"]
 
 | Feature | Default | Adds |
 |---|---|---|
-| `macos` | ✅ | The `apple` toolset and macOS context providers (battery, Wi-Fi, clipboard). No-op on other OSes. |
+| `macos` | ✅ | The `apple` toolset (Shortcuts, Calendar, Reminders, Notes). No-op on other OSes. |
 | `eventkit` | ✅ | Native Calendar & Reminders via EventKit (implies `macos`). Without it, those tools use AppleScript. |
 | `vision` | ✅ | On-device screen OCR via Apple Vision (implies `macos`). Without it, OCR uses Tesseract. |
 | `hotkey` | ✅ | Global hotkey on Linux (X11) and Windows via `global-hotkey`. Without it, the daemon uses Enter. |
@@ -157,7 +166,7 @@ cargo build --release --no-default-features --features macos # Apple toolset via
 ```
 src/
 ├── lib.rs                 # Public library API & BoxFuture alias
-├── main.rs                # CLI entry point (REPL, single-shot, --daemon, --serve, --doctor)
+├── main.rs                # CLI entry point (REPL, single-shot, --daemon, --listen, --serve, --doctor)
 ├── config.rs              # FernConfig (fern.toml / user config + FERN_* env)
 ├── toolsets.rs            # Toolset registry (core/web/dev/system/apple) + build_tools
 ├── platform.rs            # Os detection, notifications, speech commands, PowerShell, `which`
@@ -166,7 +175,7 @@ src/
 │   ├── repl.rs            # Interactive REPL & slash commands
 │   ├── server.rs          # Zero-dep localhost HTTP API (/health, /prompt, /stats)
 │   └── doctor.rs          # `fern --doctor` capability report
-├── context/               # Ambient facts, dynamic providers, tiered MemoryStore + MemoryTool
+├── context/               # Ambient facts, live providers (system.rs), tiered MemoryStore + MemoryTool
 ├── system/                # Cross-platform OS control
 │   ├── mod.rs             # SystemBackend trait, default_backend, output parsers
 │   ├── macos.rs           # AppleScript, pmset, open, mdfind, screencapture
@@ -179,12 +188,12 @@ src/
 │   ├── fast_router.rs     # Zero-LLM deterministic pattern router (<1ms)
 │   ├── needle.rs          # Needle 3 + V2 fallback, confidence gating, follow-up context
 │   ├── system.rs          # volume, media_control, system_state, app_control, file_search, screen_ocr
+│   ├── caldav.rs          # CalDAV calendar & reminders (any server)
 │   ├── calculator.rs, productivity.rs (timer, NL dates, fuzzy match), web.rs, dev.rs
 ├── apple/                 # Apple ecosystem (tools/context compile only with cfg(fern_macos))
 │   ├── mod.rs             # AppleBackend (auto/native/applescript), osascript helpers
 │   ├── eventkit.rs        # Native Calendar & Reminders (eventkit-rs)
 │   ├── vision.rs          # Native OCR (objc2-vision)
-│   ├── context.rs         # Active app, battery, Wi-Fi, clipboard providers
 │   └── tools/             # shortcuts, calendar, reminders, notes
 ├── model/                 # LlmBackend, OpenAiCompatBackend (SSE), Model orchestrator
 └── voice/
@@ -194,7 +203,7 @@ src/
 build.rs                   # Emits cfg(fern_macos) for macOS + `macos` feature
 Info.plist                 # Calendar/Reminders usage strings embedded into the macOS binary
 docs/                      # platforms.md, configuration.md, extending.md
-tests/                     # core_tests.rs (all OSes), macos_tests.rs, needle_eval.rs
+tests/                     # core_tests.rs, caldav_tests.rs (all OSes), macos_tests.rs, needle_eval.rs
 ```
 
 ---

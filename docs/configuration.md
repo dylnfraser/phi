@@ -25,6 +25,7 @@ Run `fern --doctor` to see the effective toolsets, backends, and hotkey.
 | `cache_prompt` | | `true` | Ask llama.cpp to reuse the KV cache across turns. |
 | `connect_timeout_secs` | | `5` | |
 | `request_timeout_secs` | | `60` | |
+| `loading_wait_secs` | | `120` | How long to keep retrying while the server answers 503 "Loading model" (`0` = fail immediately). |
 | `max_history_messages` | | `40` | Sliding window of past messages. |
 | `max_history_tokens` | | `1200` | Estimated token budget for history. |
 
@@ -34,19 +35,34 @@ Run `fern --doctor` to see the effective toolsets, backends, and hotkey.
 |---|---|---|---|
 | `weights_path` | `FERN_WEIGHTS` | `weights/needle3.cact` (or `needle2.cact` if only v2 exists) | Needle weights. |
 | `needle_max_new_tokens` | | `96` | |
-| `needle_top_k_tools` | | `5` | Tools shown to Needle per query (`0` = all). |
-| `needle_confidence_threshold` | | `0.55` | Calls below this confidence go to the LLM. |
+| `needle_top_k_tools` | | `5` | Tools shown to Needle per query (`0` = all). v2 ranks tools with its retrieval head; v3 ranks by keyword overlap and skips Needle entirely when no tool matches (small talk goes straight to the LLM). Fewer tools means a much shorter prompt: on an 8-core laptop v3 takes ~2-7 s with 5 tools vs ~15 s with all 18. |
+| `needle_confidence_threshold` | | `0.55` | v3 only: calls its confidence head scores below this are dropped and the query goes to the LLM (it reliably rejects calls with missing or misplaced arguments). v2 weights have no usable confidence head and use keyword checks instead. |
 
 ## Tools
 
 | Key | Env | Default | Description |
 |---|---|---|---|
-| `toolsets` | `FERN_TOOLSETS` | every toolset available on this platform | Any of `core`, `web`, `dev`, `system`, `apple` (`macos` is an alias for `apple`). Unknown or unavailable names are skipped with a warning. |
+| `toolsets` | `FERN_TOOLSETS` | every toolset available on this platform | Any of `core`, `web`, `dev`, `system`, `apple`, `caldav` (`macos` is an alias for `apple`). Unknown or unavailable names are skipped with a warning. If two toolsets provide the same tool id, the later one wins. |
 | `disabled_tools` | `FERN_DISABLED_TOOLS` | none | Tool ids to leave out, e.g. `["shell", "screen_ocr"]`. |
 | `media_player` | `FERN_MEDIA_PLAYER` | macOS: `Music`; Linux: active MPRIS player | Default player for `media_control` when a request doesn't name one. On Linux this is a `playerctl` player name (`spotify`, `firefox`, `vlc`). Ignored on Windows. |
-| `ocr_backend` | `FERN_OCR_BACKEND` | `auto` | `auto` (Apple Vision when compiled in, else Tesseract), `vision`, or `tesseract`. |
+| `ocr_backend` | `FERN_OCR_BACKEND` | `auto` | `auto` (Apple Vision on macOS, built-in Windows OCR on Windows, else Tesseract), `vision`, `windows`, or `tesseract`. |
+| `search_backend` | `FERN_SEARCH_BACKEND` | `duckduckgo` | `duckduckgo` (HTML results + Instant Answers, no key) or `searxng`. |
+| `searxng_url` | `FERN_SEARXNG_URL` | none | Base URL of a SearXNG instance (JSON output must be enabled under `search.formats`). |
 | `calendar_backend` | `FERN_CALENDAR_BACKEND` | `auto` | macOS: `auto` (EventKit when compiled in, else AppleScript), `native`, or `applescript`. |
 | `reminders_backend` | `FERN_REMINDERS_BACKEND` | `auto` | Same values as `calendar_backend`. |
+
+### CalDAV (`caldav` toolset)
+
+Point Fern at CalDAV *collection* URLs (no auto-discovery). Use an app password where your provider offers one, and prefer the environment variable for it.
+
+| Key | Env | Description |
+|---|---|---|
+| `caldav_calendar_url` | `FERN_CALDAV_CALENDAR_URL` | Calendar collection (enables `calendar`), e.g. `https://caldav.fastmail.com/dav/calendars/user/you@fastmail.com/<id>/` or Nextcloud's `https://cloud.example.com/remote.php/dav/calendars/<user>/personal/`. |
+| `caldav_tasks_url` | `FERN_CALDAV_TASKS_URL` | Task-list (VTODO) collection (enables `reminders`). |
+| `caldav_username` | `FERN_CALDAV_USERNAME` | |
+| `caldav_password` | `FERN_CALDAV_PASSWORD` | Password or app password. |
+
+Times with a `TZID` are read as local wall-clock time (Fern doesn't bundle a timezone database); UTC times are converted exactly.
 
 Tool ids: `calculator`, `memory`, `timer`, `weather`, `wikipedia`, `web_search`, `git_status`, `shell`, `volume`, `media_control`, `system_state`, `app_control`, `file_search`, `screen_ocr`, `shortcuts`, `calendar`, `reminders`, `notes`.
 
@@ -55,13 +71,14 @@ Tool ids: `calculator`, `memory`, `timer`, `weather`, `wikipedia`, `web_search`,
 | Key | Env | Default | Description |
 |---|---|---|---|
 | `memory_path` | `FERN_MEMORY_PATH` | `<config dir>/memory.json` | Persistent memory store. |
-| `clipboard_context` | `FERN_CLIPBOARD_CONTEXT` | `false` | macOS: include clipboard text in LLM context. |
+| `context_providers` | `FERN_CONTEXT_PROVIDERS` | `["time", "battery", "network"]` | Live context sent with LLM turns: any of `time`, `battery`, `network`, `clipboard`, `active_app`. Works on macOS, Linux, and Windows. |
+| `clipboard_context` | `FERN_CLIPBOARD_CONTEXT` | `false` | Shortcut for adding `clipboard` to `context_providers`. |
 
 ## Voice
 
 | Key | Env | Default | Description |
 |---|---|---|---|
-| `hotkey` | `FERN_HOTKEY` | macOS: `option+space`; Linux/Windows: `ctrl+alt+space` | Daemon shortcut. macOS supports `option+space` and `cmd+shift+f`. Linux (X11) and Windows accept any combo like `super+shift+f` or `ctrl+alt+k`. `enter` always uses the Enter-key fallback. |
+| `hotkey` | `FERN_HOTKEY` | macOS: `option+space`; Linux/Windows: `ctrl+alt+space` | Daemon shortcut. macOS supports `option+space` and `cmd+shift+f`. Linux (X11) and Windows accept any combo like `super+shift+f` or `ctrl+alt+k`. `enter` always uses the Enter-key fallback. Where global hotkeys aren't possible (Wayland), bind `fern --listen` to a desktop shortcut instead. |
 | `tts_enabled` | `FERN_TTS` | `false` | Speak replies in single-shot mode (toggle with `/speak` in the REPL). |
 | `tts_voice` | `FERN_VOICE` | system default | `say -v` voice (macOS), `espeak-ng -v` voice (Linux), or SAPI voice name (Windows). |
 | `whisper_model_path` | `FERN_WHISPER_MODEL` | `weights/ggml-base.en.bin` | Model for `whisper-cli`. |
@@ -75,7 +92,7 @@ Runtime settings choose between what was compiled in. Cargo features decide what
 
 | Feature | Default | Effect |
 |---|---|---|
-| `macos` | on | Builds the `apple` toolset and macOS context providers. No-op off macOS. |
+| `macos` | on | Builds the `apple` toolset (Shortcuts, Calendar, Reminders, Notes). No-op off macOS. |
 | `eventkit` | on | Native EventKit for Calendar & Reminders. Off: AppleScript only. |
 | `vision` | on | Apple Vision OCR. Off: Tesseract only. |
 | `hotkey` | on | Global hotkeys on Linux (X11) and Windows. Off: the daemon uses Enter. |

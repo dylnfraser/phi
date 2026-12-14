@@ -11,6 +11,8 @@ max_tokens = 384
 cache_prompt = true
 max_history_messages = 40
 max_history_tokens = 1200
+# Keep retrying this long while llama-server is still loading the model.
+loading_wait_secs = 120
 
 # --- Needle router -----------------------------------------------------------
 # weights_path = "weights/needle3.cact"
@@ -22,20 +24,32 @@ needle_top_k_tools = 5
 # core = calculator, memory, timer      web = weather, wikipedia, web_search
 # dev = git_status, shell               system = volume, media, lock/sleep, apps, files, screen OCR
 # apple = Shortcuts, Calendar, Reminders, Notes (macOS only)
-toolsets = ["core", "web", "dev", "system", "apple"]
+# caldav = calendar & reminders on any CalDAV server (needs the caldav_* keys below)
+toolsets = ["core", "web", "dev", "system", "apple", "caldav"]
 disabled_tools = []
 
 # Default player for media_control: "Music"/"Spotify" on macOS, an MPRIS name like "spotify" on Linux.
 # media_player = "Spotify"
 
-# auto = Apple Vision when compiled in, else Tesseract.
+# auto = Apple Vision on macOS, built-in OCR on Windows, else Tesseract.
 ocr_backend = "auto"
+
+# "duckduckgo" (no key) or "searxng" with searxng_url.
+search_backend = "duckduckgo"
+# searxng_url = "http://localhost:8888"
+
+# CalDAV collection URLs (Fastmail, Nextcloud, iCloud, ...). Set the password via FERN_CALDAV_PASSWORD.
+# caldav_calendar_url = "https://caldav.fastmail.com/dav/calendars/user/you@fastmail.com/<calendar-id>/"
+# caldav_tasks_url = ""
+# caldav_username = "you@fastmail.com"
 
 # macOS: auto = EventKit when compiled in, else AppleScript. Also: "native", "applescript".
 calendar_backend = "auto"
 reminders_backend = "auto"
 
 # --- Context & privacy -------------------------------------------------------
+# Live context sent with LLM turns: time, battery, network, clipboard, active_app.
+context_providers = ["time", "battery", "network"]
 clipboard_context = false
 
 # --- Voice -------------------------------------------------------------------

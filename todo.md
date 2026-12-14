@@ -99,11 +99,15 @@ This checklist tracks concrete tasks and incremental milestones towards turning 
 - [x] `fern --doctor` capability report.
 - [x] rustls TLS (no OpenSSL dependency on Linux/Windows).
 - [x] CI on macOS, Ubuntu, and Windows.
-- [ ] "What's playing?" on Windows (`GlobalSystemMediaTransportControlsSessionManager`).
-- [ ] Windows.Media.Ocr as a built-in Windows OCR backend (no Tesseract install).
-- [ ] KDE dark mode and display sleep on Wayland.
-- [ ] Wayland global hotkeys (via `xdg-desktop-portal` GlobalShortcuts).
-- [ ] Cross-platform calendar/reminders (CalDAV or Outlook/Evolution) behind the same tool ids.
+- [x] "What's playing?" on Windows (`GlobalSystemMediaTransportControlsSessionManager`).
+- [x] Windows.Media.Ocr as a built-in Windows OCR backend (no Tesseract install).
+- [x] KDE dark mode and display sleep on Wayland (KDE, GNOME, sway, Hyprland, wlopm).
+- [x] `fern --listen` for desktop-shortcut activation where global hotkeys are unavailable (Wayland).
+- [ ] Native Wayland global hotkeys (via `xdg-desktop-portal` GlobalShortcuts).
+- [x] Cross-platform calendar/reminders via CalDAV (`caldav` toolset) behind the same tool ids.
 - [ ] Ask `eventkit-rs` upstream to make `clap` optional (it is only used by their CLI binary).
-- [ ] Battery, network, and clipboard context providers for Linux and Windows.
-
+- [x] Battery, network, clipboard, and active-window context providers on macOS, Linux, and Windows (`context_providers`).
+- [x] Wait for llama-server while it loads the model (503 retry) and retry streams cut off before output.
+- [x] Real web results (DuckDuckGo HTML + Instant Answers) with an optional SearXNG backend.
+- [x] v2 Needle intent gating to stop unrelated side-effecting tool calls.
+- [ ] CalDAV collection auto-discovery (`.well-known/caldav`, principal lookup).
