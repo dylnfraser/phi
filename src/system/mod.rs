@@ -8,6 +8,7 @@
 //! | media         | AppleScript (Music, Spotify) | `playerctl` (any MPRIS player)      | media keys                      |
 //! | lock / sleep  | `pmset`, System Events   | `loginctl`, `xdg-screensaver`, `xset`   | `LockWorkStation`, monitor off  |
 //! | apps          | `open -a`, AppleScript   | `gtk-launch` / exec, `pkill`            | `Start-Process`, `Stop-Process` |
+//! | app running?  | AppleScript              | desktop entry + `/proc`                 | `Get-Process`                   |
 //! | dark mode     | System Events            | `gsettings` (GNOME)                     | registry (`AppsUseLightTheme`)  |
 //! | file search   | Spotlight (`mdfind`)     | `plocate` / `locate`, then a home walk  | Windows Search, then a home walk |
 //! | screenshot    | `screencapture`          | `grim` / `gnome-screenshot` / `spectacle` / `scrot` / `import` | .NET `CopyFromScreen` |
@@ -15,6 +16,7 @@
 //! Implement [`SystemBackend`] yourself to support another platform or desktop,
 //! then pass it to the system tools with `with_backend`.
 
+pub mod apps;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
