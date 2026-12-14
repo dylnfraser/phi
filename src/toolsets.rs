@@ -140,7 +140,7 @@ fn toolset_tools(
         Toolset::Core => vec![
             Arc::new(CalculatorTool::new().with_direct_response(true)),
             Arc::new(MemoryTool::new(memory.clone())),
-            Arc::new(TimerTool::new()),
+            Arc::new(TimerTool::new().with_persistence(config.timers_path())),
         ],
         Toolset::Web => vec![
             Arc::new(WeatherTool::new()),

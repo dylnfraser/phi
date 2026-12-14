@@ -13,7 +13,7 @@ use crate::{
     BoxFuture,
     context::Ambient,
     error::FernError,
-    tools::{Tool, ToolOutput, ToolSchema, productivity::parse_datetime_input},
+    tools::{Tool, ToolOutput, ToolSchema, Undo, UndoSlot, productivity::parse_datetime_input},
 };
 
 /// Default number of days without access before a non-core memory is considered stale.
@@ -396,6 +396,7 @@ fn score_entry(q_tokens: &[String], key: &str, entry: &MemoryEntry, now: i64) ->
 pub struct MemoryTool {
     schema: ToolSchema,
     store: MemoryStore,
+    undo: UndoSlot,
 }
 
 impl MemoryTool {
@@ -433,7 +434,19 @@ impl MemoryTool {
             }),
         );
 
-        Self { schema, store }
+        Self {
+            schema,
+            store,
+            undo: UndoSlot::default(),
+        }
+    }
+}
+
+fn tier_name(tier: MemoryTier) -> &'static str {
+    match tier {
+        MemoryTier::Core => "core",
+        MemoryTier::Normal => "normal",
+        MemoryTier::Ephemeral => "ephemeral",
     }
 }
 
@@ -444,6 +457,10 @@ impl Tool for MemoryTool {
 
     fn schema(&self) -> &ToolSchema {
         &self.schema
+    }
+
+    fn take_undo(&self) -> Option<Undo> {
+        self.undo.take()
     }
 
     fn execute(&self, args: Value) -> BoxFuture<'_, Result<ToolOutput, String>> {
@@ -478,6 +495,7 @@ impl Tool for MemoryTool {
             .map(str::to_owned);
 
         Box::pin(async move {
+            self.undo.clear();
             match action.as_str() {
                 "save" => {
                     if key.is_empty() || value.is_empty() {
@@ -504,18 +522,33 @@ impl Tool for MemoryTool {
                             _ => MemoryTier::Normal,
                         };
 
+                        let previous = self.store.entries_snapshot().remove(&key);
+                        match &previous {
+                            Some(old) => self.undo.set(
+                                format!("put {} back to '{}'", key.replace('_', " "), old.value),
+                                "memory",
+                                json!({ "action": "save", "key": key, "value": old.value, "tier": tier_name(old.tier) }),
+                            ),
+                            None => self.undo.set(
+                                format!("forgot {}", key.replace('_', " ")),
+                                "memory",
+                                json!({ "action": "delete", "key": key }),
+                            ),
+                        }
                         self.store
                             .set_with_options(&key, &value, tier, expires_at)
-                            .map(|()| {
-                                let exp_note = expires_raw
-                                    .as_deref()
-                                    .map(|e| format!(" (expires {e})"))
-                                    .unwrap_or_default();
-                                ToolOutput::Direct(format!(
-                                    "saved memory '{key}': {value}{exp_note}"
-                                ))
-                            })
-                            .map_err(|e| e.to_string())
+                            .map_err(|e| e.to_string())?;
+                        // Read it back: only report what is actually stored.
+                        if self.store.get(&key).as_deref() != Some(value.as_str()) {
+                            return Err(format!("tried to save '{key}', but it didn't stick"));
+                        }
+                        let exp_note = expires_raw
+                            .as_deref()
+                            .map(|e| format!(" (expires {e})"))
+                            .unwrap_or_default();
+                        Ok(ToolOutput::Direct(format!(
+                            "saved memory '{key}': {value}{exp_note}"
+                        )))
                     }
                 }
                 "delete" => {
@@ -532,6 +565,15 @@ impl Tool for MemoryTool {
                                 .and_then(|m| spaced.iter().position(|s| s == m))
                                 .map(|i| keys[i].clone())
                         });
+                        if let Some(found) = &resolved
+                            && let Some(old) = self.store.entries_snapshot().remove(found)
+                        {
+                            self.undo.set(
+                                format!("remembered {} again", found.replace('_', " ")),
+                                "memory",
+                                json!({ "action": "save", "key": found, "value": old.value, "tier": tier_name(old.tier) }),
+                            );
+                        }
                         match resolved {
                             Some(found) => self
                                 .store

@@ -1,33 +1,52 @@
 use std::{
     collections::BTreeMap,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
 use crate::{
     BoxFuture,
-    tools::{Tool, ToolOutput, ToolSchema},
+    tools::{Tool, ToolOutput, ToolSchema, Undo, UndoSlot},
 };
 
 struct ActiveTimer {
     label: String,
     deadline: Instant,
+    /// Unix time it ends, for saving across restarts.
+    ends_at: i64,
     handle: JoinHandle<()>,
 }
 
-/// In-memory async timer manager that fires desktop notifications on completion.
+/// A timer as saved on disk.
+#[derive(Serialize, Deserialize)]
+struct SavedTimer {
+    id: u64,
+    label: String,
+    ends_at: i64,
+}
+
+type Timers = Arc<Mutex<BTreeMap<u64, ActiveTimer>>>;
+
+/// Async countdown timers that fire desktop notifications on completion.
+/// With [`TimerTool::with_persistence`], running timers are saved and re-armed
+/// when Fern starts again.
 pub struct TimerTool {
     schema: ToolSchema,
-    next_id: AtomicU64,
-    timers: Arc<Mutex<BTreeMap<u64, ActiveTimer>>>,
+    next_id: Arc<AtomicU64>,
+    timers: Timers,
     notify_os: bool,
+    store: Option<PathBuf>,
+    restored: AtomicBool,
+    undo: UndoSlot,
 }
 
 impl TimerTool {
@@ -61,9 +80,12 @@ impl TimerTool {
                     "required": ["action"]
                 }),
             ),
-            next_id: AtomicU64::new(1),
+            next_id: Arc::new(AtomicU64::new(1)),
             timers: Arc::new(Mutex::new(BTreeMap::new())),
             notify_os: true,
+            store: None,
+            restored: AtomicBool::new(true),
+            undo: UndoSlot::default(),
         }
     }
 
@@ -73,9 +95,91 @@ impl TimerTool {
         self
     }
 
+    /// Saves running timers to `path` and re-arms unfinished ones from it (right
+    /// away when a Tokio runtime is running, otherwise on first use).
+    pub fn with_persistence(mut self, path: impl Into<PathBuf>) -> Self {
+        self.store = Some(path.into());
+        self.restored = AtomicBool::new(false);
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.restore();
+        }
+        self
+    }
+
     /// Returns the number of currently active timers.
     pub fn active_count(&self) -> usize {
         self.timers.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    fn restore(&self) {
+        if self.restored.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(path) = &self.store else {
+            return;
+        };
+        let saved: Vec<SavedTimer> = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        let now = Local::now().timestamp();
+        for timer in saved.into_iter().filter(|t| t.ends_at > now) {
+            self.next_id.fetch_max(timer.id + 1, Ordering::SeqCst);
+            self.arm(timer.id, timer.label, (timer.ends_at - now) as u64);
+        }
+        persist(&self.timers, self.store.as_deref());
+    }
+
+    /// Starts timer `id` for `secs` seconds and records it.
+    fn arm(&self, id: u64, label: String, secs: u64) {
+        let timers = Arc::clone(&self.timers);
+        let store = self.store.clone();
+        let notify_os = self.notify_os;
+        let fired_label = label.clone();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            timers.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+            persist(&timers, store.as_deref());
+            if notify_os {
+                crate::platform::notify("Fern Timer", &format!("{fired_label} finished")).await;
+            }
+        });
+        self.timers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                id,
+                ActiveTimer {
+                    label,
+                    deadline: Instant::now() + Duration::from_secs(secs),
+                    ends_at: Local::now().timestamp() + secs as i64,
+                    handle,
+                },
+            );
+        persist(&self.timers, self.store.as_deref());
+    }
+}
+
+/// Writes the running timers to `store` (best-effort).
+fn persist(timers: &Timers, store: Option<&Path>) {
+    let Some(path) = store else {
+        return;
+    };
+    let saved: Vec<SavedTimer> = timers
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .map(|(id, t)| SavedTimer {
+            id: *id,
+            label: t.label.clone(),
+            ends_at: t.ends_at,
+        })
+        .collect();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(text) = serde_json::to_string(&saved) {
+        let _ = std::fs::write(path, text);
     }
 }
 
@@ -94,6 +198,10 @@ impl Tool for TimerTool {
         &self.schema
     }
 
+    fn take_undo(&self) -> Option<Undo> {
+        self.undo.take()
+    }
+
     fn execute(&self, args: Value) -> BoxFuture<'_, Result<ToolOutput, String>> {
         let action = args
             .get("action")
@@ -110,44 +218,20 @@ impl Tool for TimerTool {
         let cancel_id = args.get("id").and_then(Value::as_u64);
 
         Box::pin(async move {
+            self.restore();
+            self.undo.clear();
             match action.as_str() {
                 "set" => {
                     let secs = seconds
                         .filter(|&s| s > 0)
                         .ok_or("missing positive 'seconds'")?;
                     let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-                    let deadline = Instant::now() + Duration::from_secs(secs);
-                    let timers_ref = Arc::clone(&self.timers);
-                    let label_clone = label.clone();
-                    let notify_os = self.notify_os;
-
-                    let handle = tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(secs)).await;
-                        timers_ref
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .remove(&id);
-                        if notify_os {
-                            crate::platform::notify(
-                                "Fern Timer",
-                                &format!("{label_clone} finished"),
-                            )
-                            .await;
-                        }
-                    });
-
-                    self.timers
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .insert(
-                            id,
-                            ActiveTimer {
-                                label: label.clone(),
-                                deadline,
-                                handle,
-                            },
-                        );
-
+                    self.arm(id, label.clone(), secs);
+                    self.undo.set(
+                        format!("cancelled timer #{id} ({label})"),
+                        "timer",
+                        json!({ "action": "cancel", "id": id }),
+                    );
                     Ok(ToolOutput::Direct(format!(
                         "timer #{id} ({label}) set for {}",
                         format_duration(secs)
@@ -187,9 +271,25 @@ impl Tool for TimerTool {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .remove(&id);
+                    persist(&self.timers, self.store.as_deref());
                     match removed {
                         Some(t) => {
                             t.handle.abort();
+                            let left = t
+                                .deadline
+                                .saturating_duration_since(Instant::now())
+                                .as_secs();
+                            if left > 0 {
+                                self.undo.set(
+                                    format!(
+                                        "restarted the {} timer ({} left)",
+                                        t.label,
+                                        format_duration(left)
+                                    ),
+                                    "timer",
+                                    json!({ "action": "set", "seconds": left, "label": t.label }),
+                                );
+                            }
                             Ok(ToolOutput::Direct(format!(
                                 "cancelled timer #{id} ({})",
                                 t.label
@@ -234,7 +334,38 @@ pub fn parse_datetime_input(raw: &str) -> Result<NaiveDateTime, String> {
 }
 
 /// Deterministic variant of [`parse_datetime_input`] anchored to `now` (ideal for testing).
+/// Also accepts the time before the day ("6:00 pm tomorrow", "1600 on friday").
 pub fn parse_datetime_from(raw: &str, now: NaiveDateTime) -> Result<NaiveDateTime, String> {
+    let first_err = match parse_datetime_ordered(raw, now) {
+        Ok(dt) => return Ok(dt),
+        Err(err) => err,
+    };
+    let words: Vec<&str> = raw
+        .split_whitespace()
+        .filter(|w| !w.eq_ignore_ascii_case("at"))
+        .collect();
+    for day_len in [1, 2] {
+        if words.len() <= day_len {
+            continue;
+        }
+        let (time, day) = words.split_at(words.len() - day_len);
+        let day: Vec<&str> = day
+            .iter()
+            .copied()
+            .filter(|w| !w.eq_ignore_ascii_case("on"))
+            .collect();
+        if day.is_empty() {
+            continue;
+        }
+        let candidate = format!("{} at {}", day.join(" "), time.join(" "));
+        if let Ok(dt) = parse_datetime_ordered(&candidate, now) {
+            return Ok(dt);
+        }
+    }
+    Err(first_err)
+}
+
+fn parse_datetime_ordered(raw: &str, now: NaiveDateTime) -> Result<NaiveDateTime, String> {
     use chrono::{Datelike, Weekday};
 
     let trimmed = raw.trim();
@@ -276,7 +407,8 @@ pub fn parse_datetime_from(raw: &str, now: NaiveDateTime) -> Result<NaiveDateTim
     }
 
     // 2. Natural day keyword + optional time ("tomorrow at 3pm", "next friday 10am", "tonight", "3pm")
-    let cleaned = lower.replace(" at ", " ");
+    let cleaned = lower.replace(" at ", " ").replace(',', " ");
+    let cleaned = cleaned.strip_prefix("on ").unwrap_or(&cleaned).to_owned();
     let tokens: Vec<&str> = cleaned.split_whitespace().collect();
     if tokens.is_empty() {
         return Err(format!("could not parse date/time '{trimmed}'"));
@@ -312,6 +444,12 @@ pub fn parse_datetime_from(raw: &str, now: NaiveDateTime) -> Result<NaiveDateTim
                 date -= chrono::Duration::days(1);
                 matched_day = true;
                 idx += 1;
+            }
+            w if month_day(w, tokens.get(idx + 1).copied(), now.date()).is_some() => {
+                // "dec 20", "december 20th", "20 dec"
+                date = month_day(w, tokens.get(idx + 1).copied(), now.date()).unwrap();
+                matched_day = true;
+                idx += 2;
             }
             w => {
                 let target_wd = match w {
@@ -355,6 +493,46 @@ pub fn parse_datetime_from(raw: &str, now: NaiveDateTime) -> Result<NaiveDateTim
     Err(format!(
         "could not parse date/time '{trimmed}' (expected 'YYYY-MM-DD HH:MM', 'tomorrow at 3pm', 'in 20 minutes', etc.)"
     ))
+}
+
+/// "dec 20" / "20 dec" / "december 20th": that date this year, or next year
+/// if it has already passed.
+pub fn month_day(a: &str, b: Option<&str>, today: NaiveDate) -> Option<NaiveDate> {
+    use chrono::Datelike;
+    let month = |w: &str| -> Option<u32> {
+        let names = [
+            "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+        ];
+        let w = w.trim_end_matches('.');
+        if w.len() < 3 {
+            return None;
+        }
+        names
+            .iter()
+            .position(|n| w.starts_with(n) && (w.len() == 3 || "january february march april may june july august september sept october november december".split(' ').any(|full| full == w)))
+            .map(|i| i as u32 + 1)
+    };
+    let day = |w: &str| -> Option<u32> {
+        w.trim_end_matches(|c: char| c.is_ascii_alphabetic())
+            .parse::<u32>()
+            .ok()
+            .filter(|d| (1..=31).contains(d))
+            .filter(|_| {
+                let suffix = w.trim_start_matches(|c: char| c.is_ascii_digit());
+                matches!(suffix, "" | "st" | "nd" | "rd" | "th")
+            })
+    };
+    let b = b?;
+    let (m, d) = match (month(a), day(b)) {
+        (Some(m), Some(d)) => (m, d),
+        _ => (month(b)?, day(a)?),
+    };
+    let this_year = NaiveDate::from_ymd_opt(today.year(), m, d)?;
+    if this_year < today {
+        NaiveDate::from_ymd_opt(today.year() + 1, m, d)
+    } else {
+        Some(this_year)
+    }
 }
 
 fn parse_relative_offset(input: &str) -> Option<chrono::Duration> {
@@ -414,6 +592,10 @@ fn parse_natural_time(input: &str) -> Option<NaiveTime> {
 
     let (raw_hour, minute) = if let Some((h, m)) = digits.split_once(':') {
         (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?)
+    } else if (3..=4).contains(&digits.len()) && digits.chars().all(|c| c.is_ascii_digit()) {
+        // 24-hour "1600" / "930" (or "730pm").
+        let n = digits.parse::<u32>().ok()?;
+        (n / 100, n % 100)
     } else {
         (digits.parse::<u32>().ok()?, 0)
     };
