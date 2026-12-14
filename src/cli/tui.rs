@@ -1,7 +1,7 @@
 //! Terminal chat UI. The conversation is printed into the terminal's normal
 //! scrollback (so native scrolling and selection work), while a small pinned
-//! area at the bottom holds the live reply line, the input box, and a minimal
-//! status line (server state, model, tools, context window).
+//! area at the bottom holds the live reply line and the input box, whose
+//! bottom border doubles as a minimal status line (server, model, context).
 //!
 //! Typing `/` opens a command menu (with subcommands and `/config set` keys),
 //! and `/config` opens a settings editor; the pinned area grows to fit them.
@@ -36,17 +36,21 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
     BackendHealth, FernConfig, FernError, LlmBackend, Model, TokenUsage, TurnMetrics,
-    cli::repl::{COMMANDS, SlashCommand, apply_command, help_lines, parse_slash_command},
+    cli::{
+        repl::{COMMANDS, SlashCommand, apply_command, help_lines, parse_slash_command},
+        theme::{self, accent, accent_alt, dim, error, muted, subtle, surface, text, warn},
+    },
     context::MemoryStore,
     settings::{self, SETTINGS, SettingKind},
     voice::{SentenceChunker, SttProvider, TtsEngine},
 };
 
-/// Pinned area while a reply is on its way: live line + spacer + input box (3) + status.
-const CHAT_HEIGHT: u16 = 6;
-/// Pinned area when idle: spacer + input box (3) + status. Dropping the empty
-/// live row keeps exactly one blank line between the last message and the input.
-const IDLE_HEIGHT: u16 = 5;
+/// Pinned area while a reply is on its way: live line + spacer + input box (3).
+/// The status line lives in the input box's bottom border.
+const CHAT_HEIGHT: u16 = 5;
+/// Pinned area when idle: spacer + input box (3). Dropping the empty live row
+/// keeps exactly one blank line between the last message and the input.
+const IDLE_HEIGHT: u16 = 4;
 /// Most command-menu rows shown at once.
 const MENU_ROWS: usize = 8;
 /// Tallest the settings editor gets.
@@ -114,6 +118,7 @@ pub async fn run_tui(
     let input_rx = spawn_input_thread();
     let _ = execute!(io::stdout(), EnableBracketedPaste);
     let mut app = App::new();
+    app.print_banner();
     let result = app
         .run(&mut terminal, input_rx, ev_rx, cmd_tx, cancel_tx)
         .await;
@@ -162,7 +167,6 @@ enum Ev {
 #[derive(Clone, Debug, Default)]
 struct Status {
     model: String,
-    tools: usize,
     history_msgs: usize,
     est_tokens: usize,
     last_usage: Option<TokenUsage>,
@@ -177,7 +181,6 @@ fn snapshot(s: &Session) -> Box<Status> {
     let last_usage = s.model.stats().last_turn.as_ref().and_then(|t| t.usage);
     Box::new(Status {
         model: s.model.backend().model_name().to_owned(),
-        tools: s.model.tool_count(),
         history_msgs: s.model.history().len(),
         est_tokens: s.model.estimated_history_tokens(),
         last_usage,
@@ -316,6 +319,11 @@ async fn health_poller(backend: Arc<dyn LlmBackend>, ev: UnboundedSender<Ev>) {
     }
 }
 
+/// How long the input thread waits for an event at a time. It holds
+/// crossterm's input lock while waiting, so this bounds how long a cursor
+/// position query (made on every viewport resize) can stall the UI.
+const INPUT_POLL: Duration = Duration::from_millis(15);
+
 /// Reads terminal events on a dedicated thread. It polls with a short timeout
 /// instead of blocking in `read`, because a blocked read holds crossterm's input
 /// lock and would starve the cursor-position queries inline mode makes.
@@ -323,7 +331,7 @@ fn spawn_input_thread() -> UnboundedReceiver<Event> {
     let (tx, rx) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
         loop {
-            match event::poll(Duration::from_millis(250)) {
+            match event::poll(INPUT_POLL) {
                 Ok(true) => match event::read() {
                     Ok(event) => {
                         if tx.send(event).is_err() {
@@ -640,6 +648,8 @@ enum Entry {
 /// How long the size must stay unchanged before the screen is rebuilt, so a
 /// window drag causes one rebuild, not dozens.
 const RESIZE_SETTLE: Duration = Duration::from_millis(120);
+/// Most queued events applied before drawing a frame.
+const COALESCE_LIMIT: usize = 512;
 /// Transcript items kept for rebuilding after a resize.
 const LOG_LIMIT: usize = 2000;
 
@@ -650,12 +660,30 @@ struct Reply {
     flushed: usize,
 }
 
-const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
-const ACCENT: Color = Color::Green;
-const MUTED: Color = Color::DarkGray;
-const HIGHLIGHT: Color = Color::Rgb(38, 44, 40);
-/// Body text is indented under the speaker label.
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/// Message markers, drawn in the gutter of each message's first row.
+const USER_MARK: &str = "❯";
+/// Brand mark for the welcome header and settings title (replies have none).
+const FERN_MARK: &str = "✦";
+const SYSTEM_MARK: &str = "·";
+const ERROR_MARK: &str = "✕";
+/// The gutter: continuation rows (and metadata) line up with the text after a marker.
 const INDENT: &str = "  ";
+/// Cells in the context gauge on the input box's bottom border.
+const GAUGE_CELLS: usize = 10;
+
+/// A palette color, in 24-bit where the terminal supports it.
+fn c(rgb: theme::Rgb) -> Color {
+    if theme::truecolor() {
+        Color::Rgb(rgb.0, rgb.1, rgb.2)
+    } else {
+        Color::Indexed(theme::nearest_256(rgb))
+    }
+}
+
+fn fg(rgb: theme::Rgb) -> Style {
+    Style::new().fg(c(rgb))
+}
 
 struct App {
     input: Vec<char>,
@@ -687,6 +715,8 @@ struct App {
     printed_any: bool,
     /// Everything printed so far, for re-wrapping after a resize.
     log: Vec<Entry>,
+    /// Whether the welcome header was printed (and so is reprinted on a rebuild).
+    banner: bool,
 }
 
 impl App {
@@ -714,6 +744,7 @@ impl App {
             confirm: None,
             printed_any: false,
             log: Vec::new(),
+            banner: false,
         }
     }
 
@@ -726,7 +757,11 @@ impl App {
         cancel: UnboundedSender<()>,
     ) -> Result<(), FernError> {
         let mut tick = tokio::time::interval(Duration::from_millis(100));
+        // The tick only runs while a reply is live; don't replay the ticks
+        // missed while idle as a burst of frames when the next one starts.
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut viewport_height = IDLE_HEIGHT;
+        let mut menu_was_open = false;
         let start = terminal.size()?;
         let mut last_size = (start.width, start.height);
         // The size the screen was last laid out for, and whether the width moved
@@ -787,6 +822,21 @@ impl App {
                         self.frame = self.frame.wrapping_add(1);
                     }
                 }
+                // Apply everything else already queued (a burst of streamed
+                // tokens, fast typing, a paste) before drawing, so the screen
+                // shows one frame per batch instead of falling behind.
+                for _ in 0..COALESCE_LIMIT {
+                    match events.try_recv() {
+                        Ok(ev) => self.on_event(ev),
+                        Err(_) => break,
+                    }
+                }
+                for _ in 0..COALESCE_LIMIT {
+                    match input.try_recv() {
+                        Ok(event) => self.on_input(event, &cmds, &cancel),
+                        Err(_) => break,
+                    }
+                }
                 dirty = true;
                 continue;
             }
@@ -796,7 +846,15 @@ impl App {
             // half-drawn state. Terminals without support ignore the markers.
             execute!(io::stdout(), BeginSynchronizedUpdate)?;
             self.flush_pending(terminal)?;
-            let wanted = self.viewport_height();
+            let mut wanted = self.viewport_height();
+            // Each resize redraws the whole pinned area, so while the menu
+            // stays open it only grows, rather than shrinking on every key
+            // as the list narrows.
+            let menu_open = !self.menu().is_empty();
+            if menu_open && menu_was_open {
+                wanted = wanted.max(viewport_height);
+            }
+            menu_was_open = menu_open;
             if wanted != viewport_height {
                 resize_viewport(terminal, wanted)?;
                 viewport_height = wanted;
@@ -815,15 +873,14 @@ impl App {
         if self.editor.is_some() {
             return EDITOR_MAX_HEIGHT.min(cap);
         }
-        let hidden = 1 - self.status_rows();
         let menu = self.menu().len().min(MENU_ROWS) as u16;
         if menu > 0 {
-            // gap + input box + suggestions + gap + key hints (no status bar).
+            // gap + input box + suggestions + gap + key hints.
             (menu + 6).min(cap)
         } else if self.live_active() {
-            CHAT_HEIGHT - hidden
+            CHAT_HEIGHT
         } else {
-            IDLE_HEIGHT - hidden
+            IDLE_HEIGHT
         }
     }
 
@@ -832,11 +889,11 @@ impl App {
         self.status.config.as_deref().is_some_and(|c| c.chat_only)
     }
 
-    /// The status bar row, hidden in chat-only mode unless the server needs
-    /// attention (loading or offline).
-    fn status_rows(&self) -> u16 {
+    /// Whether the status line is shown: always, except in chat-only mode,
+    /// where it only appears while the server needs attention.
+    fn show_status(&self) -> bool {
         let trouble = matches!(self.health, BackendHealth::Loading | BackendHealth::Offline);
-        u16::from(!self.chat_only() || trouble)
+        !self.chat_only() || trouble
     }
 
     /// A reply, spinner, or listening indicator needs the live row.
@@ -916,6 +973,9 @@ impl App {
     fn relayout(&mut self) {
         self.pending.clear();
         self.printed_any = false;
+        if self.banner {
+            self.print_banner();
+        }
         let log = std::mem::take(&mut self.log);
         for entry in &log {
             self.render_entry(entry);
@@ -923,16 +983,27 @@ impl App {
         self.log = log;
         // A reply still streaming: reprint its finished rows at the new width.
         if let Some(text) = self.reply.as_ref().map(|r| r.text.clone()) {
-            self.label(Who::Fern);
+            self.separate();
             let rows = wrap(&text, self.body_width());
             let complete = rows.len().saturating_sub(1);
-            for row in rows.into_iter().take(complete) {
-                self.pending.push(Self::body_line(Who::Fern, row));
+            for (i, row) in rows.into_iter().take(complete).enumerate() {
+                self.pending.push(Self::body_line(Who::Fern, row, i == 0));
             }
             if let Some(reply) = self.reply.as_mut() {
                 reply.flushed = complete;
             }
         }
+    }
+
+    /// The one-line welcome header: `✦ fern 0.1.0`.
+    fn print_banner(&mut self) {
+        self.banner = true;
+        self.printed_any = true;
+        self.pending.push(Line::from(vec![
+            Span::styled(format!("{FERN_MARK} "), fg(accent()).bold()),
+            Span::styled("fern", fg(theme::text()).bold()),
+            Span::styled(concat!(" ", env!("CARGO_PKG_VERSION")), fg(muted())),
+        ]));
     }
 
     /// Records a finished transcript item (for rebuilding after a resize).
@@ -945,9 +1016,9 @@ impl App {
     fn render_entry(&mut self, entry: &Entry) {
         match entry {
             Entry::Message(who, text) => {
-                self.label(*who);
-                for row in wrap(text, self.body_width()) {
-                    self.pending.push(Self::body_line(*who, row));
+                self.separate();
+                for (i, row) in wrap(text, self.body_width()).into_iter().enumerate() {
+                    self.pending.push(Self::body_line(*who, row, i == 0));
                 }
             }
             Entry::Meta(meta) => self.pending.push(Self::meta_line(meta.clone())),
@@ -955,10 +1026,7 @@ impl App {
     }
 
     fn meta_line(meta: String) -> Line<'static> {
-        Line::from(vec![
-            Span::raw(INDENT),
-            Span::styled(meta, Style::new().fg(MUTED)),
-        ])
+        Line::from(vec![Span::raw(INDENT), Span::styled(meta, fg(muted()))])
     }
 
     fn body_width(&self) -> usize {
@@ -967,27 +1035,29 @@ impl App {
             .max(10)
     }
 
-    fn label(&mut self, who: Who) {
+    /// Starts a new message: one blank line after the previous one, if any.
+    fn separate(&mut self) {
         if self.printed_any {
             self.pending.push(Line::default());
         }
         self.printed_any = true;
-        let (text, style) = match who {
-            Who::User => ("you", Style::new().fg(Color::Cyan).bold()),
-            Who::Fern => ("fern", Style::new().fg(ACCENT).bold()),
-            Who::System => ("system", Style::new().fg(MUTED).bold()),
-            Who::Error => ("error", Style::new().fg(Color::Red).bold()),
-        };
-        self.pending.push(Line::from(Span::styled(text, style)));
     }
 
-    fn body_line(who: Who, row: String) -> Line<'static> {
-        let style = match who {
-            Who::System => Style::new().fg(Color::Gray),
-            Who::Error => Style::new().fg(Color::Red),
-            Who::User | Who::Fern => Style::new(),
+    /// One wrapped row of a message. The first row carries the speaker's
+    /// marker in the gutter; the rest line up under its text.
+    fn body_line(who: Who, row: String, first: bool) -> Line<'static> {
+        let (mark, mark_style, text_style) = match who {
+            Who::User => (USER_MARK, fg(accent_alt()).bold(), fg(text())),
+            Who::Fern => ("", Style::new(), Style::new()),
+            Who::System => (SYSTEM_MARK, fg(muted()).bold(), fg(subtle())),
+            Who::Error => (ERROR_MARK, fg(error()).bold(), fg(error())),
         };
-        Line::from(vec![Span::raw(INDENT), Span::styled(row, style)])
+        let gutter = if first && !mark.is_empty() {
+            Span::styled(format!("{mark} "), mark_style)
+        } else {
+            Span::raw(INDENT)
+        };
+        Line::from(vec![gutter, Span::styled(row, text_style)])
     }
 
     /// Appends a complete labeled message to the transcript.
@@ -1002,7 +1072,7 @@ impl App {
     /// and keeping the last (still growing) row in the live line.
     fn stream(&mut self, delta: &str) {
         if self.reply.is_none() {
-            self.label(Who::Fern);
+            self.separate();
             self.reply = Some(Reply {
                 text: String::new(),
                 flushed: 0,
@@ -1013,10 +1083,12 @@ impl App {
         reply.text.push_str(delta);
         let rows = wrap(&reply.text, width);
         let complete = rows.len().saturating_sub(1);
-        let new_rows: Vec<String> = rows[reply.flushed.min(complete)..complete].to_vec();
+        let start = reply.flushed.min(complete);
+        let new_rows: Vec<String> = rows[start..complete].to_vec();
         reply.flushed = complete.max(reply.flushed);
-        for row in new_rows {
-            self.pending.push(Self::body_line(Who::Fern, row));
+        for (i, row) in new_rows.into_iter().enumerate() {
+            self.pending
+                .push(Self::body_line(Who::Fern, row, start + i == 0));
         }
     }
 
@@ -1026,8 +1098,8 @@ impl App {
             return;
         };
         let rows = wrap(&reply.text, self.body_width());
-        for row in rows.into_iter().skip(reply.flushed) {
-            self.pending.push(Self::body_line(Who::Fern, row));
+        for (i, row) in rows.into_iter().enumerate().skip(reply.flushed) {
+            self.pending.push(Self::body_line(Who::Fern, row, i == 0));
         }
         self.remember(Entry::Message(Who::Fern, reply.text));
         if let Some(meta) = meta.filter(|m| !m.is_empty()) {
@@ -1431,28 +1503,20 @@ impl App {
         }
         let area = f.area();
         let menu = self.menu();
-        let status_rows = self.status_rows();
         if menu.is_empty() && !self.live_active() {
-            let [_gap, input, status] = Layout::vertical([
-                Constraint::Length(1),
-                Constraint::Length(3),
-                Constraint::Length(status_rows),
-            ])
-            .areas(area);
+            let [_gap, input] =
+                Layout::vertical([Constraint::Length(1), Constraint::Length(3)]).areas(area);
             self.draw_input(f, input);
-            self.draw_status(f, status);
         } else if menu.is_empty() {
             // A blank row keeps streaming text from touching the input box.
-            let [live, _gap, input, status] = Layout::vertical([
+            let [live, _gap, input] = Layout::vertical([
                 Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Length(3),
-                Constraint::Length(status_rows),
             ])
             .areas(area);
             self.draw_live(f, live);
             self.draw_input(f, input);
-            self.draw_status(f, status);
         } else {
             // Suggestions open below the input, with key hints under them.
             let [_gap, input, menu_area, _gap2, hints] = Layout::vertical([
@@ -1465,33 +1529,50 @@ impl App {
             .areas(area);
             self.draw_input(f, input);
             self.draw_menu(f, menu_area, &menu);
-            self.draw_menu_hints(f, hints);
+            let mut spans = vec![Span::raw(INDENT)];
+            spans.extend(key_hints(&[
+                ("↑↓", "navigate"),
+                ("enter", "select"),
+                ("tab", "complete"),
+                ("esc", "close"),
+            ]));
+            f.render_widget(Paragraph::new(Line::from(spans)), hints);
         }
     }
 
-    /// One line above the input: the streaming reply's current row or a spinner.
+    /// One line above the input: the streaming reply's current row, a shell
+    /// approval prompt, or an animated thinking/listening indicator.
     fn draw_live(&self, f: &mut Frame, area: Rect) {
+        let elapsed = format!("  {:.1}s", self.turn_started.elapsed().as_secs_f32());
         let line = if let Some((cmd, _)) = &self.confirm {
             Line::from(vec![
-                Span::raw(INDENT),
-                Span::styled("run ", Style::new().fg(ACCENT)),
-                Span::raw(format!("`{cmd}`")),
-                Span::styled("?  y / n", Style::new().fg(ACCENT)),
+                Span::styled("▲ ", fg(warn()).bold()),
+                Span::styled("run ", fg(subtle())),
+                Span::styled(cmd.clone(), fg(text()).bold()),
+                Span::raw("   "),
+                Span::styled("y", fg(accent()).bold()),
+                Span::styled(" allow  ", fg(muted())),
+                Span::styled("n", fg(error()).bold()),
+                Span::styled(" deny", fg(muted())),
             ])
         } else if let Some(row) = self.live_row() {
             Line::from(vec![Span::raw(INDENT), Span::raw(row)])
-        } else if self.busy || self.listening {
-            let label = if self.listening {
-                "listening"
-            } else {
-                "thinking"
-            };
-            let elapsed = self.turn_started.elapsed().as_secs_f32();
-            Line::from(vec![
-                Span::raw(INDENT),
-                Span::styled(SPINNER[self.frame % SPINNER.len()], Style::new().fg(ACCENT)),
-                Span::styled(format!(" {label}… {elapsed:.1}s"), Style::new().fg(MUTED)),
-            ])
+        } else if self.listening {
+            let mut spans = vec![
+                Span::styled(level_bars(self.frame), fg(accent())),
+                Span::raw(" "),
+            ];
+            spans.extend(shimmer("listening", self.frame));
+            spans.push(Span::styled(elapsed, fg(muted())));
+            Line::from(spans)
+        } else if self.busy {
+            let mut spans = vec![
+                Span::styled(SPINNER[self.frame % SPINNER.len()], fg(accent()).bold()),
+                Span::raw(" "),
+            ];
+            spans.extend(shimmer("thinking", self.frame));
+            spans.push(Span::styled(elapsed, fg(muted())));
+            Line::from(spans)
         } else {
             Line::default()
         };
@@ -1513,62 +1594,41 @@ impl App {
         for (row, item) in items.iter().enumerate().skip(start).take(rows) {
             let is_sel = row == selected;
             let rect = Rect::new(area.x, area.y + (row - start) as u16, area.width, 1);
-            let base = Style::new();
-            let name_style = if is_sel {
-                Style::new().fg(ACCENT).bold()
+            let (bar, name_style, row_style) = if is_sel {
+                ("▍ ", fg(accent()).bold(), Style::new().bg(c(surface())))
             } else {
-                Style::new()
+                ("  ", fg(text()), Style::new())
             };
             let hint: String = item.hint.chars().take(28).collect();
             let left = Line::from(vec![
-                Span::styled(if is_sel { " > " } else { "   " }, Style::new().fg(ACCENT)),
+                Span::styled(bar, fg(accent())),
                 Span::styled(format!("{:<label_w$}", item.label), name_style),
-                Span::styled(format!("  {hint:<hint_w$}  "), Style::new().fg(MUTED)),
-                Span::styled(item.description.clone(), Style::new().fg(Color::Gray)),
+                Span::styled(format!("  {hint:<hint_w$}  "), fg(muted())),
+                Span::styled(item.description.clone(), fg(subtle())),
             ]);
-            let right = Line::from(Span::styled(
-                format!("{} ", item.tag),
-                Style::new().fg(MUTED),
-            ));
-            f.render_widget(Paragraph::new(left.clone()).style(base), rect);
+            let right = Line::from(Span::styled(format!("{} ", item.tag), fg(muted())));
+            f.render_widget(Paragraph::new(left.clone()).style(row_style), rect);
             if left.width() + right.width() + 2 <= rect.width as usize {
-                f.render_widget(Paragraph::new(right.right_aligned()).style(base), rect);
+                f.render_widget(Paragraph::new(right.right_aligned()).style(row_style), rect);
             }
         }
     }
 
-    /// "↑/↓ navigate · enter select · tab complete · esc close" under the suggestions.
-    fn draw_menu_hints(&self, f: &mut Frame, area: Rect) {
-        let key = Style::new().fg(ACCENT).bold();
-        let text = Style::new().fg(MUTED);
-        let mut spans = vec![Span::raw(INDENT)];
-        for (i, (k, what)) in [
-            ("↑/↓", "navigate"),
-            ("enter", "select"),
-            ("tab", "complete"),
-            ("esc", "close"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if i > 0 {
-                spans.push(Span::styled(" · ", text));
-            }
-            spans.push(Span::styled(k, key));
-            spans.push(Span::styled(format!(" {what}"), text));
-        }
-        f.render_widget(Paragraph::new(Line::from(spans)), area);
-    }
-
+    /// The input box. Its bottom border carries the status line: server
+    /// state and model on the left, a context gauge on the right.
     fn draw_input(&self, f: &mut Frame, area: Rect) {
+        let typing = !self.input.is_empty() && !self.busy;
+        let border = if typing {
+            theme::mix(dim(), accent(), 0.45)
+        } else {
+            dim()
+        };
         let mut block = Block::new()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(MUTED));
-        if self.busy {
-            block = block.title(Span::styled(" ctrl+c to stop ", Style::new().fg(MUTED)));
-        }
+            .border_style(fg(border));
         let inner = block.inner(area);
+        // One cell of padding on each side of the text.
         let width = inner.width.saturating_sub(2).max(1) as usize;
 
         let text = self.input_text();
@@ -1576,121 +1636,155 @@ impl App {
         let (cur_row, cur_col) = cursor_position(&self.input[..self.cursor], width);
         let line = if text.is_empty() {
             Line::from(vec![
-                Span::styled("› ", Style::new().fg(ACCENT)),
-                Span::styled("ask fern anything · / for commands", Style::new().fg(MUTED)),
+                Span::raw(" "),
+                Span::styled("ask fern anything", fg(muted())),
+                Span::styled(" · ", fg(dim())),
+                Span::styled("/", fg(subtle())),
+                Span::styled(" for commands", fg(muted())),
             ])
         } else {
             // One visible row: the one holding the cursor.
             let row = rows.get(cur_row).cloned().unwrap_or_default();
-            let prompt = if cur_row == 0 { "› " } else { "… " };
-            Line::from(vec![
-                Span::styled(prompt, Style::new().fg(ACCENT)),
-                Span::raw(row),
-            ])
+            Line::from(vec![Span::raw(" "), Span::styled(row, fg(theme::text()))])
         };
-        if rows.len() > 1 {
-            block = block.title_bottom(
+
+        // Top right: how to stop a reply, or where the cursor is in a long input.
+        if self.busy {
+            block = block.title_top(
+                Line::from(vec![
+                    Span::styled(" esc", fg(subtle())),
+                    Span::styled(" to stop ", fg(muted())),
+                ])
+                .right_aligned(),
+            );
+        } else if rows.len() > 1 {
+            block = block.title_top(
                 Line::from(Span::styled(
-                    format!(" line {}/{} ", cur_row + 1, rows.len()),
-                    Style::new().fg(MUTED),
+                    format!(" {}/{} ", cur_row + 1, rows.len()),
+                    fg(muted()),
                 ))
                 .right_aligned(),
             );
         }
+        // Hidden while the `/` menu is open, so the suggestions stand alone.
+        if self.show_status() && self.menu().is_empty() {
+            let left = Line::from(self.status_spans());
+            let right = Line::from(self.context_gauge());
+            let fits = left.width() + right.width() + 4 <= area.width as usize;
+            block = block.title_bottom(left);
+            if fits && !self.chat_only() {
+                block = block.title_bottom(right.right_aligned());
+            }
+        }
         f.render_widget(Paragraph::new(line).block(block), area);
-        f.set_cursor_position(Position::new(inner.x + 2 + cur_col as u16, inner.y));
+        f.set_cursor_position(Position::new(inner.x + 1 + cur_col as u16, inner.y));
     }
 
-    fn draw_status(&self, f: &mut Frame, area: Rect) {
-        let s = &self.status;
-        let muted = Style::new().fg(MUTED);
-        let dot_color = match self.health {
-            BackendHealth::Online => Color::Green,
-            BackendHealth::Loading => Color::Yellow,
-            BackendHealth::Offline => Color::Red,
-            BackendHealth::Unknown => MUTED,
+    /// `● gemma-4-E2B-it · Q8_0`, with the server state when it isn't ready.
+    fn status_spans(&self) -> Vec<Span<'static>> {
+        let (dot, dot_color, state) = match self.health {
+            BackendHealth::Online => ("●", accent(), None),
+            BackendHealth::Loading => ("◌", warn(), Some(("loading", warn()))),
+            BackendHealth::Offline => ("●", error(), Some(("offline", error()))),
+            BackendHealth::Unknown => ("○", muted(), None),
         };
-        let mut left = vec![
+        let mut spans = vec![
             Span::raw(" "),
-            Span::styled("●", Style::new().fg(dot_color)),
-            Span::styled(format!(" {}", short_model_name(&s.model)), muted),
+            Span::styled(dot, fg(dot_color)),
+            Span::styled(
+                format!(" {} ", short_model_name(&self.status.model)),
+                fg(muted()),
+            ),
         ];
-        match self.health {
-            BackendHealth::Loading => {
-                left.push(Span::styled(" loading", Style::new().fg(Color::Yellow)));
-            }
-            BackendHealth::Offline => {
-                left.push(Span::styled(" offline", Style::new().fg(Color::Red)));
-            }
-            _ => {}
+        if let Some((label, color)) = state {
+            spans.push(Span::styled(format!("{label} "), fg(color)));
         }
-        if s.speak {
-            left.push(Span::styled(" · speaking", muted));
+        if self.status.speak {
+            spans.push(Span::styled("♪ ", fg(accent_alt())));
         }
+        spans
+    }
 
-        if self.chat_only() {
-            // Only shown when the server needs attention; keep it to that.
-            f.render_widget(Paragraph::new(Line::from(left)), area);
-            return;
-        }
-        let mut right = vec![Span::styled(format!("{} tools · ", s.tools), muted)];
-        right.extend(context_spans(s, self.context_window));
-        right.push(Span::raw(" "));
-
-        let left = Line::from(left);
-        let right = Line::from(right);
-        f.render_widget(Paragraph::new(left.clone()), area);
-        // Only show the right side when it fits next to the model name.
-        if left.width() + right.width() + 2 <= area.width as usize {
-            f.render_widget(Paragraph::new(right.right_aligned()), area);
+    /// A thin gauge of the context window in use: `━━━━━━━━━━ 10%`. Turns
+    /// yellow past 60% and red past 85%. Uses server-reported token counts
+    /// when available, else an estimate.
+    fn context_gauge(&self) -> Vec<Span<'static>> {
+        let s = &self.status;
+        let (used, approx) = match s.last_usage {
+            Some(u) if s.history_msgs > 0 => (u.total() as usize, false),
+            _ => (s.est_tokens, true),
+        };
+        match self.context_window {
+            Some(window) if window > 0 => {
+                let ratio = (used as f64 / f64::from(window)).clamp(0.0, 1.0);
+                let color = match ratio {
+                    r if r > 0.85 => error(),
+                    r if r > 0.6 => warn(),
+                    _ => accent(),
+                };
+                let mut filled = (ratio * GAUGE_CELLS as f64).round() as usize;
+                if used > 0 {
+                    filled = filled.max(1);
+                }
+                let label_color = if color == accent() { muted() } else { color };
+                vec![
+                    Span::raw(" "),
+                    Span::styled("━".repeat(filled), fg(color)),
+                    Span::styled("━".repeat(GAUGE_CELLS - filled), fg(dim())),
+                    Span::styled(format!(" {:.0}% ", ratio * 100.0), fg(label_color)),
+                ]
+            }
+            _ if used > 0 => {
+                let tilde = if approx { "~" } else { "" };
+                vec![Span::styled(format!(" {tilde}{used} tok "), fg(muted()))]
+            }
+            _ => Vec::new(),
         }
     }
 
     /// The `/config` settings editor: grouped list, description, and key hints.
     fn draw_editor(&self, f: &mut Frame, editor: &Editor) {
         let area = f.area();
+        let hints: &[(&str, &str)] = if editor.editing.is_some() {
+            &[("enter", "save"), ("esc", "cancel")]
+        } else {
+            &[
+                ("↑↓", "move"),
+                ("enter", "toggle"),
+                ("←→", "change"),
+                ("esc", "close"),
+            ]
+        };
+        let mut hint_spans = key_hints(hints);
+        hint_spans.insert(0, Span::raw(" "));
+        hint_spans.push(Span::raw(" "));
         let block = Block::new()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(MUTED))
+            .border_style(fg(dim()))
             .title(Line::from(vec![
-                Span::styled(" settings ", Style::new().bold()),
-                Span::styled(
-                    format!("· {} ", FernConfig::file_path().display()),
-                    Style::new().fg(MUTED),
-                ),
+                Span::styled(format!(" {FERN_MARK} "), fg(accent()).bold()),
+                Span::styled("settings ", fg(text()).bold()),
             ]))
-            .title_bottom(
-                Line::from(Span::styled(
-                    if editor.editing.is_some() {
-                        " enter save · esc cancel "
-                    } else {
-                        " ↑↓ move · enter toggle/edit · ←→ change · type to filter · esc close "
-                    },
-                    Style::new().fg(MUTED),
-                ))
-                .right_aligned(),
-            );
+            .title_bottom(Line::from(hint_spans).right_aligned());
         let inner = block.inner(area);
         f.render_widget(block, area);
-        let [filter_area, list_area, info_area] = Layout::vertical([
+        let [filter_area, _gap, list_area, info_area] = Layout::vertical([
+            Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(1),
-            Constraint::Length(3),
+            Constraint::Length(4),
         ])
         .areas(inner);
 
-        let filter = if editor.filter.is_empty() {
-            Line::from(vec![
-                Span::styled(" › ", Style::new().fg(ACCENT)),
-                Span::styled("type to filter", Style::new().fg(MUTED)),
-            ])
-        } else {
-            Line::from(vec![
-                Span::styled(" › ", Style::new().fg(ACCENT)),
-                Span::raw(editor.filter.clone()),
-            ])
-        };
+        let filter = Line::from(vec![
+            Span::styled(" ❯ ", fg(accent()).bold()),
+            if editor.filter.is_empty() {
+                Span::styled("type to filter", fg(muted()))
+            } else {
+                Span::styled(editor.filter.clone(), fg(text()))
+            },
+        ]);
         f.render_widget(Paragraph::new(filter), filter_area);
 
         let Some(config) = self.status.config.as_deref() else {
@@ -1709,10 +1803,13 @@ impl App {
         for (pos, &i) in visible.iter().enumerate() {
             let spec = &SETTINGS[i];
             if spec.category != category {
+                if !category.is_empty() {
+                    rows.push(Line::default());
+                }
                 category = spec.category;
                 rows.push(Line::from(Span::styled(
-                    format!(" {}", category.to_lowercase()),
-                    Style::new().fg(MUTED).bold(),
+                    format!("   {}", category.to_uppercase()),
+                    fg(muted()).bold(),
                 )));
             }
             let is_sel = pos == editor.selected;
@@ -1726,47 +1823,58 @@ impl App {
                     } else {
                         buf.iter().collect()
                     };
-                    Span::styled(format!("{typed}▏"), Style::new().fg(Color::White))
+                    vec![
+                        Span::styled(typed, fg(text())),
+                        Span::styled("▏", fg(accent())),
+                    ]
                 }
                 _ => {
                     let shown = config.display_value(spec.key);
-                    let style = match (spec.kind, shown.as_str()) {
-                        (SettingKind::Bool, "true") => Style::new().fg(ACCENT),
-                        (SettingKind::Bool, _) | (_, "(unset)") => Style::new().fg(MUTED),
-                        (SettingKind::Choice(_), _) => Style::new().fg(Color::Cyan),
-                        _ => Style::new().fg(Color::Gray),
-                    };
-                    let shown = match spec.kind {
-                        SettingKind::Bool if shown == "true" => "on".to_owned(),
-                        SettingKind::Bool => "off".to_owned(),
-                        _ => shown,
-                    };
-                    Span::styled(shown, style)
+                    match (spec.kind, shown.as_str()) {
+                        (SettingKind::Bool, "true") => vec![Span::styled("● on", fg(accent()))],
+                        (SettingKind::Bool, _) => vec![Span::styled("○ off", fg(muted()))],
+                        (_, "(unset)") => vec![Span::styled("—", fg(muted()))],
+                        (SettingKind::Choice(_), _) if is_sel => vec![
+                            Span::styled("‹ ", fg(muted())),
+                            Span::styled(shown, fg(accent_alt())),
+                            Span::styled(" ›", fg(muted())),
+                        ],
+                        (SettingKind::Choice(_), _) => {
+                            vec![Span::styled(shown, fg(accent_alt()))]
+                        }
+                        _ => vec![Span::styled(shown, fg(subtle()))],
+                    }
                 }
             };
-            let restart = if spec.live { "" } else { " ↻" };
-            let mut line = Line::from(vec![
-                Span::styled(if is_sel { " › " } else { "   " }, Style::new().fg(ACCENT)),
+            let mut spans = vec![
+                Span::styled(if is_sel { "▍  " } else { "   " }, fg(accent())),
                 Span::styled(
-                    format!("{:<key_w$}  ", spec.key),
+                    format!("{:<key_w$}   ", spec.key),
                     if is_sel {
-                        Style::new().bold()
+                        fg(text()).bold()
                     } else {
-                        Style::new()
+                        fg(subtle())
                     },
                 ),
-                value,
-                Span::styled(restart, Style::new().fg(MUTED)),
-            ]);
+            ];
+            spans.extend(value);
+            if !spec.live {
+                // Restart markers line up in a column at the right edge.
+                let used: usize = spans.iter().map(Span::width).sum();
+                let pad = (list_area.width as usize).saturating_sub(used + 3).max(2);
+                spans.push(Span::raw(" ".repeat(pad)));
+                spans.push(Span::styled("↻", fg(muted())));
+            }
+            let mut line = Line::from(spans);
             if is_sel {
-                line = line.style(Style::new().bg(HIGHLIGHT));
+                line = line.style(Style::new().bg(c(surface())));
             }
             rows.push(line);
         }
         if visible.is_empty() {
             rows.push(Line::from(Span::styled(
                 "   no settings match",
-                Style::new().fg(MUTED),
+                fg(muted()),
             )));
         }
         let height = list_area.height as usize;
@@ -1774,27 +1882,23 @@ impl App {
         let shown: Vec<Line> = rows.into_iter().skip(start).take(height).collect();
         f.render_widget(Paragraph::new(shown), list_area);
 
-        // Description of the selected setting, or the last save result.
-        let mut info: Vec<Line> = Vec::new();
+        // A rule, then the selected setting's description and the last save result.
+        let mut info: Vec<Line> = vec![Line::from(Span::styled(
+            "─".repeat(info_area.width as usize),
+            fg(dim()),
+        ))];
         if let Some(spec) = editor.current() {
-            let when = if spec.live {
-                "applies immediately"
-            } else {
-                "↻ applies after restart"
-            };
             for row in wrap(spec.description, info_area.width.saturating_sub(4) as usize)
                 .into_iter()
                 .take(2)
             {
-                info.push(Line::from(Span::styled(
-                    format!(" {row}"),
-                    Style::new().fg(Color::Gray),
-                )));
+                info.push(Line::from(Span::styled(format!("   {row}"), fg(subtle()))));
             }
             let status = match &editor.message {
-                Some((msg, true)) => Span::styled(format!(" {msg}"), Style::new().fg(Color::Red)),
-                Some((msg, false)) => Span::styled(format!(" {msg}"), Style::new().fg(ACCENT)),
-                None => Span::styled(format!(" {when}"), Style::new().fg(MUTED)),
+                Some((msg, true)) => Span::styled(format!("   {ERROR_MARK} {msg}"), fg(error())),
+                Some((msg, false)) => Span::styled(format!("   ✓ {msg}"), fg(accent())),
+                None if spec.live => Span::styled("   applies immediately", fg(muted())),
+                None => Span::styled("   ↻ applies after restart", fg(muted())),
             };
             info.push(Line::from(status));
         }
@@ -1802,31 +1906,43 @@ impl App {
     }
 }
 
-/// `ctx 412/4096`, using server-reported usage when available; turns yellow
-/// past 60% of the window and red past 85%.
-fn context_spans(s: &Status, window: Option<u32>) -> Vec<Span<'static>> {
-    let (used, approx) = match s.last_usage {
-        Some(u) if s.history_msgs > 0 => (u.total() as usize, false),
-        _ => (s.est_tokens, true),
-    };
-    let used_label = if approx && used > 0 {
-        format!("~{used}")
-    } else {
-        used.to_string()
-    };
-    let muted = Style::new().fg(MUTED);
-    match window {
-        Some(window) if window > 0 => {
-            let ratio = used as f64 / f64::from(window);
-            let style = match ratio {
-                r if r > 0.85 => Style::new().fg(Color::Red),
-                r if r > 0.6 => Style::new().fg(Color::Yellow),
-                _ => muted,
-            };
-            vec![Span::styled(format!("ctx {used_label}/{window}"), style)]
+/// `key label   key label …`, keys brighter than their labels.
+fn key_hints(pairs: &[(&str, &str)]) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    for (i, (key, what)) in pairs.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw("   "));
         }
-        _ => vec![Span::styled(format!("ctx {used_label}"), muted)],
+        spans.push(Span::styled(key.to_string(), fg(subtle()).bold()));
+        spans.push(Span::styled(format!(" {what}"), fg(muted())));
     }
+    spans
+}
+
+/// `text` with a soft highlight sweeping across it, one cell per frame.
+fn shimmer(text: &str, frame: usize) -> Vec<Span<'static>> {
+    let chars: Vec<char> = text.chars().collect();
+    let period = chars.len() + 10;
+    let head = (frame % period) as f32 - 3.0;
+    chars
+        .iter()
+        .enumerate()
+        .map(|(i, ch)| {
+            let glow = (1.0 - (i as f32 - head).abs() / 3.0).clamp(0.0, 1.0);
+            Span::styled(ch.to_string(), fg(theme::mix(muted(), theme::text(), glow)))
+        })
+        .collect()
+}
+
+/// A small animated level meter for the listening indicator.
+fn level_bars(frame: usize) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    (0..5)
+        .map(|i| {
+            let phase = frame as f32 * 0.7 + i as f32 * 1.3;
+            BARS[((phase.sin() * 0.5 + 0.5) * 7.0).round() as usize]
+        })
+        .collect()
 }
 
 /// `"ggml-org/gemma-4-E2B-it-GGUF:Q8_0"` -> `"gemma-4-E2B-it · Q8_0"`.
@@ -1844,30 +1960,26 @@ pub fn short_model_name(model: &str) -> String {
     }
 }
 
-/// `"⚡ instant · calculator · 1 ms"` or `"llm · weather · 1.2 s · first token 280 ms · 412 tok"`.
+/// `"⚡ calculator · 1ms"` for instant replies, `"weather · 1.2s"` for LLM ones.
 fn describe_turn(m: &TurnMetrics) -> String {
     let mut parts: Vec<String> = Vec::new();
-    parts.push(if m.used_llm { "llm" } else { "⚡ instant" }.to_owned());
     if !m.tools_invoked.is_empty() {
         parts.push(m.tools_invoked.join(", "));
     }
     parts.push(format_ms(m.total_ms));
-    if m.used_llm
-        && let Some(ttft) = m.llm_ttft_ms
-    {
-        parts.push(format!("first token {}", format_ms(ttft + m.tool_ms)));
+    let joined = parts.join(" · ");
+    if m.used_llm {
+        joined
+    } else {
+        format!("⚡ {joined}")
     }
-    if let Some(usage) = m.usage {
-        parts.push(format!("{} tok", usage.total()));
-    }
-    parts.join(" · ")
 }
 
 fn format_ms(ms: u64) -> String {
     if ms < 1000 {
-        format!("{ms} ms")
+        format!("{ms}ms")
     } else {
-        format!("{:.1} s", ms as f64 / 1000.0)
+        format!("{:.1}s", ms as f64 / 1000.0)
     }
 }
 
@@ -1964,7 +2076,6 @@ mod tests {
         app.height = 40;
         app.status = Status {
             model: "ggml-org/gemma-4-E2B-it-GGUF:Q8_0".into(),
-            tools: 18,
             history_msgs: 2,
             est_tokens: 40,
             last_usage: Some(TokenUsage {
@@ -2018,13 +2129,7 @@ mod tests {
             "{text:#?}"
         );
         let joined = text.join(" ");
-        for expected in [
-            "you",
-            "fern",
-            "piano practice",
-            "8:00-9:00",
-            "still streaming",
-        ] {
+        for expected in [USER_MARK, "piano practice", "8:00-9:00", "still streaming"] {
             assert!(joined.contains(expected), "{expected:?} missing: {text:#?}");
         }
         // Blank lines only between messages, never doubled or trailing.
@@ -2106,7 +2211,7 @@ mod tests {
         let (scrollback, screen) = rows(terminal);
         let all: Vec<&String> = scrollback.iter().chain(&screen).collect();
         for i in 0..messages {
-            let wanted = format!("{INDENT}message {i}");
+            let wanted = format!("{USER_MARK} message {i}");
             let count = all.iter().filter(|r| r.as_str() == wanted).count();
             assert_eq!(
                 count, 1,
@@ -2123,9 +2228,10 @@ mod tests {
         assert_eq!(boxes, vec![last + 2], "{screen:#?}");
         assert!(screen[last + 1].is_empty(), "{screen:#?}");
         assert!(screen[last + 4].starts_with('╰'), "{screen:#?}");
-        // Status bar, then nothing.
+        // The status line is the box's bottom border; nothing follows it.
+        assert!(screen[last + 4].contains("gemma"), "{screen:#?}");
         assert!(
-            screen[last + 6..].iter().all(String::is_empty),
+            screen[last + 5..].iter().all(String::is_empty),
             "{screen:#?}"
         );
     }
@@ -2192,7 +2298,8 @@ mod tests {
         let (reply, answer) = std::sync::mpsc::channel();
         app.on_event(Ev::Confirm("git pull".to_owned(), reply));
         let text = screen(&app, 100, CHAT_HEIGHT);
-        assert!(text.contains("run `git pull`?  y / n"), "{text}");
+        assert!(text.contains("run git pull"), "{text}");
+        assert!(text.contains("y allow  n deny"), "{text}");
         // Other keys are ignored while waiting.
         press(
             &mut app,
@@ -2230,10 +2337,10 @@ mod tests {
             ..FernConfig::default()
         }));
         app.health = BackendHealth::Online;
-        assert_eq!(app.viewport_height(), IDLE_HEIGHT - 1);
-        let text = screen(&app, 120, IDLE_HEIGHT - 1);
+        assert_eq!(app.viewport_height(), IDLE_HEIGHT);
+        let text = screen(&app, 120, IDLE_HEIGHT);
         assert!(text.contains("ask fern anything"), "{text}");
-        for hidden in ["gemma", "tools", "ctx"] {
+        for hidden in ["gemma", "%", "━"] {
             assert!(!text.contains(hidden), "{hidden:?} shown:\n{text}");
         }
 
@@ -2264,10 +2371,14 @@ mod tests {
             "one blank row above the input:\n{text}"
         );
         assert!(rows[1].contains('╭'), "{text}");
+        assert!(
+            rows[3].starts_with('╰'),
+            "status sits in the border:\n{text}"
+        );
         for expected in [
-            "ask fern anything · / for commands",
+            "│ ask fern anything · / for commands",
             "● gemma-4-E2B-it · Q8_0",
-            "18 tools · ctx 412/4096",
+            "━━━━━━━━━━ 10%",
         ] {
             assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
         }
@@ -2321,7 +2432,7 @@ mod tests {
 
         assert_eq!(
             transcript(&app),
-            "you\n  12cm+34m\n\nfern\n  that's 3412 cm\n  ⚡ instant · calculator · 1 ms\n\nsystem\n  unknown or incomplete command: /x"
+            "❯ 12cm+34m\n\n  that's 3412 cm\n  ⚡ calculator · 1ms\n\n· unknown or incomplete command: /x"
         );
     }
 
@@ -2354,17 +2465,17 @@ mod tests {
         app.width = 23; // body width 20
         app.busy = true;
         app.on_event(Ev::Delta("one two three four ".into()));
-        assert_eq!(transcript(&app), "fern");
+        assert_eq!(transcript(&app), "");
         app.on_event(Ev::Delta("five six seven eight nine".into()));
         assert_eq!(
             transcript(&app),
-            "fern\n  one two three four\n  five six seven eight"
+            "  one two three four\n  five six seven eight"
         );
         assert_eq!(app.live_row().as_deref(), Some("nine"));
         app.on_event(Ev::TurnDone(None));
         assert_eq!(
             transcript(&app),
-            "fern\n  one two three four\n  five six seven eight\n  nine"
+            "  one two three four\n  five six seven eight\n  nine"
         );
     }
 
@@ -2408,8 +2519,8 @@ mod tests {
         let text = screen(&app, 120, app.viewport_height());
         // Input box first, then the suggestions, then the key hints.
         let row_of = |needle: &str| text.lines().position(|l| l.contains(needle)).unwrap();
-        assert!(row_of("› /me") < row_of("> /memory"), "{text}");
-        assert!(row_of("> /memory") < row_of("tab complete"), "{text}");
+        assert!(row_of("│ /me") < row_of("▍ /memory"), "{text}");
+        assert!(row_of("▍ /memory") < row_of("tab complete"), "{text}");
         assert!(
             !text.contains("gemma"),
             "no status bar while suggesting:\n{text}"
@@ -2535,5 +2646,29 @@ mod tests {
             "gemma-4-E2B-it · Q4_0"
         );
         assert_eq!(short_model_name("gpt-4o-mini"), "gpt-4o-mini");
+    }
+
+    #[test]
+    fn the_banner_is_one_line_and_survives_a_rebuild() {
+        let mut app = sample_app();
+        app.print_banner();
+        app.block(Who::User, "hi");
+        assert_eq!(
+            transcript(&app),
+            "✦ fern 0.1.0\n\n❯ hi".replace("0.1.0", env!("CARGO_PKG_VERSION"))
+        );
+        let before = transcript(&app);
+        app.pending.clear();
+        app.relayout();
+        assert_eq!(transcript(&app), before);
+    }
+
+    #[test]
+    fn light_and_dark_palettes_differ_and_switch() {
+        theme::set_mode(theme::ThemeMode::Light);
+        assert_eq!(*theme::palette(), theme::LIGHT);
+        theme::set_mode(theme::ThemeMode::Dark);
+        assert_eq!(*theme::palette(), theme::DARK);
+        assert_ne!(theme::LIGHT.text, theme::DARK.text);
     }
 }
