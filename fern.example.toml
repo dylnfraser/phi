@@ -7,6 +7,10 @@
 endpoint = "http://localhost:9931/v1/chat/completions"
 model = "ggml-org/gemma-4-E2B-it-GGUF:Q8_0"
 # api_key = ""
+# Optional small, fast model just for picking tools (the main model above
+# writes replies). Empty: the main server does both.
+# tool_endpoint = "http://localhost:9932/v1/chat/completions"
+# tool_model = "ggml-org/gemma-4-E2B-it-GGUF:Q8_0"
 max_tokens = 384
 cache_prompt = true
 max_history_messages = 40

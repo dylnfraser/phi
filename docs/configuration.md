@@ -34,6 +34,9 @@ Run `fern --doctor` to see the effective toolsets, backends, and hotkey.
 | `endpoint` | `FERN_ENDPOINT` | `http://localhost:9931/v1/chat/completions` | OpenAI-compatible chat completions URL. |
 | `model` | `FERN_MODEL` | `ggml-org/gemma-4-E2B-it-GGUF:Q8_0` | Model name sent to the server. |
 | `api_key` | `FERN_API_KEY` | none | Bearer token, if the server needs one. |
+| `tool_endpoint` | `FERN_TOOL_ENDPOINT` | | Optional separate server for picking tools: a small, fast model while `endpoint` runs a larger one. Tool picks take ~0.2-0.8 s on a 2B model, and the main server pre-reads the conversation meanwhile. Empty: `endpoint` does both. |
+| `tool_model` | `FERN_TOOL_MODEL` | | Model name for `tool_endpoint` (default: `model`). |
+| `tool_api_key` | `FERN_TOOL_API_KEY` | | Bearer token for `tool_endpoint` (default: `api_key`). |
 | `max_tokens` | `FERN_MAX_TOKENS` | `384` | Reply token cap (`0` = no cap). |
 | `cache_prompt` | | `true` | Ask llama.cpp to reuse the KV cache across turns. |
 | `connect_timeout_secs` | | `5` | |
