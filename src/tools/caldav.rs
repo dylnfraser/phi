@@ -883,8 +883,10 @@ impl Tool for CalDavCalendarTool {
             .unwrap_or(7)
             .clamp(1, 30) as i64;
         let title = str_arg(&args, "title").unwrap_or_default();
-        let start = str_arg(&args, "start");
         let date = str_arg(&args, "date");
+        // Models sometimes split "thursday at 2pm" into date + start.
+        let start = str_arg(&args, "start")
+            .map(|s| crate::tools::productivity::with_day(&s, date.as_deref()));
         let duration_minutes = args
             .get("duration_minutes")
             .and_then(Value::as_i64)

@@ -495,13 +495,9 @@ fn parse_datetime_ordered(raw: &str, now: NaiveDateTime) -> Result<NaiveDateTime
     ))
 }
 
-/// A new time for something that already has one ("move it to 7"): a time
-/// with no day keeps `original`'s day, and a bare hour ("7", "7:30") means
-/// whichever of AM/PM is closer to the original time. Anything naming a day
-/// ("friday at 7", "tomorrow") is parsed as usual.
-pub fn resolve_time_near(raw: &str, original: NaiveDateTime) -> Result<NaiveDateTime, String> {
-    use chrono::Timelike;
-    let lower = raw.trim().to_lowercase();
+/// Whether a date/time phrase names a day ("friday", "tomorrow at 3",
+/// "dec 20", "2026-12-20"), rather than only a time ("3pm").
+pub fn names_a_day(raw: &str) -> bool {
     const DAY_WORDS: &[&str] = &[
         "today",
         "tonight",
@@ -528,14 +524,34 @@ pub fn resolve_time_near(raw: &str, original: NaiveDateTime) -> Result<NaiveDate
         "in",
         "week",
     ];
+    let lower = raw.trim().to_lowercase();
     let words: Vec<&str> = lower.split_whitespace().collect();
-    let names_day = words.iter().any(|w| DAY_WORDS.contains(w))
+    words.iter().any(|w| DAY_WORDS.contains(w))
         || lower.contains('-')
         || lower.contains('/')
         || words
             .windows(2)
-            .any(|p| month_day(p[0], Some(p[1]), original.date()).is_some());
-    if names_day {
+            .any(|p| month_day(p[0], Some(p[1]), Local::now().date_naive()).is_some())
+}
+
+/// Joins a separately given day and time ("thursday" + "2pm" -> "thursday at
+/// 2pm"), as models sometimes split them. A time that already names a day is
+/// left alone.
+pub fn with_day(time: &str, day: Option<&str>) -> String {
+    match day.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(day) if !names_a_day(time) => format!("{day} at {time}"),
+        _ => time.to_owned(),
+    }
+}
+
+/// A new time for something that already has one ("move it to 7"): a time
+/// with no day keeps `original`'s day, and a bare hour ("7", "7:30") means
+/// whichever of AM/PM is closer to the original time. Anything naming a day
+/// ("friday at 7", "tomorrow") is parsed as usual.
+pub fn resolve_time_near(raw: &str, original: NaiveDateTime) -> Result<NaiveDateTime, String> {
+    use chrono::Timelike;
+    let lower = raw.trim().to_lowercase();
+    if names_a_day(raw) {
         return parse_datetime_input(raw);
     }
     let time = parse_datetime_input(raw)?.time();

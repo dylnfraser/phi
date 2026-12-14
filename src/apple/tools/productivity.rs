@@ -18,7 +18,7 @@ use crate::{
     },
     tools::{
         Tool, ToolOutput, ToolSchema, Undo, UndoSlot,
-        productivity::{parse_datetime_input, resolve_time_near},
+        productivity::{parse_datetime_input, resolve_time_near, with_day},
     },
 };
 
@@ -581,9 +581,10 @@ impl Tool for CalendarTool {
             .unwrap_or(7)
             .clamp(1, 30);
         let title = str_arg(&args, "title").unwrap_or_default();
-        let start = str_arg(&args, "start");
-        let new_start = str_arg(&args, "new_start");
         let date = str_arg(&args, "date");
+        // Models sometimes split "thursday at 2pm" into date + start.
+        let start = str_arg(&args, "start").map(|s| with_day(&s, date.as_deref()));
+        let new_start = str_arg(&args, "new_start");
         let duration_minutes = args
             .get("duration_minutes")
             .and_then(Value::as_i64)
