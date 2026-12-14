@@ -21,7 +21,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "net", "io-util", "io-std"] }
 chrono = "0.4.45"
 abacus = { git = "https://github.com/SimplyPickles/abacus", branch = "main", default-features = false, features = ["units", "currencies", "date"] }
-ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "layout-cache"], optional = true }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "layout-cache", "scrolling-regions"], optional = true }
 unicode-width = { version = "0.2", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]

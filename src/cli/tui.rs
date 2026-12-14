@@ -24,6 +24,7 @@ use ratatui::{
             KeyEventKind, KeyModifiers,
         },
         execute,
+        terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
     },
     layout::{Constraint, Layout, Position, Rect},
     style::{Color, Style},
@@ -644,6 +645,10 @@ impl App {
         loop {
             let size = terminal.size()?;
             (self.width, self.height) = (size.width, size.height);
+            // Present each frame atomically (scrollback lines, any resize, and the
+            // redraw) so terminals that support synchronized output never show a
+            // half-drawn state. Terminals without support ignore the markers.
+            execute!(io::stdout(), BeginSynchronizedUpdate)?;
             self.flush_pending(terminal)?;
             let wanted = self.viewport_height();
             if wanted != viewport_height {
@@ -651,6 +656,7 @@ impl App {
                 viewport_height = wanted;
             }
             terminal.draw(|f| self.draw(f))?;
+            execute!(io::stdout(), EndSynchronizedUpdate)?;
             if self.quit {
                 return Ok(());
             }
@@ -688,6 +694,8 @@ impl App {
     }
 
     /// Pushes finished transcript lines above the pinned area, into scrollback.
+    /// With ratatui's `scrolling-regions` feature this scrolls only the region
+    /// above the pinned area, so the input box isn't cleared and redrawn.
     fn flush_pending(&mut self, terminal: &mut DefaultTerminal) -> io::Result<()> {
         let lines = std::mem::take(&mut self.pending);
         for chunk in lines.chunks(32) {
