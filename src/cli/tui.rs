@@ -131,7 +131,6 @@ pub async fn run_tui(
     let mut app = App::new();
     app.smooth = true;
     app.load_history(history_path);
-    app.print_banner();
     let result = app
         .run(&mut terminal, input_rx, ev_rx, cmd_tx, cancel_tx)
         .await;
@@ -681,7 +680,7 @@ struct Reply {
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// Message markers, drawn in the gutter of each message's first row.
 const USER_MARK: &str = "❯";
-/// Brand mark for the welcome header and settings title (replies have none).
+/// Brand mark for the settings title (replies have none).
 const FERN_MARK: &str = "✦";
 const SYSTEM_MARK: &str = "·";
 const ERROR_MARK: &str = "✕";
@@ -739,8 +738,6 @@ struct App {
     printed_any: bool,
     /// Everything printed so far, for re-wrapping after a resize.
     log: Vec<Entry>,
-    /// Whether the welcome header was printed (and so is reprinted on a rebuild).
-    banner: bool,
     /// What the running turn is doing ("checking your calendar"), if a tool said.
     activity: Option<String>,
     /// Where input history is saved between sessions (JSON string per line).
@@ -791,7 +788,6 @@ impl App {
             confirm: None,
             printed_any: false,
             log: Vec::new(),
-            banner: false,
             activity: None,
             history_path: None,
             search: None,
@@ -1057,9 +1053,6 @@ impl App {
         self.pending.clear();
         self.pending_links.clear();
         self.printed_any = false;
-        if self.banner {
-            self.print_banner();
-        }
         let log = std::mem::take(&mut self.log);
         for entry in &log {
             self.render_entry(entry);
@@ -1074,17 +1067,6 @@ impl App {
                 reply.flushed = complete;
             }
         }
-    }
-
-    /// The one-line welcome header: `✦ fern 0.1.0`.
-    fn print_banner(&mut self) {
-        self.banner = true;
-        self.printed_any = true;
-        self.pending.push(Line::from(vec![
-            Span::styled(format!("{FERN_MARK} "), fg(accent()).bold()),
-            Span::styled("fern", fg(theme::text()).bold()),
-            Span::styled(concat!(" ", env!("CARGO_PKG_VERSION")), fg(muted())),
-        ]));
     }
 
     /// Records a finished transcript item (for rebuilding after a resize).
@@ -2468,13 +2450,17 @@ pub fn short_model_name(model: &str) -> String {
     }
 }
 
-/// `"⚡ calculator · 1ms"` for instant replies, `"weather · 1.2s"` for LLM ones.
+/// `"⚡ calculator · 1ms"` for instant replies, `"weather · 1.2s · 412 tok"`
+/// for LLM ones (tokens as reported by the server).
 fn describe_turn(m: &TurnMetrics) -> String {
     let mut parts: Vec<String> = Vec::new();
     if !m.tools_invoked.is_empty() {
         parts.push(m.tools_invoked.join(", "));
     }
     parts.push(format_ms(m.total_ms));
+    if let Some(usage) = m.usage {
+        parts.push(format!("{} tok", usage.total()));
+    }
     let joined = parts.join(" · ");
     if m.used_llm {
         joined
@@ -3157,21 +3143,6 @@ mod tests {
     }
 
     #[test]
-    fn the_banner_is_one_line_and_survives_a_rebuild() {
-        let mut app = sample_app();
-        app.print_banner();
-        app.block(Who::User, "hi");
-        assert_eq!(
-            transcript(&app),
-            "✦ fern 0.1.0\n\n❯ hi".replace("0.1.0", env!("CARGO_PKG_VERSION"))
-        );
-        let before = transcript(&app);
-        app.pending.clear();
-        app.relayout();
-        assert_eq!(transcript(&app), before);
-    }
-
-    #[test]
     fn light_and_dark_palettes_differ_and_switch() {
         theme::set_mode(theme::ThemeMode::Light);
         assert_eq!(*theme::palette(), theme::LIGHT);
@@ -3316,5 +3287,25 @@ mod tests {
             "turn finished after the text"
         );
         assert!(transcript(&app).contains("a burst of text that arrived all at once"));
+    }
+
+    #[test]
+    fn reply_info_shows_time_and_tokens() {
+        let llm = TurnMetrics {
+            total_ms: 548,
+            used_llm: true,
+            usage: Some(TokenUsage {
+                prompt_tokens: 380,
+                completion_tokens: 32,
+            }),
+            ..TurnMetrics::default()
+        };
+        assert_eq!(describe_turn(&llm), "548ms · 412 tok");
+        let instant = TurnMetrics {
+            total_ms: 1,
+            tools_invoked: vec!["calculator".into()],
+            ..TurnMetrics::default()
+        };
+        assert_eq!(describe_turn(&instant), "⚡ calculator · 1ms");
     }
 }
