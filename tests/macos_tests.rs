@@ -2,9 +2,8 @@
 #![cfg(fern_macos)]
 
 use fern::{
-    CalendarTool, RemindersTool, Tool,
-    apple::{applescript_date_block, context::parse_pmset_battery},
-    tools::productivity::parse_datetime_input,
+    CalendarTool, RemindersTool, Tool, apple::applescript_date_block,
+    context::system::parse_pmset_battery, tools::productivity::parse_datetime_input,
 };
 use serde_json::json;
 

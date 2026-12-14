@@ -1,4 +1,4 @@
-//! Apple ecosystem integration. Tools, context providers, and AppleScript
+//! Apple ecosystem integration. Tools and AppleScript
 //! helpers compile only on macOS with the `macos` Cargo feature (`cfg(fern_macos)`).
 //! Native framework hooks sit behind their own sub-features:
 //!
@@ -8,8 +8,6 @@
 //! Tools choose a backend at runtime through [`AppleBackend`], configurable in
 //! `fern.toml` or with `FERN_*_BACKEND` environment variables.
 
-#[cfg(fern_macos)]
-pub mod context;
 pub mod eventkit;
 #[cfg(fern_macos)]
 pub mod tools;
