@@ -317,8 +317,8 @@ fn try_volume_route(norm: &str) -> Option<ToolCall> {
             .rfind(|w| !w.is_empty())
             .and_then(|n| n.parse::<u64>().ok())
             .filter(|n| *n <= 100)
-        && !norm.contains("up")
-        && !norm.contains("down")
+        // "up to 70" names a level; "turn it up" alone is a step.
+        && (norm.contains(" to ") || !norm.contains("up") && !norm.contains("down"))
     {
         return Some(ToolCall {
             name: "volume".to_owned(),
@@ -542,6 +542,11 @@ fn try_timer_route(norm: &str) -> Option<ToolCall> {
         "start a timer for ",
         "start timer for ",
         "timer for ",
+        "start a countdown for ",
+        "set a countdown for ",
+        "a countdown for ",
+        "countdown for ",
+        "countdown of ",
     ] {
         if let Some(rest) = norm.strip_prefix(prefix)
             && let Some((secs, label)) = parse_timer_duration_and_label(rest)
@@ -558,6 +563,15 @@ fn try_timer_route(norm: &str) -> Option<ToolCall> {
     }
 
     None
+}
+
+/// The duration a request states, in seconds: "for ten minutes" -> 600,
+/// "an hour and a half" -> 5400. `None` when it states none.
+pub fn duration_in(text: &str) -> Option<u64> {
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    (0..words.len())
+        .find_map(|i| parse_timer_duration_and_label(&words[i..].join(" ")).map(|(s, _)| s))
 }
 
 /// Parses `"10"`, `"ten"`, `"twenty-five"`, `"a"`/`"an"` (= 1) into a number.
@@ -1529,6 +1543,24 @@ fn split_reminder_title_and_due(body: &str) -> (String, Option<String>) {
 }
 
 fn try_app_control_route(original: &str, norm: &str) -> Option<ToolCall> {
+    // "flip my screen over to dark mode", "switch to light mode".
+    if (norm.contains("dark mode") || norm.contains("light mode") || norm.contains("dark theme"))
+        && !norm.contains('?')
+        && !norm.starts_with("what")
+        && !norm.starts_with("is ")
+    {
+        let mode = if norm.contains("toggle") {
+            "toggle"
+        } else if norm.contains("light mode") || norm.contains("off") || norm.contains("disable") {
+            "off"
+        } else {
+            "on"
+        };
+        return Some(ToolCall {
+            name: "app_control".to_owned(),
+            arguments: json!({ "action": "dark_mode", "mode": mode }),
+        });
+    }
     match norm {
         "toggle dark mode" | "switch dark mode" | "dark mode" => {
             return Some(ToolCall {

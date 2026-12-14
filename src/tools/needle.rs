@@ -79,7 +79,7 @@ impl Default for NeedleConfig {
             int8_kv: true,
             confidence_threshold: Some(0.55),
             inject_datetime: true,
-            top_k_tools: Some(5),
+            top_k_tools: Some(3),
             skip_unmatched_queries: true,
             cache_decisions: true,
             cache_tool_results: true,
@@ -315,10 +315,30 @@ impl Needle {
         Ok(calls)
     }
 
+    /// Routes a self-contained request to do something, offering Needle only
+    /// the `top_k` most relevant tools (fewer tools: faster and more accurate).
+    pub async fn route_action(
+        &self,
+        query: &str,
+        top_k: usize,
+    ) -> Result<Vec<ToolCall>, FernError> {
+        self.route_uncached_with(query, None, Some(top_k)).await
+    }
+
     async fn route_uncached(
         &self,
         query: &str,
         conversation_hint: Option<&str>,
+    ) -> Result<Vec<ToolCall>, FernError> {
+        self.route_uncached_with(query, conversation_hint, None)
+            .await
+    }
+
+    async fn route_uncached_with(
+        &self,
+        query: &str,
+        conversation_hint: Option<&str>,
+        top_k: Option<usize>,
     ) -> Result<Vec<ToolCall>, FernError> {
         if self.config.enable_fast_router
             && let Some(FastRoute::ToolCalls(calls)) = try_fast_route(query)
@@ -339,7 +359,10 @@ impl Needle {
 
         let backend = Arc::clone(backend);
         let owned_query = query.to_owned();
-        let config = self.config.clone();
+        let mut config = self.config.clone();
+        if let Some(k) = top_k {
+            config.top_k_tools = Some(k);
+        }
         let system_ctx = build_needle_system_context(config.inject_datetime, conversation_hint);
         let fallback_schema = self.schema_json();
         let embeddings_cache = Arc::clone(&self.cached_embeddings);
@@ -557,6 +580,11 @@ impl Needle {
             .collect()
     }
 
+    /// Whether any registered tool plausibly relates to `text` (by words).
+    pub fn has_relevant_tools(&self, text: &str) -> bool {
+        !is_trivial_query(text) && !rank_tools_lexical(text, self.tools.values()).is_empty()
+    }
+
     /// One line per tool: what Fern can actually do, from the tool schemas.
     pub fn capability_summary(&self) -> String {
         self.tools
@@ -634,7 +662,10 @@ async fn run_call(
     if let (Some(cache), Some((key, _))) = (&cache, &key)
         && let Some(output) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(key)
     {
-        return ToolExecution::read(call.name, output);
+        return ToolExecution {
+            arguments: call.arguments.clone(),
+            ..ToolExecution::read(call.name, output)
+        };
     }
     if let Some(cache) = &cache
         && !is_read_only_call(&call)
@@ -645,6 +676,7 @@ async fn run_call(
             .invalidate_tool(&call.name);
     }
     let writes = !is_read_only_call(&call);
+    let arguments = call.arguments.clone();
     let (output, ok) = match tool.execute(call.arguments).await {
         Ok(out) => {
             if let (Some(cache), Some((key, ttl))) = (&cache, key) {
@@ -667,6 +699,7 @@ async fn run_call(
         output,
         changed: ok && writes,
         undo,
+        arguments,
     }
 }
 
@@ -890,7 +923,13 @@ pub fn validate_call(call: &ToolCall, query: &str) -> Option<bool> {
         },
         "timer" => match action {
             // The user must have said some amount ("5 minutes", "ten seconds").
-            "set" => number("seconds").is_some_and(|s| s > 0.0) && says_an_amount(query),
+            "set" => {
+                number("seconds").is_some_and(|s| s > 0.0)
+                    && says_an_amount(query)
+                    // "10 minutes" is 600 seconds, not 10.
+                    && crate::tools::fast_router::duration_in(query)
+                        .is_none_or(|said| number("seconds").is_some_and(|s| (s - said as f64).abs() < 1.0))
+            }
             "list" | "cancel" => true,
             _ => false,
         },
