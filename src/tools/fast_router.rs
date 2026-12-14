@@ -148,7 +148,12 @@ fn route_single_clause(query: &str) -> Option<FastRoute> {
         return Some(FastRoute::ToolCalls(vec![call]));
     }
 
-    // 6a'. Moving or cancelling an event ("move my 3pm meeting to 4pm").
+    // 6a'. Renaming an event or reminder ("rename dentist to orthodontist").
+    if let Some(call) = try_rename_route(query.trim()) {
+        return Some(FastRoute::ToolCalls(vec![call]));
+    }
+
+    // 6a''. Moving or cancelling an event ("move my 3pm meeting to 4pm").
     if let Some(call) = try_calendar_change_route(query.trim()) {
         return Some(FastRoute::ToolCalls(vec![call]));
     }
@@ -1726,6 +1731,10 @@ fn try_lookup_route(original: &str, norm: &str) -> Option<ToolCall> {
 }
 
 fn try_calculator_route(original: &str, norm: &str) -> Option<ToolCall> {
+    // Times are never math: "7-10 pm", "7 to 10", "8pm".
+    if mentions_clock_time(norm) || (norm.contains("to") && time_range_in(norm).is_some()) {
+        return None;
+    }
     for prefix in ["calculate ", "calc ", "compute ", "evaluate "] {
         if norm.starts_with(prefix) {
             let expr = original[prefix.len()..].trim().trim_end_matches('?').trim();
@@ -1985,19 +1994,7 @@ fn try_calendar_change_route(original: &str) -> Option<ToolCall> {
             .any(|w| EVENT_WORDS.contains(&w.trim_end_matches('s')))
             || lower.contains("calendar")
     };
-    let target = |phrase: &str| -> serde_json::Value {
-        match leading_time(phrase) {
-            Some(when) => json!({ "start": when }),
-            None => {
-                let title = phrase
-                    .split_whitespace()
-                    .filter(|w| !EVENT_WORDS.contains(w))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                json!({ "title": if title.is_empty() { phrase.to_owned() } else { title } })
-            }
-        }
-    };
+    let target = event_target;
     let args = match verb {
         "cancel" | "delete" | "remove" => {
             if !is_event(rest) {
@@ -2007,7 +2004,14 @@ fn try_calendar_change_route(original: &str) -> Option<ToolCall> {
             args["action"] = json!("delete");
             args
         }
-        "move" | "reschedule" | "push" | "shift" => {
+        "move" | "reschedule" | "push" | "shift" | "bump" | "delay" | "postpone" => {
+            // "push the dentist back 15 minutes", "move my 3pm an hour later".
+            if let Some((what, minutes)) = relative_move(verb, rest) {
+                let mut args = target(what.trim());
+                args["action"] = json!("move");
+                args["shift_minutes"] = json!(minutes);
+                return finish_calendar_args(args);
+            }
             let rest = rest.trim_start_matches("back ").trim();
             let (what, when) = rest.rsplit_once(" to ")?;
             let when = when.trim();
@@ -2026,10 +2030,15 @@ fn try_calendar_change_route(original: &str) -> Option<ToolCall> {
         }
         _ => return None,
     };
+    finish_calendar_args(args)
+}
+
+/// A calendar call, unless its title is empty or only a pronoun ("it").
+fn finish_calendar_args(args: serde_json::Value) -> Option<ToolCall> {
     if args
         .get("title")
         .and_then(|t| t.as_str())
-        .is_some_and(str::is_empty)
+        .is_some_and(|t| t.is_empty() || is_pronoun(t))
     {
         return None;
     }
@@ -2037,4 +2046,327 @@ fn try_calendar_change_route(original: &str) -> Option<ToolCall> {
         name: "calendar".to_owned(),
         arguments: args,
     })
+}
+
+/// Words that point back at something instead of naming it.
+fn is_pronoun(phrase: &str) -> bool {
+    matches!(
+        phrase.trim(),
+        "it" | "that" | "this" | "them" | "those" | "these" | "everything" | "all" | "one"
+    )
+}
+
+/// Which event a phrase names: by start time ("3pm meeting") or by title
+/// ("piano practice", event words like "meeting" dropped).
+fn event_target(phrase: &str) -> serde_json::Value {
+    match leading_time(phrase) {
+        Some(when) => json!({ "start": when }),
+        None => {
+            let title = phrase
+                .split_whitespace()
+                .filter(|w| !EVENT_WORDS.contains(w))
+                .collect::<Vec<_>>()
+                .join(" ");
+            json!({ "title": if title.is_empty() { phrase.to_owned() } else { title } })
+        }
+    }
+}
+
+/// Splits "dentist back 15 minutes" into ("dentist", 15). The direction comes
+/// from "later"/"back" (+) or "earlier"/"up" (-), or from the verb ("delay",
+/// "postpone"). `None` without both an amount and a direction.
+fn relative_move<'a>(verb: &str, rest: &'a str) -> Option<(&'a str, i64)> {
+    let (implied, body) = match rest.strip_prefix("back ") {
+        Some(r) => (1, r.trim()),
+        None if matches!(verb, "delay" | "postpone") => (1, rest),
+        None => (0, rest),
+    };
+    let starts: Vec<usize> = body
+        .char_indices()
+        .filter(|&(i, c)| c == ' ' && i > 0)
+        .map(|(i, _)| i)
+        .collect();
+    for i in starts {
+        let (what, tail) = (body[..i].trim(), body[i..].trim());
+        if let Some((dir, minutes)) = shift_parts(tail) {
+            let dir = match (dir, implied) {
+                (0, d) | (d, 0) => d,
+                (d, i) if d == i => d,
+                _ => return None,
+            };
+            if dir == 0 || minutes == 0 || what.is_empty() {
+                return None;
+            }
+            return Some((what, dir * minutes));
+        }
+    }
+    None
+}
+
+/// A relative shift in minutes: "back an hour" -> 60, "30 minutes later" ->
+/// 30, "an hour earlier" -> -60, "up 15 minutes" -> -15. `None` when the
+/// phrase lacks an amount or a direction ("back", "15 minutes"), or says more.
+pub fn shift_minutes_in(phrase: &str) -> Option<i64> {
+    shift_parts(phrase)
+        .and_then(|(dir, minutes)| (dir != 0 && minutes != 0).then_some(dir * minutes))
+}
+
+/// (direction: 1 later, -1 earlier, 0 unsaid; minutes) for a phrase that is
+/// only an amount of time plus direction words.
+fn shift_parts(phrase: &str) -> Option<(i64, i64)> {
+    let mut lower = format!(" {} ", phrase.trim().to_ascii_lowercase());
+    for (from, to) in [
+        (" an hour and a half ", " 90 minutes "),
+        (" one and a half hours ", " 90 minutes "),
+        (" 1.5 hours ", " 90 minutes "),
+        (" a half hour ", " 30 minutes "),
+        (" half an hour ", " 30 minutes "),
+        (" a couple of hours ", " 2 hours "),
+        (" a couple hours ", " 2 hours "),
+        (" a few minutes ", " 5 minutes "),
+    ] {
+        lower = lower.replace(from, to);
+    }
+    let mut dir = 0;
+    let mut rest = Vec::new();
+    for w in lower.split_whitespace() {
+        match w {
+            "later" | "back" => {
+                if dir < 0 {
+                    return None;
+                }
+                dir = 1;
+            }
+            "earlier" | "up" | "sooner" => {
+                if dir > 0 {
+                    return None;
+                }
+                dir = -1;
+            }
+            "by" => {}
+            w => rest.push(w),
+        }
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    let (secs, label) = parse_timer_duration_and_label(&rest.join(" "))?;
+    if label != "timer" || secs % 60 != 0 {
+        return None;
+    }
+    Some((dir, secs as i64 / 60))
+}
+
+/// "rename dentist to orthodontist", "rename my 3pm meeting to standup",
+/// "rename the call mom reminder to call dad".
+fn try_rename_route(original: &str) -> Option<ToolCall> {
+    let original = original.trim().trim_end_matches(['.', '!', '?']);
+    // Lowercasing is ASCII-only, so byte offsets match the original string.
+    let lower = original.to_ascii_lowercase();
+    let rest = lower.strip_prefix("rename ")?;
+    const NOT_EVENTS: [&str; 8] = [
+        "note", "file", "folder", "shortcut", "playlist", "timer", "alarm", "list",
+    ];
+    if rest
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| NOT_EVENTS.contains(&w.trim_end_matches('s')))
+        || rest.matches(" to ").count() != 1
+    {
+        return None;
+    }
+    let idx = rest.find(" to ")?;
+    let new_title = original["rename ".len() + idx + 4..]
+        .trim()
+        .trim_matches(['"', '\'', '“', '”'])
+        .trim();
+    let what = rest[..idx]
+        .trim()
+        .trim_start_matches("my ")
+        .trim_start_matches("the ")
+        .trim();
+    if new_title.is_empty() || what.is_empty() || is_pronoun(what) {
+        return None;
+    }
+    if what.contains("reminder") {
+        let title = what
+            .trim_start_matches("reminder ")
+            .trim_start_matches("to ")
+            .trim_end_matches(" reminder")
+            .trim();
+        if title.is_empty() || title == "reminder" || is_pronoun(title) {
+            return None;
+        }
+        return Some(ToolCall {
+            name: "reminders".to_owned(),
+            arguments: json!({ "action": "rename", "title": title, "new_title": new_title }),
+        });
+    }
+    let what = what
+        .trim_end_matches(" on my calendar")
+        .trim_end_matches(" in my calendar")
+        .trim();
+    let mut args = event_target(what);
+    args["action"] = json!("rename");
+    args["new_title"] = json!(new_title);
+    finish_calendar_args(args)
+}
+
+/// A clock time as said: "7", "7:30", "10pm", "7:30 p.m.", "19:00", "noon".
+/// Returns (hour 0-23, minute, whether AM/PM is settled).
+pub fn parse_clock(raw: &str) -> Option<(u32, u32, bool)> {
+    let s = raw.trim().to_ascii_lowercase().replace('.', "");
+    let s = s.trim();
+    match s {
+        "noon" => return Some((12, 0, true)),
+        "midnight" => return Some((0, 0, true)),
+        _ => {}
+    }
+    let (num, meridiem) = if let Some(n) = s.strip_suffix("am") {
+        (n.trim(), Some(false))
+    } else if let Some(n) = s.strip_suffix("pm") {
+        (n.trim(), Some(true))
+    } else {
+        (s, None)
+    };
+    let digits = |t: &str| !t.is_empty() && t.len() <= 2 && t.bytes().all(|b| b.is_ascii_digit());
+    let (h, m) = match num.split_once(':') {
+        Some((h, m)) if digits(h) && m.len() == 2 && digits(m) => {
+            (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?)
+        }
+        None if digits(num) => (num.parse::<u32>().ok()?, 0),
+        _ => return None,
+    };
+    if m >= 60 {
+        return None;
+    }
+    match meridiem {
+        Some(pm) => (1..=12)
+            .contains(&h)
+            .then(|| (h % 12 + if pm { 12 } else { 0 }, m, true)),
+        None => (h <= 23).then_some((h, m, h > 12 || h == 0)),
+    }
+}
+
+/// Whether the text says a clock time with AM/PM ("8pm", "7:30 am").
+pub fn mentions_clock_time(text: &str) -> bool {
+    let words: Vec<String> = text
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric() && c != ':')
+                .replace('.', "")
+        })
+        .collect();
+    words.iter().enumerate().any(|(i, w)| {
+        let attached =
+            (w.ends_with("am") || w.ends_with("pm")) && w.len() > 2 && parse_clock(w).is_some();
+        let separate = matches!(w.as_str(), "am" | "pm")
+            && i > 0
+            && words[i - 1].ends_with(|c: char| c.is_ascii_digit());
+        attached || separate
+    })
+}
+
+/// A start-end time range: "7-10", "7 to 10 pm", "7:30to8", "7:30-8pm",
+/// "from 7 to 10", "between 7 and 10". Returns the two times as said.
+pub fn time_range_in(text: &str) -> Option<(String, String)> {
+    let lower = text
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .to_ascii_lowercase()
+        .replace(['–', '—'], "-");
+    let (body, between) = match lower.strip_prefix("between ") {
+        Some(r) => (r.trim(), true),
+        None => (lower.strip_prefix("from ").unwrap_or(&lower).trim(), false),
+    };
+    let seps: &[&str] = if between {
+        &[" and ", " to ", "-"]
+    } else {
+        &[" to ", " until ", " till ", "-", "to"]
+    };
+    seps.iter().find_map(|sep| {
+        let (a, b) = body.split_once(sep)?;
+        (parse_clock(a).is_some() && parse_clock(b).is_some())
+            .then(|| (a.trim().to_owned(), b.trim().to_owned()))
+    })
+}
+
+/// Resolves a new start and end ("7", "10 pm") for an event that starts at
+/// `original`. A trailing AM/PM covers both ends when it can ("7 to 10 pm" is
+/// 7-10 PM); bare hours take the AM/PM nearest the event's time; the end
+/// always comes after the start ("11 to 1" is 11 AM-1 PM).
+pub fn resolve_time_range(
+    start_raw: &str,
+    end_raw: &str,
+    original: chrono::NaiveDateTime,
+) -> Result<(chrono::NaiveDateTime, chrono::NaiveDateTime), String> {
+    use chrono::{NaiveDateTime, NaiveTime};
+    let after = "the end time must be after the start time".to_owned();
+    let options = |(h, m, settled): (u32, u32, bool)| -> Vec<NaiveTime> {
+        let hours = if settled {
+            vec![h]
+        } else {
+            vec![h % 12, h % 12 + 12]
+        };
+        hours
+            .into_iter()
+            .filter_map(|h| NaiveTime::from_hms_opt(h, m, 0))
+            .collect()
+    };
+    let Some(start_clock) = parse_clock(start_raw) else {
+        // A full date/time ("friday at 7pm", "2026-12-15 18:00").
+        let start = crate::tools::productivity::resolve_time_near(start_raw, original)?;
+        let end = match parse_clock(end_raw) {
+            Some(clock) => [start.date(), start.date() + chrono::Duration::days(1)]
+                .iter()
+                .flat_map(|d| options(clock).into_iter().map(move |t| d.and_time(t)))
+                .filter(|e| *e > start)
+                .min()
+                .ok_or_else(|| after.clone())?,
+            None => parse_datetime_input(end_raw)?,
+        };
+        return if end > start {
+            Ok((start, end))
+        } else {
+            Err(after)
+        };
+    };
+    let end_clock =
+        parse_clock(end_raw).ok_or_else(|| format!("can't read the end time '{end_raw}'"))?;
+    let day = original.date();
+    let at = |t: NaiveTime| -> NaiveDateTime { day.and_time(t) };
+    let starts = options(start_clock);
+    let ends = options(end_clock);
+    if !start_clock.2 && end_clock.2 {
+        // "7 to 10 pm": the latest start before the end.
+        let end = at(ends[0]);
+        let start = starts
+            .iter()
+            .map(|t| at(*t))
+            .filter(|s| *s < end)
+            .max()
+            .ok_or(after)?;
+        return Ok((start, end));
+    }
+    if start_clock.2 && end_clock.2 {
+        let (start, mut end) = (at(starts[0]), at(ends[0]));
+        if end <= start {
+            // "10pm to 1am" ends the next day.
+            end += chrono::Duration::days(1);
+        }
+        return Ok((start, end));
+    }
+    let mut starts = starts;
+    starts.sort_by_key(|t| (*t - original.time()).num_minutes().abs());
+    starts
+        .iter()
+        .find_map(|s| {
+            let start = at(*s);
+            ends.iter()
+                .map(|t| at(*t))
+                .filter(|e| *e > start)
+                .min()
+                .map(|end| (start, end))
+        })
+        .ok_or(after)
 }
