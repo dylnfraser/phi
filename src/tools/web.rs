@@ -198,10 +198,227 @@ struct DdgResponse {
     heading: Option<String>,
 }
 
-/// Lightweight real-time web lookup using the DuckDuckGo Instant Answer API.
+/// Where `web_search` gets results from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SearchBackend {
+    /// DuckDuckGo's HTML results page plus its Instant Answer API (no key needed).
+    #[default]
+    DuckDuckGo,
+    /// A SearXNG instance's JSON API (`<base>/search?format=json`); JSON output
+    /// must be enabled in the instance's `settings.yml`.
+    SearXng { base_url: String },
+}
+
+impl SearchBackend {
+    /// Parses `duckduckgo` or `searxng` (the latter needs `searxng_url`).
+    pub fn parse(name: &str, searxng_url: Option<&str>) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "" | "duckduckgo" | "ddg" => Some(Self::DuckDuckGo),
+            "searxng" | "searx" => searxng_url.map(|url| Self::SearXng {
+                base_url: url.trim_end_matches('/').to_owned(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// One web search hit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchResult {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+}
+
+/// Browser-like user agent for DuckDuckGo's HTML endpoint, which serves a bot
+/// check to unknown agents.
+const BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
+
+/// Decodes the HTML entities DuckDuckGo uses in titles and snippets.
+pub fn decode_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let tail = &rest[amp..];
+        let Some(semi) = tail.find(';').filter(|&i| i <= 10) else {
+            out.push('&');
+            rest = &tail[1..];
+            continue;
+        };
+        let entity = &tail[1..semi];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some(' '),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                rest = &tail[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for c in input.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    decode_html_entities(
+        out.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .as_str(),
+    )
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(b) = u8::from_str_radix(&input[i + 1..i + 3], 16)
+        {
+            out.push(b);
+            i += 3;
+        } else {
+            out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Resolves DuckDuckGo redirect links (`//duckduckgo.com/l/?uddg=<url>`) to the target URL.
+fn resolve_ddg_link(href: &str) -> String {
+    let href = decode_html_entities(href);
+    if let Some(start) = href.find("uddg=") {
+        let encoded = &href[start + 5..];
+        let end = encoded.find('&').unwrap_or(encoded.len());
+        return percent_decode(&encoded[..end]);
+    }
+    if let Some(rest) = href.strip_prefix("//") {
+        return format!("https://{rest}");
+    }
+    href
+}
+
+/// Extracts organic results from a DuckDuckGo HTML results page (ads are skipped).
+pub fn parse_ddg_html(html: &str, limit: usize) -> Vec<SearchResult> {
+    const TITLE: &str = "class=\"result__a\"";
+    const SNIPPET: &str = "class=\"result__snippet\"";
+    let mut results = Vec::new();
+    let starts: Vec<usize> = html.match_indices(TITLE).map(|(i, _)| i).collect();
+
+    for (n, &start) in starts.iter().enumerate() {
+        let end = starts.get(n + 1).copied().unwrap_or(html.len());
+        let block = &html[start..end];
+
+        let href = block
+            .find("href=\"")
+            .map(|i| &block[i + 6..])
+            .and_then(|rest| rest.find('"').map(|j| &rest[..j]))
+            .unwrap_or("");
+        if href.is_empty() || href.contains("duckduckgo.com/y.js") || href.contains("ad_provider") {
+            continue;
+        }
+        let title = block
+            .find('>')
+            .map(|i| &block[i + 1..])
+            .and_then(|rest| rest.find("</a>").map(|j| strip_tags(&rest[..j])))
+            .unwrap_or_default();
+        let snippet = block
+            .find(SNIPPET)
+            .map(|i| &block[i..])
+            .and_then(|rest| rest.find('>').map(|j| &rest[j + 1..]))
+            .and_then(|rest| rest.find("</a>").map(|j| strip_tags(&rest[..j])))
+            .unwrap_or_default();
+        if title.is_empty() {
+            continue;
+        }
+        results.push(SearchResult {
+            title,
+            url: resolve_ddg_link(href),
+            snippet,
+        });
+        if results.len() >= limit {
+            break;
+        }
+    }
+    results
+}
+
+#[derive(Deserialize)]
+struct SearxResponse {
+    #[serde(default)]
+    results: Vec<SearxResult>,
+}
+
+#[derive(Deserialize)]
+struct SearxResult {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    content: String,
+}
+
+/// Formats results as a numbered list for the LLM.
+pub fn format_search_results(
+    query: &str,
+    answer: Option<&str>,
+    results: &[SearchResult],
+) -> String {
+    let mut out = String::new();
+    if let Some(answer) = answer {
+        out.push_str(&format!("instant answer: {answer}\n"));
+    }
+    if results.is_empty() && answer.is_none() {
+        return format!("no web results found for '{query}'");
+    }
+    for (i, r) in results.iter().enumerate() {
+        out.push_str(&format!("{}. {} ({})", i + 1, r.title, r.url));
+        if !r.snippet.is_empty() {
+            out.push_str(&format!(" - {}", r.snippet));
+        }
+        out.push('\n');
+    }
+    out.trim_end().to_owned()
+}
+
+/// Real-time web search via DuckDuckGo (HTML results + Instant Answers) or SearXNG.
+/// Returns `ToolOutput::Context` so the LLM can summarize the results.
 pub struct WebSearchTool {
     schema: ToolSchema,
     client: Client,
+    backend: SearchBackend,
+    max_results: usize,
 }
 
 impl WebSearchTool {
@@ -209,7 +426,7 @@ impl WebSearchTool {
         Self {
             schema: ToolSchema::new(
                 "web_search",
-                "Search the web via DuckDuckGo Instant Answers for quick factual queries.",
+                "Search the web for current information, news, or facts.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -222,7 +439,88 @@ impl WebSearchTool {
                 }),
             ),
             client: build_web_client(),
+            backend: SearchBackend::default(),
+            max_results: 5,
         }
+    }
+
+    /// Selects DuckDuckGo or a SearXNG instance.
+    pub fn with_backend(mut self, backend: SearchBackend) -> Self {
+        self.backend = backend;
+        self
+    }
+
+    /// Caps how many results are passed to the LLM (default 5).
+    pub fn with_max_results(mut self, max_results: usize) -> Self {
+        self.max_results = max_results.max(1);
+        self
+    }
+
+    async fn instant_answer(&self, query: &str) -> Option<String> {
+        let encoded = url_encode_segment(query);
+        let url = format!("https://api.duckduckgo.com/?q={encoded}&format=json&no_html=1");
+        let parsed: DdgResponse = self.client.get(&url).send().await.ok()?.json().await.ok()?;
+        let summary = parsed
+            .answer
+            .filter(|s| !s.is_empty())
+            .or_else(|| parsed.abstract_text.filter(|s| !s.is_empty()))?;
+        Some(match parsed.heading.filter(|h| !h.is_empty()) {
+            Some(h) => format!("{h}: {summary}"),
+            None => summary,
+        })
+    }
+
+    async fn ddg_results(&self, query: &str) -> Result<Vec<SearchResult>, String> {
+        let url = format!(
+            "https://html.duckduckgo.com/html/?q={}",
+            url_encode_segment(query)
+        );
+        let resp = self
+            .client
+            .get(&url)
+            .header(reqwest::header::USER_AGENT, BROWSER_UA)
+            .send()
+            .await
+            .map_err(|e| format!("web search failed: {e}"))?;
+        // DuckDuckGo answers 202 with a bot check when it rate-limits a client.
+        if resp.status() != reqwest::StatusCode::OK {
+            return Err(format!("duckduckgo returned {}", resp.status()));
+        }
+        let html = resp
+            .text()
+            .await
+            .map_err(|e| format!("failed reading search results: {e}"))?;
+        Ok(parse_ddg_html(&html, self.max_results))
+    }
+
+    async fn searxng_results(&self, base: &str, query: &str) -> Result<Vec<SearchResult>, String> {
+        let url = format!("{base}/search?q={}&format=json", url_encode_segment(query));
+        let resp = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("searxng request failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "searxng returned {} (is `json` enabled under search.formats?)",
+                resp.status()
+            ));
+        }
+        let parsed: SearxResponse = resp
+            .json()
+            .await
+            .map_err(|e| format!("failed parsing searxng response: {e}"))?;
+        Ok(parsed
+            .results
+            .into_iter()
+            .take(self.max_results)
+            .map(|r| SearchResult {
+                title: r.title,
+                url: r.url,
+                snippet: r.content,
+            })
+            .collect())
     }
 }
 
@@ -253,33 +551,27 @@ impl Tool for WebSearchTool {
             if query.is_empty() {
                 return Err("missing 'query'".to_owned());
             }
-            let encoded = url_encode_segment(&query);
-            let url = format!("https://api.duckduckgo.com/?q={encoded}&format=json&no_html=1");
-            let resp = self
-                .client
-                .get(&url)
-                .send()
-                .await
-                .map_err(|e| format!("web search failed: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("duckduckgo returned {}", resp.status()));
-            }
-            let parsed: DdgResponse = resp
-                .json()
-                .await
-                .map_err(|e| format!("failed parsing search response: {e}"))?;
-
-            let summary = parsed
-                .answer
-                .filter(|s| !s.is_empty())
-                .or_else(|| parsed.abstract_text.filter(|s| !s.is_empty()))
-                .unwrap_or_else(|| "no instant answer available".to_owned());
-
-            let out = match parsed.heading.filter(|h| !h.is_empty()) {
-                Some(h) => format!("{h}: {summary}"),
-                None => summary,
+            let (results, answer) = match &self.backend {
+                SearchBackend::SearXng { base_url } => {
+                    (self.searxng_results(base_url, &query).await, None)
+                }
+                SearchBackend::DuckDuckGo => {
+                    tokio::join!(self.ddg_results(&query), self.instant_answer(&query))
+                }
             };
-            Ok(ToolOutput::Context(out))
+            match (results, answer) {
+                (Ok(results), answer) => Ok(ToolOutput::Context(format_search_results(
+                    &query,
+                    answer.as_deref(),
+                    &results,
+                ))),
+                (Err(_), Some(answer)) => Ok(ToolOutput::Context(format_search_results(
+                    &query,
+                    Some(&answer),
+                    &[],
+                ))),
+                (Err(err), None) => Err(err),
+            }
         })
     }
 }
