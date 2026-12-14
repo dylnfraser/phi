@@ -60,7 +60,12 @@ Fern routes every query through a cascading, KV-cache-friendly pipeline:
 - **Undo**: "undo that" or "change it back" reverses the latest change (calendar adds, moves, and deletes; reminders; memories; timers; volume, including mute), up to 20 steps back. If the latest change can't be undone (say, opening an app), Fern says so instead of reversing an older one.
 - **Three routers, each where it's best**: the instant router handles common phrasings in under a millisecond. Requests it misses go to the LLM with the most relevant tools; it sees the conversation, so "can you add an event?" → "what and when?" → "piano at 6 tomorrow, work calendar" works. Needle, which runs locally, takes over when the LLM server is down or can't call tools, so Fern keeps working offline (`action_router`: `auto`, `llm`, or `needle`).
 - **Fast tool picking**: tool requests are streamed and cut off the moment the model starts answering in text instead (~0.2 s instead of seconds), offer tools in a stable order so the server reuses its cache, and carry only the last few messages. Optionally point `tool_endpoint` at a small, fast model (e.g. Gemma E2B) while `endpoint` runs a larger one for replies; the main server pre-reads the conversation while the small one picks.
-- **"it" means the last thing you changed**: after adding or moving an event or reminder, "update it to 7", "move that to friday", and "remove it" act on that exact item. A bare time keeps its day ("7" for a 6 PM event is 7 PM).
+- **"it" means the last thing you changed**: after adding or changing an event or reminder, these act on that exact item, instantly:
+  - times and ranges: "update it to 7", "change it to 7:30to8", "7-10 pm", "move that to friday" (a bare time keeps its day, and "7" for a 6 PM event is 7 PM)
+  - relative moves: "push it back an hour", "make it 30 minutes earlier"
+  - renames: "rename it to piano lesson", "call it standup"
+  - "remove it", and "add it back" to restore it
+  - "it isn't there": Fern looks it up again and says exactly where it is, or that it's gone
 - **Tool log**: every tool call (request, router, tool, arguments, result) is appended to `tool_log.jsonl` next to the memory file (`tool_log` setting).
 - **Needle 3 (`V3Engine`) with V2 Fallback**: Int8 KV cache, constrained JSON decoding, argument checks (confidence gating at `0.55` only for tools without them), local date/time injection, and 1-turn follow-up context. Falls back to `V2Engine` if only `weights/needle2.cact` is present.
 - **Tiered, TTL-Decaying Memory (`MemoryStore`)**:
@@ -145,9 +150,9 @@ On macOS, the first Calendar/Reminders request shows the system permission promp
 | `dev` | `git_status`, `shell` (destructive blocklist + approval: a y/n prompt in the terminal UI) | all | LLM context |
 | `system` | `volume`, `media_control`, `system_state`, `app_control`, `file_search`, `screen_ocr` | macOS, Linux, Windows | Direct (`screen_ocr`: LLM context) |
 | `apple` | `shortcuts`, `calendar` (view a day or range; add, move, delete; find events by title or time), `reminders` (add, list, complete, reschedule, delete), `notes` (create, search, read, append) | macOS (`macos` feature) | Direct |
-| `caldav` | `calendar` (view, add, delete), `reminders` on any CalDAV server (Fastmail, Nextcloud, iCloud, ...) | all (needs `caldav_*` config) | Direct |
+| `caldav` | `calendar` (view, add, move incl. time ranges, rename, delete; find events by title or time), `reminders` on any CalDAV server (Fastmail, Nextcloud, iCloud, ...) | all (needs `caldav_*` config) | Direct |
 
-Timers are saved next to the memory file and re-armed when Fern starts again. Run `fern --doctor` to see exactly which tools and actions work on your machine, and which calendar backend is in use (moving events and undo need EventKit on macOS).
+Timers are saved next to the memory file and re-armed when Fern starts again. Run `fern --doctor` to see exactly which tools and actions work on your machine, and which calendar backend is in use (CalDAV edits refuse repeating events; change those in your calendar app). Opening and quitting apps is confirmed on macOS, and on Linux and Windows when the app's process can be identified; otherwise it's reported as unconfirmed rather than done.
 
 Every toolset available on the current platform loads by default (`caldav` adds tools only once a CalDAV URL is configured). `macos` is accepted as an alias for `apple`. If two loaded toolsets provide the same tool id, the one listed later wins, so a configured CalDAV account replaces the Apple calendar and reminders tools.
 
@@ -251,6 +256,7 @@ system
 - **The status line** shows server state (green online, yellow loading, red offline), the model, tool count, and context use against the server's window.
 - **Command menu:** type `/` to open it. Each entry shows the command, its arguments, a description, and its category and alias; it filters as you type and continues into subcommands (`/memory ` → list, set, delete…), setting keys with their current values (`/config set `), and memory keys (`/memory delete `). `↑`/`↓` select, `tab` completes, `enter` runs (or completes when arguments are needed), `esc` closes.
 - **Settings editor:** `/config` opens an editor grouped by category. `↑`/`↓` move, `enter` toggles on/off settings or edits text, `←`/`→` cycle choices, typing filters, `esc` closes. Each setting shows its description and whether it applies immediately or after a restart (↻); changes are saved to your config file right away.
+- **Resizing:** a taller or shorter window just moves the input area; your scrollback is kept. A narrower or wider window reprints the conversation wrapped to the new width (terminals reflow old lines unpredictably), which clears what was in scrollback before Fern started.
 - **Keys:** `enter` send · `alt+enter`/`ctrl+j` newline · `↑`/`↓` input history · `ctrl+c` stop the reply, then clear input, then quit · `esc` stop/clear.
 - `fern --plain`, piped input, or a terminal that can't report its cursor position uses the line-based REPL instead.
 
@@ -296,6 +302,11 @@ cargo clippy --all-targets --no-default-features -- -D warnings  # cross-platfor
 cargo test
 # Benchmark real Needle routing + argument accuracy & latency against local weights (macOS):
 cargo test --test needle_eval -- --ignored --nocapture
+# Replay real multi-turn sessions against the running LLM server, with stand-in
+# calendar and volume tools, checking the resulting state after every turn:
+cargo test --release --test conversation_eval -- --ignored --nocapture
+# Routing audit: 90 everyday requests through the instant router and Needle:
+cargo test --release --test routing_audit -- --ignored --nocapture
 ```
 
 CI runs format, clippy (default and no-default features), and tests on macOS, Ubuntu, and Windows. To add a tool, toolset, or OS backend, see [docs/extending.md](docs/extending.md).
