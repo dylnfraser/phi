@@ -1,7 +1,8 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, VecDeque},
     path::Path,
     sync::{Arc, Mutex, RwLock},
+    time::{Duration, Instant},
 };
 
 use chrono::Local;
@@ -41,6 +42,12 @@ pub struct NeedleConfig {
     /// v2 ranks with its contrastive head; v3 (which has none) ranks by keyword
     /// overlap. Prompt length dominates Needle latency, so this matters a lot.
     pub top_k_tools: Option<usize>,
+    /// Remember Needle's routing decision for repeated wording (same day, 10 minutes).
+    pub cache_decisions: bool,
+    /// v3: skip the confidence pass for read-only calls (weather, search, listing
+    /// the calendar, ...) where a wrong call can't change anything. Calls that
+    /// create, delete, or control things are always checked.
+    pub skip_confidence_for_reads: bool,
     /// v3: skip Needle entirely when no tool shares any keyword with the query
     /// (chit-chat like "tell me a joke"), handing straight to the LLM.
     pub skip_unmatched_queries: bool,
@@ -61,6 +68,8 @@ impl Default for NeedleConfig {
             inject_datetime: true,
             top_k_tools: Some(5),
             skip_unmatched_queries: true,
+            cache_decisions: true,
+            skip_confidence_for_reads: true,
             skip_trivial_queries: true,
             enable_fast_router: true,
         }
@@ -88,6 +97,7 @@ enum NeedleBackend {
 ///   multiple matched tools concurrently.
 pub struct Needle {
     tools: BTreeMap<String, Arc<dyn Tool>>,
+    decisions: Mutex<DecisionCache>,
     cached_schema: RwLock<Option<Arc<str>>>,
     cached_embeddings: Arc<EmbeddingCache>,
     backend: Option<Arc<NeedleBackend>>,
@@ -141,6 +151,7 @@ impl Needle {
 
         Ok(Self {
             tools: BTreeMap::new(),
+            decisions: Mutex::new(DecisionCache::default()),
             cached_schema: RwLock::new(None),
             cached_embeddings: Arc::new(RwLock::new(None)),
             backend: Some(Arc::new(backend)),
@@ -164,6 +175,7 @@ impl Needle {
     pub fn without_engine() -> Self {
         Self {
             tools: BTreeMap::new(),
+            decisions: Mutex::new(DecisionCache::default()),
             cached_schema: RwLock::new(None),
             cached_embeddings: Arc::new(RwLock::new(None)),
             backend: None,
@@ -198,6 +210,10 @@ impl Needle {
     /// Registers a pre-wrapped `Arc<dyn Tool>` and invalidates caches.
     pub fn register_tool_arc(&mut self, tool: Arc<dyn Tool>) {
         self.tools.insert(tool.id().to_owned(), tool);
+        self.decisions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         *self
             .cached_schema
             .write()
@@ -252,6 +268,31 @@ impl Needle {
     /// prior-turn hint in Needle's system prompt so follow-ups ("cancel it", "what about
     /// tomorrow?") route accurately.
     pub async fn route_query_with_context(
+        &self,
+        query: &str,
+        conversation_hint: Option<&str>,
+    ) -> Result<Vec<ToolCall>, FernError> {
+        if !self.config.cache_decisions {
+            return self.route_uncached(query, conversation_hint).await;
+        }
+        let key = DecisionCache::key(query, conversation_hint);
+        if let Some(calls) = self
+            .decisions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+        {
+            return Ok(calls);
+        }
+        let calls = self.route_uncached(query, conversation_hint).await?;
+        self.decisions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key, calls.clone());
+        Ok(calls)
+    }
+
+    async fn route_uncached(
         &self,
         query: &str,
         conversation_hint: Option<&str>,
@@ -337,7 +378,13 @@ impl Needle {
                 let res = v3.generate(&owned_query, &fallback_schema, &opts);
                 let payload = extract_tool_call(&res.text)?;
 
-                if let Some(min_conf) = config.confidence_threshold
+                // The confidence pass re-reads the whole prompt (~45% of Needle's
+                // time), so only pay for it when a call could change something.
+                let calls = parse_tool_calls(&payload);
+                let needs_check = !calls.is_empty()
+                    && !(config.skip_confidence_for_reads && calls.iter().all(is_read_only_call));
+                if needs_check
+                    && let Some(min_conf) = config.confidence_threshold
                     && let Some(score) =
                         v3.confidence_for(&owned_query, &fallback_schema, &res.text)
                     && score < min_conf
@@ -568,6 +615,86 @@ fn rank_tools_by_query(
 
 /// Returns `true` for short conversational greetings/acknowledgements that never
 /// require waking the Needle neural router (Tier -1 pre-filter).
+/// Whether a call only reads information (so a wrong call is harmless).
+/// Unknown and custom tools are treated as having side effects.
+pub fn is_read_only_call(call: &ToolCall) -> bool {
+    let action = call
+        .arguments
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    match call.name.as_str() {
+        "weather" | "web_search" | "wikipedia" | "calculator" | "screen_ocr" | "file_search"
+        | "git_status" => true,
+        "calendar" => matches!(action, "today" | "tomorrow" | "upcoming"),
+        "reminders" | "timer" => action == "list",
+        "media_control" => action == "current",
+        "volume" => action == "get",
+        "memory" => matches!(action, "list" | "stale"),
+        _ => false,
+    }
+}
+
+const DECISION_TTL: Duration = Duration::from_secs(600);
+const DECISION_CAPACITY: usize = 128;
+
+/// Small LRU of recent routing decisions keyed by normalized query + follow-up
+/// hint + date (relative dates like "tomorrow" may be resolved by Needle).
+#[derive(Default)]
+struct DecisionCache {
+    entries: HashMap<String, (Instant, Vec<ToolCall>)>,
+    order: VecDeque<String>,
+}
+
+impl DecisionCache {
+    fn key(query: &str, hint: Option<&str>) -> String {
+        let normalized = query
+            .trim()
+            .trim_end_matches(['?', '!', '.'])
+            .to_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            "{}\u{1f}{}\u{1f}{normalized}",
+            Local::now().format("%Y-%m-%d"),
+            hint.unwrap_or("")
+        )
+    }
+
+    fn get(&mut self, key: &str) -> Option<Vec<ToolCall>> {
+        match self.entries.get(key) {
+            Some((at, calls)) if at.elapsed() < DECISION_TTL => Some(calls.clone()),
+            Some(_) => {
+                self.entries.remove(key);
+                self.order.retain(|k| k != key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn insert(&mut self, key: String, calls: Vec<ToolCall>) {
+        if self
+            .entries
+            .insert(key.clone(), (Instant::now(), calls))
+            .is_none()
+        {
+            self.order.push_back(key);
+        }
+        while self.order.len() > DECISION_CAPACITY {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+}
+
 const RANK_STOPWORDS: &[&str] = &[
     "the", "and", "for", "you", "your", "with", "what", "whats", "what's", "how", "can", "could",
     "would", "please", "this", "that", "are", "was", "is", "it", "its", "to", "of", "in", "on",
@@ -644,6 +771,9 @@ fn intent_keywords(tool: &str) -> Option<&'static [&'static str]> {
             "agenda",
             "busy",
             "free",
+            "week",
+            "weekend",
+            "plans",
         ],
         "notes" => &["note"],
         "timer" => &["timer", "countdown", "minute", "second", "hour"],
