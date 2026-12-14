@@ -3816,11 +3816,16 @@ async fn schedule_questions_always_look_at_the_calendar() {
         expand_shorthand("what do i have tn?"),
         "what do i have tonight?"
     );
+    // Nouns that name things stay, so titles keep the user's words.
+    assert_eq!(expand_shorthand("mtg w/ sam tmr"), "mtg with sam tomorrow");
+    // Nothing inside quotes is rewritten.
     assert_eq!(
-        expand_shorthand("mtg w/ sam tmr"),
-        "meeting with sam tomorrow"
+        expand_shorthand("add 'u and me tn' tmr"),
+        "add 'u and me tn' tomorrow"
     );
     assert_eq!(expand_shorthand("turn it up"), "turn it up");
+    // Schedule questions still understand them.
+    assert!(schedule_lookup("any mtgs tmr").is_some());
     let route = |q: &str| match try_fast_route(q) {
         Some(FastRoute::ToolCalls(c)) => Some((c[0].name.clone(), c[0].arguments.clone())),
         _ => None,

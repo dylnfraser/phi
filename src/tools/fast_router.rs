@@ -2389,8 +2389,16 @@ pub fn resolve_time_range(
 }
 
 /// Texting shorthand spelled out, word by word: "what do i have tn" -> "what
-/// do i have tonight", "mtg tmr" -> "meeting tomorrow".
+/// do i have tonight", "pls add it tmr" -> "please add it tomorrow".
+///
+/// Nouns that often name things ("mtg", "appt") are left alone, so an event
+/// added as "mtg with sam" keeps that title, and so is anything in quotes.
+/// [`schedule_lookup`] spells those out too ("any mtgs tmr").
 pub fn expand_shorthand(text: &str) -> String {
+    expand_words(text, false)
+}
+
+fn expand_words(text: &str, nouns: bool) -> String {
     const MAP: &[(&str, &str)] = &[
         ("tn", "tonight"),
         ("tonite", "tonight"),
@@ -2409,10 +2417,6 @@ pub fn expand_shorthand(text: &str) -> String {
         ("2day", "today"),
         ("wk", "week"),
         ("wknd", "weekend"),
-        ("mtg", "meeting"),
-        ("mtgs", "meetings"),
-        ("appt", "appointment"),
-        ("appts", "appointments"),
         ("rn", "right now"),
         ("pls", "please"),
         ("plz", "please"),
@@ -2420,16 +2424,37 @@ pub fn expand_shorthand(text: &str) -> String {
         ("u", "you"),
         ("w/", "with"),
     ];
+    const NOUNS: &[(&str, &str)] = &[
+        ("mtg", "meeting"),
+        ("mtgs", "meetings"),
+        ("appt", "appointment"),
+        ("appts", "appointments"),
+    ];
     let mut changed = false;
+    let mut quoted = false;
     let words: Vec<String> = text
         .split(' ')
         .map(|word| {
+            let opens = word.starts_with(['\'', '"', '\u{201c}', '\u{2018}']);
+            let closes = word
+                .trim_end_matches(['?', '!', '.', ','])
+                .ends_with(['\'', '"', '\u{201d}', '\u{2019}']);
+            let in_quotes = quoted || opens;
+            quoted = if opens {
+                !(closes && word.chars().count() > 1)
+            } else {
+                quoted && !closes
+            };
+            if in_quotes {
+                return word.to_owned();
+            }
             let core = word.trim_end_matches(['?', '!', '.', ',']);
             let tail = &word[core.len()..];
-            match MAP
+            let found = MAP
                 .iter()
-                .find(|(short, _)| core.eq_ignore_ascii_case(short))
-            {
+                .chain(if nouns { NOUNS } else { &[] })
+                .find(|(short, _)| core.eq_ignore_ascii_case(short));
+            match found {
                 Some((_, long)) => {
                     changed = true;
                     format!("{long}{tail}")
@@ -2450,7 +2475,7 @@ pub fn expand_shorthand(text: &str) -> String {
 /// Used when nothing else looked at the calendar, so the reply can't be made
 /// up from the conversation.
 pub fn schedule_lookup(query: &str) -> Option<ToolCall> {
-    let norm = expand_shorthand(query)
+    let norm = expand_words(query, true)
         .to_lowercase()
         .trim()
         .trim_end_matches(['?', '!', '.'])
