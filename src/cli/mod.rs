@@ -5,7 +5,7 @@ pub mod theme;
 #[cfg(feature = "tui")]
 pub mod tui;
 
-pub use doctor::{doctor_report, probe_endpoint};
+pub use doctor::{doctor_report, probe_endpoint, style_report};
 pub use repl::{
     COMMANDS, CommandSpec, SlashCommand, SubcommandSpec, apply_command, help_lines,
     parse_slash_command, run_repl,

@@ -247,3 +247,31 @@ pub async fn probe_endpoint(endpoint: &str) -> Option<bool> {
         Ok(Ok(_))
     ))
 }
+
+/// Styles a [`doctor_report`] for the terminal: section headings bold,
+/// `ok`/`--` marks as colored ✓/✗, and details muted. Plain when color is off.
+pub fn style_report(report: &str) -> String {
+    use crate::cli::theme::{accent, color_stdout, error, muted, paint, paint_bold, subtle, text};
+    if !color_stdout() {
+        return report.to_owned();
+    }
+    let mut out = String::new();
+    for (i, line) in report.lines().enumerate() {
+        let styled = if i == 0 {
+            format!("{}{}", paint_bold("✦ ", accent()), paint_bold(line, text()))
+        } else if let Some(rest) = line.strip_prefix("  ok ") {
+            format!("  {} {}", paint("✓", accent()), paint(rest, subtle()))
+        } else if let Some(rest) = line.strip_prefix("  -- ") {
+            format!("  {} {}", paint("✗", error()), paint(rest, muted()))
+        } else if line.starts_with(' ') {
+            paint(line, muted())
+        } else if line.is_empty() {
+            String::new()
+        } else {
+            paint_bold(line, text())
+        };
+        out.push_str(&styled);
+        out.push('\n');
+    }
+    out
+}

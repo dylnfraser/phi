@@ -7,6 +7,7 @@ use std::{
 use fern::{
     FernConfig, FernError, MemoryStore, Model, Needle, OpenAiCompatBackend, SentenceChunker,
     SttProvider, TtsEngine, WakeWordDetector, WhisperCliStt, WhisperServerStt, build_tools,
+    cli::theme::{self, accent, muted},
     doctor_report, probe_endpoint, run_http_server, run_repl, start_trigger,
 };
 
@@ -32,7 +33,7 @@ don't flatter or over-agree. if asked what you are, keep it light and don't name
 #[tokio::main]
 async fn main() {
     if let Err(err) = run().await {
-        eprintln!("error: {err}");
+        eprintln!("{}{err}", fern::cli::theme::error_prefix());
         std::process::exit(1);
     }
 }
@@ -44,6 +45,7 @@ async fn run() -> Result<(), FernError> {
         return Ok(());
     }
     let config = FernConfig::load()?;
+    theme::set_mode(config.theme);
     let mut args: Vec<String> = env::args().skip(1).collect();
     // `--plain` forces the line-based REPL even in a terminal.
     let plain = args.first().map(String::as_str) == Some("--plain");
@@ -54,11 +56,13 @@ async fn run() -> Result<(), FernError> {
     // Capability report; runs before loading weights so it works on a fresh install.
     if args.first().map(String::as_str) == Some("--doctor") {
         let reachable = probe_endpoint(&config.endpoint).await;
-        print!("{}", doctor_report(&config, reachable));
+        let mut report = doctor_report(&config, reachable);
         if let Some(tool) = config.to_tool_backend_config() {
             let ok = probe_endpoint(&tool.endpoint).await == Some(true);
-            println!("  {} tool server reachable", if ok { "ok" } else { "--" });
+            let mark = if ok { "ok" } else { "--" };
+            report.push_str(&format!("  {mark} tool server reachable\n"));
         }
+        print!("{}", fern::cli::style_report(&report));
         return Ok(());
     }
 
@@ -86,7 +90,13 @@ async fn run() -> Result<(), FernError> {
     let (providers, unknown) =
         fern::context::system::build_providers(&config.effective_context_providers());
     for name in unknown {
-        eprintln!("fern: skipping unknown context provider '{name}'");
+        eprintln!(
+            "{}",
+            theme::paint_err(
+                &format!("skipping unknown context provider '{name}'"),
+                muted()
+            )
+        );
     }
     for provider in providers {
         model.add_dynamic(provider);
@@ -96,7 +106,13 @@ async fn run() -> Result<(), FernError> {
     let workdir = env::current_dir().unwrap_or_else(|_| ".".into());
     let (tools, skipped) = build_tools(&config, &memory, workdir);
     for name in skipped {
-        eprintln!("fern: skipping toolset '{name}' (unknown or unavailable on this platform)");
+        eprintln!(
+            "{}",
+            theme::paint_err(
+                &format!("skipping toolset '{name}' (unknown or unavailable here)"),
+                muted()
+            )
+        );
     }
     for tool in tools {
         model.register_tool_arc(tool);
@@ -135,7 +151,7 @@ async fn run() -> Result<(), FernError> {
         if query.trim().is_empty() {
             return Ok(());
         }
-        println!("\x1b[90mheard:\x1b[0m {query}");
+        println!("{} {query}", theme::paint("heard", muted()));
         let mut chunker = SentenceChunker::new();
         model
             .prompt_stream(&query, |delta| {
@@ -158,18 +174,22 @@ async fn run() -> Result<(), FernError> {
     if args.first().map(String::as_str) == Some("--daemon") {
         let (trigger, how) = start_trigger(config.hotkey.as_deref());
         let wake = WakeWordDetector::default_fern();
-        println!("fern voice daemon active ({how} to speak)");
+        println!(
+            "{}{}",
+            theme::paint_bold("✦ fern", accent()),
+            theme::paint(&format!("  ·  voice ready  ·  {how} to speak"), muted())
+        );
 
         loop {
             trigger.wait_for_activation().await?;
-            println!("listening...");
+            println!("{}", theme::paint("listening…", muted()));
             match stt.listen_once().await {
                 Ok(raw) => {
                     let query = wake.strip_wake_word(&raw).unwrap_or(raw);
                     if query.trim().is_empty() {
                         continue;
                     }
-                    println!("\x1b[90mheard:\x1b[0m {query}");
+                    println!("{} {query}", theme::paint("heard", muted()));
                     tts.stop();
                     let mut chunker = SentenceChunker::new();
                     if model
@@ -189,7 +209,7 @@ async fn run() -> Result<(), FernError> {
                         }
                     }
                 }
-                Err(err) => eprintln!("\x1b[31mstt error:\x1b[0m {err}"),
+                Err(err) => eprintln!("{}stt: {err}", theme::error_prefix()),
             }
         }
     }

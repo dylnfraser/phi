@@ -2,6 +2,7 @@ use std::io::{self, BufRead, Write};
 
 use crate::{
     Ambient, DEFAULT_STALE_DAYS, FernConfig, FernError, MemoryTier, Model,
+    cli::theme::{self, accent, accent_alt, muted},
     context::MemoryStore,
     voice::{SentenceChunker, SttProvider, TtsEngine},
 };
@@ -364,6 +365,7 @@ pub fn apply_command(
                 "emoji" => model.set_emoji_policy(config.emoji),
                 "llm_tool_calls" => model.set_llm_tool_calls(config.llm_tool_calls),
                 "action_router" => model.set_action_router(config.action_router),
+                "theme" => theme::set_mode(config.theme),
                 _ => {}
             }
             let shown = config.display_value(key);
@@ -434,14 +436,18 @@ pub async fn run_repl(
     stt: Option<&dyn SttProvider>,
     mut speak_enabled: bool,
 ) -> Result<(), FernError> {
-    println!("\x1b[32mfern\x1b[0m ready — type a prompt or /help (/exit to quit)");
+    println!(
+        "{}{}",
+        theme::paint_bold("✦ fern", accent()),
+        theme::paint("  ·  /help for commands  ·  /exit to quit", muted())
+    );
 
     let stdin = io::stdin();
     let mut reader = stdin.lock();
     let mut line = String::new();
 
     loop {
-        print!("\x1b[36m>\x1b[0m ");
+        print!("\n{}", theme::paint_bold("❯ ", accent_alt()));
         io::stdout().flush()?;
 
         line.clear();
@@ -479,13 +485,13 @@ pub async fn run_repl(
                         println!("no STT provider configured");
                         continue;
                     };
-                    println!("listening...");
+                    println!("{}", theme::paint("listening…", muted()));
                     match provider.listen_once().await {
                         Ok(transcript) if transcript.is_empty() => {
-                            println!("(heard nothing)");
+                            println!("{}", theme::paint("heard nothing", muted()));
                         }
                         Ok(transcript) => {
-                            println!("\x1b[90mheard:\x1b[0m {transcript}");
+                            println!("{} {transcript}", theme::paint("heard", muted()));
                             let mut chunker = SentenceChunker::new();
                             if speak_enabled {
                                 tts.stop();
@@ -508,16 +514,15 @@ pub async fn run_repl(
                                         tts.enqueue(&tail);
                                     }
                                 }
-                                Err(err) => eprintln!("\x1b[31merror:\x1b[0m {err}"),
+                                Err(err) => eprintln!("{}{err}", theme::error_prefix()),
                             }
                         }
-                        Err(err) => eprintln!("\x1b[31mstt error:\x1b[0m {err}"),
+                        Err(err) => eprintln!("{}stt: {err}", theme::error_prefix()),
                     }
                 }
                 SlashCommand::Help => {
-                    println!("commands:");
                     for line in help_lines() {
-                        println!("  {line}");
+                        println!("  {}", theme::paint(&line, muted()));
                     }
                 }
                 SlashCommand::Exit => {
@@ -552,7 +557,7 @@ pub async fn run_repl(
                 }
             }
             Err(err) => {
-                eprintln!("\x1b[31merror:\x1b[0m {err}");
+                eprintln!("{}{err}", theme::error_prefix());
             }
         }
     }
