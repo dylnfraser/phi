@@ -9,6 +9,8 @@ pub enum FernError {
     ApiStatus { status: u16, body: String },
     /// The LLM backend returned a valid JSON payload with no assistant content.
     EmptyResponse,
+    /// Nothing is listening at the LLM endpoint (server not started or crashed).
+    BackendUnreachable(String),
     /// The streamed reply was cut off (server restarted, connection reset, timeout).
     StreamInterrupted(String),
     /// Failed to load Needle model weights from disk.
@@ -34,6 +36,10 @@ impl fmt::Display for FernError {
                 write!(f, "llm backend returned status {status}: {body}")
             }
             Self::EmptyResponse => write!(f, "llm backend returned an empty response"),
+            Self::BackendUnreachable(endpoint) => write!(
+                f,
+                "can't reach the llm server at {endpoint}; is llama-server running? (`fern --doctor` checks)"
+            ),
             Self::StreamInterrupted(reason) => {
                 write!(f, "llm reply was cut off ({reason}); try again")
             }
@@ -65,6 +71,7 @@ impl std::error::Error for FernError {
             Self::ApiStatus { .. }
             | Self::EmptyResponse
             | Self::StreamInterrupted(_)
+            | Self::BackendUnreachable(_)
             | Self::ToolExecution { .. } => None,
         }
     }
