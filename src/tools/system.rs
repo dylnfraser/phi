@@ -66,14 +66,14 @@ impl VolumeTool {
         Self {
             schema: ToolSchema::new(
                 "volume",
-                "Get or set the system output volume (0-100), or mute/unmute audio.",
+                "Get, set, raise, or lower the system output volume (0-100), or mute/unmute audio.",
                 json!({
                     "type": "object",
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["get", "set", "mute", "unmute"],
-                            "description": "Volume action to perform"
+                            "enum": ["get", "set", "up", "down", "mute", "unmute"],
+                            "description": "Volume action to perform ('up'/'down' step by 10)"
                         },
                         "level": {
                             "type": "integer",
@@ -115,6 +115,18 @@ impl Tool for VolumeTool {
                     let lvl = level.ok_or("missing 'level' (0-100)")?.min(100) as u8;
                     self.backend.set_volume(lvl).await?;
                     format!("volume set to {lvl}%")
+                }
+                "up" | "down" => {
+                    let current = i16::from(self.backend.get_volume().await?);
+                    let step = level.map_or(10, |l| l.min(100) as i16);
+                    let target = if action == "up" {
+                        current + step
+                    } else {
+                        current - step
+                    }
+                    .clamp(0, 100) as u8;
+                    self.backend.set_volume(target).await?;
+                    format!("volume {action} to {target}%")
                 }
                 "mute" => {
                     self.backend.set_muted(true).await?;
