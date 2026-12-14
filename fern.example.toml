@@ -39,6 +39,8 @@ tool_result_cache = true
 emoji = "mirror"
 # Just the chat: hide the model/status bar and per-reply timings.
 chat_only = false
+# Terminal colors: "auto" (follow the terminal), "dark", or "light".
+theme = "auto"
 
 # Have the LLM phrase instant answers (calendar, timers, math) conversationally.
 # false = raw zero-LLM answers.

@@ -336,7 +336,14 @@ pub const SETTINGS: &[SettingSpec] = &[
         "Interface",
         Bool,
         true,
-        "Just the chat: hide the model, tool count, and context bar, and the timing line under replies. Server problems still show.",
+        "Just the chat: hide the model and context gauge, and the timing line under replies. Server problems still show.",
+    ),
+    spec(
+        "theme",
+        "Interface",
+        Choice(crate::cli::theme::ThemeMode::NAMES),
+        true,
+        "Colors for a dark or light terminal. auto: follow the terminal's background where it can tell.",
     ),
 ];
 
@@ -354,6 +361,7 @@ impl FernConfig {
         Some(match key {
             "conversational_replies" => self.conversational_replies.to_string(),
             "chat_only" => self.chat_only.to_string(),
+            "theme" => self.theme.name().to_owned(),
             "llm_tool_calls" => self.llm_tool_calls.to_string(),
             "tool_log" => self.tool_log.to_string(),
             "action_router" => self.action_router.name().to_owned(),

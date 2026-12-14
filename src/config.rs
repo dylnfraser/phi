@@ -68,6 +68,8 @@ pub struct FernConfig {
     pub conversational_replies: bool,
     /// Hide the model/status bar and per-reply timings: just the chat.
     pub chat_only: bool,
+    /// Terminal color theme: `auto` (follow the terminal), `dark`, or `light`.
+    pub theme: crate::cli::theme::ThemeMode,
     /// Let the LLM call tools for requests fast routing and Needle missed.
     pub llm_tool_calls: bool,
     /// Log every tool call (request, tool, arguments, result) to tool_log.jsonl.
@@ -131,6 +133,7 @@ impl Default for FernConfig {
             media_player: None,
             conversational_replies: true,
             chat_only: false,
+            theme: crate::cli::theme::ThemeMode::Auto,
             llm_tool_calls: true,
             tool_log: true,
             action_router: crate::model::ActionRouter::Auto,
@@ -411,6 +414,11 @@ impl FernConfig {
                     self.chat_only = v;
                 }
             }
+            "theme" => {
+                if let Some(t) = crate::cli::theme::ThemeMode::parse(&val) {
+                    self.theme = t;
+                }
+            }
             "conversational_replies" => {
                 if let Ok(v) = val.parse() {
                     self.conversational_replies = v;
@@ -585,6 +593,11 @@ impl FernConfig {
             && let Ok(b) = v.parse::<bool>()
         {
             self.chat_only = b;
+        }
+        if let Ok(v) = env::var("FERN_THEME")
+            && let Some(t) = crate::cli::theme::ThemeMode::parse(&v)
+        {
+            self.theme = t;
         }
         if let Ok(v) = env::var("FERN_CONTEXT_PROVIDERS") {
             self.context_providers = parse_list(&v);

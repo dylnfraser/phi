@@ -65,7 +65,8 @@ Run `fern --doctor` to see the effective toolsets, backends, and hotkey.
 | Key | Env | Default | Description |
 |---|---|---|---|
 | `emoji` | `FERN_EMOJI` | `mirror` | When replies may contain emoji: `mirror` (only if your message has one), `never`, or `allow`. Enforced by Fern, since small models don't reliably follow "no emoji" instructions. |
-| `chat_only` | `FERN_CHAT_ONLY` | `false` | Just the chat: hide the model, tool count, and context bar under the input, and the timing line under each reply. The bar still appears while the server is loading or offline. |
+| `chat_only` | `FERN_CHAT_ONLY` | `false` | Just the chat: hide the model and context gauge on the input box's bottom border, and the timing line under each reply. The status still appears while the server is loading or offline. |
+| `theme` | `FERN_THEME` | `auto` | Terminal colors: `dark`, `light`, or `auto` (uses `COLORFGBG` when the terminal sets it, and the system appearance in Terminal.app; dark otherwise). Applies immediately. |
 | `conversational_replies` | `FERN_CONVERSATIONAL_REPLIES` | `true` | Have the LLM phrase instant tool answers (calendar, timers, math, ...) as natural replies. Falls back to the raw answer if the LLM is unreachable. `false` keeps instant answers zero-LLM. |
 | `conversational_tools` | `FERN_CONVERSATIONAL_TOOLS` | `["calendar", "reminders", "file_search", "memory", "notes"]` | Which tools' instant answers get phrased by the LLM (`all` for every tool). Exact results like math, timers, volume, and media stay verbatim by default: they're instant, and the LLM can't alter them. |
 | `toolsets` | `FERN_TOOLSETS` | every toolset available on this platform | Any of `core`, `web`, `dev`, `system`, `apple`, `caldav` (`macos` is an alias for `apple`). Unknown or unavailable names are skipped with a warning. If two toolsets provide the same tool id, the later one wins. |
