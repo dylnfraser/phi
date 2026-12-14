@@ -740,6 +740,8 @@ struct App {
     log: Vec<Entry>,
     /// What the running turn is doing ("checking your calendar"), if a tool said.
     activity: Option<String>,
+    /// The blank line before the next message is already printed.
+    separated: bool,
     /// Where input history is saved between sessions (JSON string per line).
     history_path: Option<std::path::PathBuf>,
     /// Ctrl+R history search in progress.
@@ -789,6 +791,7 @@ impl App {
             printed_any: false,
             log: Vec::new(),
             activity: None,
+            separated: false,
             history_path: None,
             search: None,
             smooth: false,
@@ -1053,6 +1056,7 @@ impl App {
         self.pending.clear();
         self.pending_links.clear();
         self.printed_any = false;
+        let separated = std::mem::take(&mut self.separated);
         let log = std::mem::take(&mut self.log);
         for entry in &log {
             self.render_entry(entry);
@@ -1066,6 +1070,8 @@ impl App {
             if let Some(reply) = self.reply.as_mut() {
                 reply.flushed = complete;
             }
+        } else if separated {
+            self.separate_early();
         }
     }
 
@@ -1101,12 +1107,25 @@ impl App {
             .max(10)
     }
 
-    /// Starts a new message: one blank line after the previous one, if any.
+    /// Starts a new message: one blank line after the previous one, if any
+    /// (or the one [`Self::separate_early`] already printed).
     fn separate(&mut self) {
+        if std::mem::take(&mut self.separated) {
+            return;
+        }
         if self.printed_any {
             self.pending.push(Line::default());
         }
         self.printed_any = true;
+    }
+
+    /// Prints the blank line before the next message now, so the thinking
+    /// line has a gap above it too; the next message then reuses it.
+    fn separate_early(&mut self) {
+        if self.printed_any && !self.separated {
+            self.pending.push(Line::default());
+            self.separated = true;
+        }
     }
 
     /// Queues wrapped rows `range` of a message, with its links styled and
@@ -1270,6 +1289,7 @@ impl App {
             Ev::Heard(text) => {
                 self.listening = false;
                 self.block(Who::User, &text);
+                self.separate_early();
             }
             Ev::Status(status) => self.status = *status,
             Ev::Health(health) => self.health = health,
@@ -1312,6 +1332,7 @@ impl App {
                 Who::System,
                 "still working on the last message (ctrl+c to stop it)",
             );
+            self.separate_early();
             return;
         }
         if self.history.last().map(String::as_str) != Some(trimmed) {
@@ -1334,12 +1355,14 @@ impl App {
                 self.remember(Entry::Help);
             }
             Some(cmd) => {
+                self.separate_early();
                 self.busy = true;
                 self.turn_started = Instant::now();
                 let _ = cmds.send(Cmd::Slash(cmd));
             }
             None => {
                 self.block(Who::User, &trimmed);
+                self.separate_early();
                 self.busy = true;
                 self.turn_started = Instant::now();
                 let _ = cmds.send(Cmd::Prompt(trimmed));
@@ -3307,5 +3330,37 @@ mod tests {
             ..TurnMetrics::default()
         };
         assert_eq!(describe_turn(&instant), "⚡ calculator · 1ms");
+    }
+
+    #[test]
+    fn the_thinking_line_has_a_gap_above_it() {
+        let (cmds, _rx) = mpsc::unbounded_channel();
+        let mut app = sample_app();
+        app.block(Who::Fern, "earlier reply");
+        app.set_input("hi");
+        app.submit(&cmds);
+        // Blank line already printed under the message, before any reply.
+        assert_eq!(transcript(&app), "  earlier reply\n\n❯ hi\n");
+        app.on_event(Ev::Delta("hey".into()));
+        app.on_event(Ev::TurnDone(None));
+        // The reply reuses it: still exactly one blank line between messages.
+        assert_eq!(transcript(&app), "  earlier reply\n\n❯ hi\n\n  hey");
+        // Survives a rebuild while waiting, too.
+        app.set_input("again");
+        app.submit(&cmds);
+        app.relayout();
+        assert!(
+            transcript(&app).ends_with("❯ again\n"),
+            "{:?}",
+            transcript(&app)
+        );
+
+        // A turn that ends without a reply doesn't leave a double gap.
+        app.on_event(Ev::TurnError("server down".into()));
+        assert!(
+            !transcript(&app).contains("\n\n\n"),
+            "{:?}",
+            transcript(&app)
+        );
     }
 }
