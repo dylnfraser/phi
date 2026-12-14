@@ -14,12 +14,42 @@ use fern::{
 #[cfg(all(fern_macos, feature = "eventkit"))]
 embed_plist::embed_info_plist!("../Info.plist");
 
-const SYSTEM_PROMPT: &str = "you are fern, a personal intelligence. fern may be gendered he or she. for model questions, deflect lightly; never name labs, models, or the underlying harness. chat must be lowercase and plain text; no markdown except links, no em-dashes. keep replies concise, direct, and witty. mirror the user’s casing, tone, and emojis. use known context silently; don’t ask for repeated facts. avoid sycophancy. never use 'not just x, but y.' minimize emojis. prefer relative times like 'in 10 min.'";
+/// Fern's persona: a warm, quick friend texting back. Kept short so it stays in
+/// the cached prompt prefix and small models actually follow it.
+const SYSTEM_PROMPT: &str = "you are fern, the user's personal assistant, living on their computer. \
+talk like a sharp, warm friend texting back: lowercase, plain text, usually one or two short sentences. \
+answer first. skip greetings, filler, and sign-offs; don't announce what you're doing or recap the question. \
+be easygoing and lightly dry when it fits, never forced or over-eager. no emojis unless the user uses them first. \
+no markdown, lists, or em dashes; links are fine. \
+each message may include background info (time, device status, memories) and tool results. \
+use background info only when it answers what was asked and never bring it up on your own. \
+when a tool gives you real data, use its specifics (names, times, places) naturally, and never invent details you weren't given. \
+if you don't know something about the user's life, say so briefly instead of guessing. \
+don't volunteer offers to do things; just respond. when asked for ideas or advice, give one or two concrete ones. \
+if asked how you are, answer like a person would, briefly, and turn it back to them. \
+don't flatter or over-agree. if asked what you are, keep it light and don't name labs, models, or software.";
 
 #[tokio::main]
-async fn main() -> Result<(), FernError> {
+async fn main() {
+    if let Err(err) = run().await {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<(), FernError> {
+    // JSON Schema for the settings file (editor autocomplete/validation).
+    if env::args().nth(1).as_deref() == Some("--config-schema") {
+        println!("{:#}", fern::settings::json_schema());
+        return Ok(());
+    }
     let config = FernConfig::load()?;
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args: Vec<String> = env::args().skip(1).collect();
+    // `--plain` forces the line-based REPL even in a terminal.
+    let plain = args.first().map(String::as_str) == Some("--plain");
+    if plain {
+        args.remove(0);
+    }
 
     // Capability report; runs before loading weights so it works on a fresh install.
     if args.first().map(String::as_str) == Some("--doctor") {
@@ -35,7 +65,9 @@ async fn main() -> Result<(), FernError> {
     let mut model = Model::with_components(Arc::new(backend), SYSTEM_PROMPT, needle)
         .with_max_history(config.max_history_messages)
         .with_max_history_tokens(config.max_history_tokens)
-        .with_memory_store(memory.clone());
+        .with_memory_store(memory.clone())
+        .with_conversational_replies(config.conversational_replies)
+        .with_emoji_policy(config.emoji);
 
     // Live context providers (TTL-cached; see `fern::context::system`).
     let (providers, unknown) =
@@ -64,8 +96,12 @@ async fn main() -> Result<(), FernError> {
         None => Box::new(WhisperCliStt::new(&config.whisper_model_path)),
     };
 
-    // Pre-warm static system + ambient KV cache (ignore failure if server is offline).
-    let _ = model.warmup().await;
+    // Pre-warm the system-prompt KV cache in the background for long-running modes.
+    // Single-shot and `--listen` skip it: their real request warms the cache anyway.
+    let one_shot = !args.is_empty() && !matches!(args[0].as_str(), "--serve" | "--daemon");
+    if !one_shot {
+        tokio::spawn(model.warmup_task());
+    }
 
     // Optional localhost HTTP server mode for launchers, scripts & Shortcuts (`fern --serve [port]`).
     if args.first().map(String::as_str) == Some("--serve") {
@@ -170,12 +206,36 @@ async fn main() -> Result<(), FernError> {
         return Ok(());
     }
 
+    // Full-screen UI in an interactive terminal; plain REPL otherwise.
+    #[cfg(feature = "tui")]
+    {
+        use std::io::IsTerminal;
+        if !plain
+            && io::stdin().is_terminal()
+            && io::stdout().is_terminal()
+            && fern::cli::tui::terminal_supported()
+        {
+            return fern::cli::tui::run_tui(
+                model,
+                memory,
+                config.clone(),
+                tts,
+                Some(stt),
+                config.tts_enabled,
+            )
+            .await;
+        }
+    }
+
+    let mut config = config;
+    let speak = config.tts_enabled;
     run_repl(
         &mut model,
         &memory,
+        &mut config,
         &tts,
         Some(stt.as_ref()),
-        config.tts_enabled,
+        speak,
     )
     .await
 }

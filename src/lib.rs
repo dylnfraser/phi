@@ -9,6 +9,7 @@ pub mod context;
 pub mod error;
 pub mod model;
 pub mod platform;
+pub mod settings;
 pub mod system;
 pub mod tools;
 pub mod toolsets;
@@ -31,8 +32,8 @@ pub use context::{
 };
 pub use error::FernError;
 pub use model::{
-    BackendConfig, LlmBackend, Message, MessageRef, Model, OpenAiCompatBackend, Role, SessionStats,
-    TurnMetrics,
+    BackendConfig, BackendHealth, EmojiPolicy, LlmBackend, Message, MessageRef, Model,
+    OpenAiCompatBackend, Role, SessionStats, TokenUsage, TurnMetrics,
 };
 pub use platform::Os;
 pub use system::{MediaAction, PowerAction, SystemBackend, default_backend, ocr::OcrBackend};
