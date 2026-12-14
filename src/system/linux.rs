@@ -5,17 +5,24 @@
 //! - media: `playerctl` (any MPRIS player: Spotify, browsers, VLC, ...)
 //! - lock: `loginctl lock-session`, `xdg-screensaver lock`
 //! - display sleep: `xset` (X11); `kscreen-doctor`, `swaymsg`, `hyprctl`, `wlopm`, or Mutter via `busctl` (Wayland)
-//! - apps: `gtk-launch <desktop-id>`, else exec the binary; quit with `pkill`
+//! - apps: `gtk-launch <desktop-id>`, else exec the binary; quit with `pkill`;
+//!   confirmed by matching the desktop entry's `Exec=` program against `/proc`
 //! - dark mode: `gsettings` (GNOME/GTK) or `plasma-apply-colorscheme` (KDE)
 //! - file search: `plocate` / `locate`, else a bounded home-directory walk
 //! - screenshot: `grim`, `gnome-screenshot`, `spectacle`, `scrot`, `import`
 
-use std::{path::PathBuf, process::Stdio};
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
 
 use tokio::process::Command;
 
 use super::{
-    MediaAction, PowerAction, SysResult, SystemBackend, parse_percent, parse_wpctl_volume, search,
+    MediaAction, PowerAction, SysResult, SystemBackend,
+    apps::{self, DesktopEntry, Expected, LinuxProcess, ResolvedProgram},
+    parse_percent, parse_wpctl_volume, search,
 };
 use crate::{
     BoxFuture,
@@ -72,6 +79,93 @@ fn missing(what: &str, tools: &str) -> String {
 
 fn has(program: &str) -> bool {
     which(program).is_some()
+}
+
+/// The desktop id `open_app` passes to `gtk-launch` for a spoken app name.
+fn desktop_id(app: &str) -> String {
+    app.to_lowercase().replace(' ', "-")
+}
+
+/// Finds `<id>.desktop` in the XDG application directories (first one wins,
+/// like `gtk-launch`).
+fn find_desktop_entry(id: &str) -> Option<DesktopEntry> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let data_home = std::env::var("XDG_DATA_HOME").ok();
+    let data_dirs = std::env::var("XDG_DATA_DIRS").ok();
+    let file = format!("{id}.desktop");
+    apps::desktop_dirs(home.as_deref(), data_home.as_deref(), data_dirs.as_deref())
+        .into_iter()
+        .find_map(|dir| std::fs::read_to_string(dir.join(&file)).ok())
+        .map(|text| apps::parse_desktop_entry(&text))
+}
+
+/// Looks up `program` (a path, or a name on `PATH`) on disk.
+fn resolve_program(program: &str) -> Option<ResolvedProgram> {
+    let path = if program.contains('/') {
+        PathBuf::from(program)
+    } else {
+        PathBuf::from(which(program)?)
+    };
+    let canonical = std::fs::canonicalize(&path).ok()?;
+    let mut magic = [0u8; 2];
+    let is_script = std::fs::File::open(&canonical)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && &magic == b"#!";
+    Some(ResolvedProgram {
+        path,
+        canonical,
+        is_script,
+    })
+}
+
+/// The processes `app` should run as, resolved the way `open_app` launches it:
+/// its desktop entry when `gtk-launch` is available, else the binary on `PATH`.
+fn expected_processes(app: &str) -> Option<Expected> {
+    let id = desktop_id(app);
+    if has("gtk-launch")
+        && let Some(entry) = find_desktop_entry(&id)
+    {
+        let (program, wrapped) = apps::exec_program(entry.exec.as_deref()?)?;
+        let resolved = (!wrapped).then(|| resolve_program(&program)).flatten();
+        return apps::expected_processes(
+            &program,
+            wrapped,
+            entry.wm_class.as_deref(),
+            resolved.as_ref(),
+        );
+    }
+    let program = which(&id).or_else(|| which(app))?;
+    let resolved = resolve_program(&program)?;
+    apps::expected_processes(&program, false, None, Some(&resolved))
+}
+
+/// Every process in `/proc` (`comm`, first `cmdline` argument, and `exe` when
+/// readable).
+fn list_processes() -> SysResult<Vec<LinuxProcess>> {
+    let dir = std::fs::read_dir("/proc").map_err(|e| format!("can't read /proc: {e}"))?;
+    let mut processes = Vec::new();
+    for entry in dir.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let base: &Path = &entry.path();
+        let Ok(comm) = std::fs::read_to_string(base.join("comm")) else {
+            continue;
+        };
+        let cmdline = std::fs::read(base.join("cmdline")).unwrap_or_default();
+        let argv0 = cmdline.split(|&b| b == 0).next().unwrap_or_default();
+        processes.push(LinuxProcess {
+            comm: comm.trim_end().to_owned(),
+            argv0: String::from_utf8_lossy(argv0).into_owned(),
+            exe: std::fs::read_link(base.join("exe")).ok(),
+        });
+    }
+    if processes.is_empty() {
+        return Err("no processes visible in /proc".to_owned());
+    }
+    Ok(processes)
 }
 
 impl SystemBackend for LinuxSystem {
@@ -257,9 +351,21 @@ impl SystemBackend for LinuxSystem {
         })
     }
 
+    fn is_app_running(&self, app: String) -> BoxFuture<'_, SysResult<bool>> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let expected = expected_processes(&app)
+                    .ok_or_else(|| format!("can't tell which process {app} runs as"))?;
+                apps::linux_app_running(&app, &expected, &list_processes()?)
+            })
+            .await
+            .map_err(|e| format!("checking running apps failed: {e}"))?
+        })
+    }
+
     fn open_app(&self, app: String) -> BoxFuture<'_, SysResult<()>> {
         Box::pin(async move {
-            let id = app.to_lowercase().replace(' ', "-");
+            let id = desktop_id(&app);
             if has("gtk-launch") && run_cmd("gtk-launch", &[&id]).await.is_ok() {
                 return Ok(());
             }
