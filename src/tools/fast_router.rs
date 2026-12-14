@@ -67,7 +67,47 @@ fn split_compound_clauses(query: &str) -> Option<Vec<&str>> {
     None
 }
 
+/// Strips politeness and wake words that don't change the command:
+/// "hey fern, can you skip this song please" -> "skip this song".
+pub fn strip_politeness(query: &str) -> &str {
+    const LEADING: [&str; 14] = [
+        "hey fern, ",
+        "hey fern ",
+        "ok fern, ",
+        "ok fern ",
+        "fern, ",
+        "fern ",
+        "can you please ",
+        "could you please ",
+        "can you ",
+        "could you ",
+        "would you ",
+        "will you ",
+        "please ",
+        "pls ",
+    ];
+    const TRAILING: [&str; 5] = [", please", " please", " pls", " for me", " thanks"];
+    let mut q = query.trim().trim_end_matches(['?', '!', '.']);
+    loop {
+        let before = q.len();
+        let lower = q.to_ascii_lowercase();
+        if let Some(p) = LEADING.iter().find(|p| lower.starts_with(*p)) {
+            q = q[p.len()..].trim_start();
+        }
+        let lower = q.to_ascii_lowercase();
+        if let Some(t) = TRAILING.iter().find(|t| lower.ends_with(*t)) {
+            q = q[..q.len() - t.len()]
+                .trim_end()
+                .trim_end_matches(['?', '!', '.', ',']);
+        }
+        if q.len() == before {
+            return q;
+        }
+    }
+}
+
 fn route_single_clause(query: &str) -> Option<FastRoute> {
+    let query = strip_politeness(query);
     let norm = query
         .trim()
         .trim_end_matches(['?', '!', '.'])
@@ -118,6 +158,11 @@ fn route_single_clause(query: &str) -> Option<FastRoute> {
         return Some(FastRoute::ToolCalls(vec![call]));
     }
 
+    // 6c. Reminders, memory, alarms, screen, "where is my X", "who was/won".
+    if let Some(call) = try_assistant_route(query.trim(), &norm) {
+        return Some(FastRoute::ToolCalls(vec![call]));
+    }
+
     // 7. Reminders list / complete / delete / simple create.
     if let Some(call) = try_reminders_route(query.trim(), &norm) {
         return Some(FastRoute::ToolCalls(vec![call]));
@@ -162,7 +207,13 @@ fn try_instant_datetime(norm: &str) -> Option<String> {
         | "whats the date"
         | "what is today's date"
         | "what is todays date"
+        | "what's the date today"
+        | "whats the date today"
+        | "what is the date today"
+        | "what's today's date"
+        | "whats todays date"
         | "today's date"
+        | "todays date"
         | "date" => Some(
             now.format("%A, %B %-d, %Y")
                 .to_string()
@@ -200,7 +251,18 @@ fn try_volume_route(norm: &str) -> Option<ToolCall> {
         | "louder"
         | "raise the volume"
         | "increase volume"
-        | "increase the volume" => {
+        | "increase the volume"
+        | "turn it up a bit"
+        | "a bit louder"
+        | "a little louder"
+        | "make it louder"
+        | "turn up the music"
+        | "turn the music up"
+        | "volume up a bit"
+        | "turn the volume up a little"
+        | "turn the volume up a bit"
+        | "turn it up a little"
+        | "crank it up" => {
             return Some(ToolCall {
                 name: "volume".to_owned(),
                 arguments: json!({ "action": "up" }),
@@ -213,7 +275,21 @@ fn try_volume_route(norm: &str) -> Option<ToolCall> {
         | "quieter"
         | "lower the volume"
         | "decrease volume"
-        | "decrease the volume" => {
+        | "decrease the volume"
+        | "turn it down a bit"
+        | "a bit quieter"
+        | "a little quieter"
+        | "make it quieter"
+        | "turn down the music"
+        | "turn the music down"
+        | "volume down a bit"
+        | "turn the volume down a little"
+        | "turn the volume down a bit"
+        | "turn it down a little"
+        | "lower it"
+        | "too loud"
+        | "it's too loud"
+        | "its too loud" => {
             return Some(ToolCall {
                 name: "volume".to_owned(),
                 arguments: json!({ "action": "down" }),
@@ -227,6 +303,22 @@ fn try_volume_route(norm: &str) -> Option<ToolCall> {
             });
         }
         _ => {}
+    }
+
+    // "bump the volume to 65", "volume at 40 please": "volume" plus a number.
+    if norm.contains("volume")
+        && let Some(level) = norm
+            .split(|c: char| !c.is_ascii_digit())
+            .rfind(|w| !w.is_empty())
+            .and_then(|n| n.parse::<u64>().ok())
+            .filter(|n| *n <= 100)
+        && !norm.contains("up")
+        && !norm.contains("down")
+    {
+        return Some(ToolCall {
+            name: "volume".to_owned(),
+            arguments: json!({ "action": "set", "level": level }),
+        });
     }
 
     for prefix in [
@@ -272,19 +364,51 @@ fn try_media_route(norm: &str) -> Option<ToolCall> {
 
     let action = match s {
         "play" | "pause" | "play pause" | "play/pause" | "pause music" | "play music"
-        | "resume music" => "play_pause",
+        | "resume music" | "resume" | "resume the music" | "resume playing" | "resume playback"
+        | "pause the music" | "pause it" | "pause this" | "stop the music" | "stop music"
+        | "stop playing" | "play the music" | "unpause" | "keep playing" | "play some music" => {
+            "play_pause"
+        }
         "next"
         | "next song"
         | "next track"
         | "skip"
         | "skip song"
         | "skip track"
-        | "skip to the next song" => "next",
-        "previous" | "previous song" | "previous track" | "prev track" | "go back a song" => {
-            "previous"
-        }
-        "what's playing" | "whats playing" | "what is playing" | "current song"
-        | "current track" => "current",
+        | "skip to the next song"
+        | "skip to the next track"
+        | "next one"
+        | "skip it"
+        | "skip this"
+        | "skip this song"
+        | "skip this track"
+        | "skip this one"
+        | "play the next song"
+        | "play next"
+        | "play next track"
+        | "play the next track"
+        | "play next song" => "next",
+        "previous"
+        | "previous song"
+        | "previous track"
+        | "prev track"
+        | "go back a song"
+        | "last song"
+        | "play the last song"
+        | "play the previous song"
+        | "back one song" => "previous",
+        "what's playing"
+        | "whats playing"
+        | "what is playing"
+        | "current song"
+        | "current track"
+        | "what song is this"
+        | "what's this song"
+        | "whats this song"
+        | "what song is playing"
+        | "who sings this"
+        | "what is this song"
+        | "name this song" => "current",
         _ => return None,
     };
 
@@ -305,12 +429,18 @@ fn try_system_state_route(norm: &str) -> Option<ToolCall> {
             name: "system_state".to_owned(),
             arguments: json!({ "action": "lock_screen" }),
         }),
-        "sleep display" | "sleep screen" | "turn off display" | "turn off screen" => {
-            Some(ToolCall {
-                name: "system_state".to_owned(),
-                arguments: json!({ "action": "sleep_display" }),
-            })
-        }
+        "sleep display"
+        | "sleep screen"
+        | "turn off display"
+        | "turn off screen"
+        | "put the display to sleep"
+        | "put my display to sleep"
+        | "put the screen to sleep"
+        | "turn off the display"
+        | "turn off the screen" => Some(ToolCall {
+            name: "system_state".to_owned(),
+            arguments: json!({ "action": "sleep_display" }),
+        }),
         _ => None,
     }
 }
@@ -318,7 +448,18 @@ fn try_system_state_route(norm: &str) -> Option<ToolCall> {
 fn try_timer_route(norm: &str) -> Option<ToolCall> {
     if matches!(
         norm,
-        "list timers" | "active timers" | "show timers" | "what timers are running" | "timers"
+        "list timers"
+            | "active timers"
+            | "show timers"
+            | "what timers are running"
+            | "timers"
+            | "how much time is left"
+            | "how much time is left on my timer"
+            | "how much time is left on the timer"
+            | "how long is left on my timer"
+            | "time left on my timer"
+            | "check my timer"
+            | "check the timer"
     ) {
         return Some(ToolCall {
             name: "timer".to_owned(),
@@ -367,7 +508,30 @@ fn try_timer_route(norm: &str) -> Option<ToolCall> {
         }
     }
 
+    if matches!(
+        norm,
+        "cancel my timer"
+            | "cancel the timer"
+            | "cancel timer"
+            | "stop my timer"
+            | "stop the timer"
+            | "stop timer"
+            | "kill the timer"
+    ) {
+        return Some(ToolCall {
+            name: "timer".to_owned(),
+            arguments: json!({ "action": "cancel" }),
+        });
+    }
+
     for prefix in [
+        "i want a timer of ",
+        "i want a timer for ",
+        "i need a timer for ",
+        "a timer of ",
+        "a timer for ",
+        "timer of ",
+        "timer ",
         "set a timer for ",
         "set timer for ",
         "start a timer for ",
@@ -449,14 +613,23 @@ fn parse_timer_duration_and_label(input: &str) -> Option<(u64, String)> {
         let Some(n) = parse_number_word(tokens[i]) else {
             break;
         };
-        let mult = match tokens[i + 1].trim_end_matches([',', '.']) {
+        // "seven and a half minutes" -> 7.5 minutes.
+        let (half, unit_at) = if tokens.get(i + 1..i + 4) == Some(&["and", "a", "half"][..]) {
+            (true, i + 4)
+        } else {
+            (false, i + 1)
+        };
+        let Some(unit) = tokens.get(unit_at) else {
+            break;
+        };
+        let mult = match unit.trim_end_matches([',', '.']) {
             "s" | "sec" | "secs" | "second" | "seconds" => 1,
             "m" | "min" | "mins" | "minute" | "minutes" => 60,
             "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
             _ => break,
         };
-        total_secs += n * mult;
-        i += 2;
+        total_secs += n * mult + if half { mult / 2 } else { 0 };
+        i = unit_at + 1;
         if tokens.get(i).copied() == Some("and") {
             i += 1;
         }
@@ -514,6 +687,13 @@ fn try_weather_route(original: &str, norm: &str) -> Option<ToolCall> {
             | "whats the forecast"
             | "is it going to rain"
             | "will it rain"
+            | "how hot is it"
+            | "how cold is it"
+            | "how warm is it"
+            | "what's the temperature"
+            | "whats the temperature"
+            | "what is the temperature"
+            | "temperature"
     ) {
         return Some(weather(""));
     }
@@ -532,11 +712,22 @@ fn try_weather_route(original: &str, norm: &str) -> Option<ToolCall> {
         "will i need",
         "how cold",
     ];
-    if ASKS.iter().any(|a| norm.starts_with(a))
-        && CONDITIONS
-            .iter()
-            .any(|c| norm.split_whitespace().any(|w| w.starts_with(c)))
-    {
+    let mentions_condition = CONDITIONS
+        .iter()
+        .any(|c| norm.split_whitespace().any(|w| w.starts_with(c)));
+    // "is there any rain coming in portland" -> weather for Portland.
+    if mentions_condition && let Some(idx) = norm.rfind(" in ") {
+        let place = original.trim().trim_end_matches(['?', '!', '.'])[idx + 4..]
+            .trim()
+            .trim_end_matches(" today")
+            .trim_end_matches(" tomorrow")
+            .trim_end_matches(" this week")
+            .trim();
+        if !place.is_empty() && place.split(' ').count() <= 3 {
+            return Some(weather(place));
+        }
+    }
+    if ASKS.iter().any(|a| norm.starts_with(a)) && mentions_condition {
         return Some(weather(""));
     }
 
@@ -808,6 +999,225 @@ fn try_notes_route(original: &str, norm: &str) -> Option<ToolCall> {
     None
 }
 
+/// Reminders, memory, alarms, screen reading, "where is my X", and "who
+/// was/won" lookups that Needle tends to miss.
+fn try_assistant_route(original: &str, norm: &str) -> Option<ToolCall> {
+    let call = |name: &str, arguments: serde_json::Value| {
+        Some(ToolCall {
+            name: name.to_owned(),
+            arguments,
+        })
+    };
+    // Lowercasing is ASCII-only, so byte offsets match the original string.
+    let original = original.trim().trim_end_matches(['?', '!', '.']);
+    let rest = |prefix: &str| {
+        (norm.starts_with(prefix) && original.len() > prefix.len())
+            .then(|| original[prefix.len()..].trim())
+            .filter(|r| !r.is_empty())
+    };
+
+    // Alarms become timed reminders (with a notification).
+    for prefix in [
+        "set an alarm for ",
+        "set alarm for ",
+        "set an alarm at ",
+        "wake me up at ",
+        "wake me at ",
+    ] {
+        if let Some(when) = rest(prefix)
+            && parse_datetime_input(when).is_ok()
+        {
+            return call(
+                "reminders",
+                json!({ "action": "create", "title": "Alarm", "due": when }),
+            );
+        }
+    }
+
+    // Memory.
+    for prefix in [
+        "remember that ",
+        "remember my ",
+        "don't forget that ",
+        "store that ",
+        "save that ",
+        "note that my ",
+    ] {
+        if let Some(fact) = rest(prefix) {
+            let fact = fact.trim_start_matches("my ");
+            let (key, value) = match fact.split_once(" is ").or_else(|| fact.split_once(" are ")) {
+                Some((k, v)) => (k.trim().to_owned(), v.trim().to_owned()),
+                None => (
+                    fact.split_whitespace()
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    fact.to_owned(),
+                ),
+            };
+            let key = key.to_lowercase().replace(' ', "_");
+            return call(
+                "memory",
+                json!({ "action": "save", "key": key, "value": value }),
+            );
+        }
+    }
+    if matches!(
+        norm,
+        "what do you know about me"
+            | "what do you remember"
+            | "what do you remember about me"
+            | "list my memories"
+            | "show my memories"
+    ) {
+        return call("memory", json!({ "action": "list" }));
+    }
+    for prefix in [
+        "forget my ",
+        "forget that ",
+        "forget about my ",
+        "forget about ",
+    ] {
+        if let Some(key) = rest(prefix) {
+            return call(
+                "memory",
+                json!({ "action": "delete", "key": key.to_lowercase() }),
+            );
+        }
+    }
+
+    // Reminders.
+    if matches!(
+        norm,
+        "what reminders do i have"
+            | "do i have any reminders"
+            | "any reminders"
+            | "my to do list"
+            | "my todo list"
+            | "my to-do list"
+            | "what's on my to do list"
+            | "whats on my to do list"
+            | "what's on my todo list"
+            | "whats on my todo list"
+            | "what's on my to-do list"
+            | "what's on my list"
+            | "whats on my list"
+            | "what do i need to do"
+            | "what do i have to do"
+    ) {
+        return call("reminders", json!({ "action": "list" }));
+    }
+    for suffix in [
+        " to my reminders",
+        " to reminders",
+        " to my to do list",
+        " to my todo list",
+        " to my to-do list",
+        " to my list",
+    ] {
+        if let Some(inner) = norm
+            .strip_prefix("add ")
+            .and_then(|r| r.strip_suffix(suffix))
+        {
+            let title = original[4..4 + inner.len()].trim();
+            if !title.is_empty() {
+                return call("reminders", json!({ "action": "create", "title": title }));
+            }
+        }
+    }
+    if let Some(body) = rest("mark ") {
+        let lower = body.to_ascii_lowercase();
+        for sfx in [
+            " as done",
+            " as complete",
+            " as completed",
+            " done",
+            " complete",
+        ] {
+            if lower.ends_with(sfx) {
+                let title = body[..body.len() - sfx.len()].trim();
+                if !title.is_empty() {
+                    return call("reminders", json!({ "action": "complete", "title": title }));
+                }
+            }
+        }
+    }
+    for prefix in [
+        "delete the reminder about ",
+        "delete the reminder to ",
+        "remove the reminder about ",
+        "remove the reminder to ",
+        "cancel the reminder about ",
+    ] {
+        if let Some(title) = rest(prefix) {
+            return call("reminders", json!({ "action": "delete", "title": title }));
+        }
+    }
+
+    // Screen reading.
+    if [
+        "on my screen",
+        "on the screen",
+        "on my display",
+        "on the display",
+    ]
+    .iter()
+    .any(|p| norm.contains(p))
+        || norm == "read my screen"
+    {
+        return call("screen_ocr", json!({}));
+    }
+
+    // Git status for the working directory.
+    if matches!(
+        norm,
+        "git status"
+            | "what branch am i on"
+            | "which branch am i on"
+            | "what branch is this"
+            | "current branch"
+            | "repo status"
+            | "any uncommitted changes"
+    ) {
+        return call("git_status", json!({}));
+    }
+
+    // "search my files for taxes" / "where is my resume" / "find my lease pdf".
+    for prefix in [
+        "search my files for ",
+        "search files for ",
+        "look in my files for ",
+    ] {
+        if let Some(query) = rest(prefix) {
+            return call("file_search", json!({ "query": query }));
+        }
+    }
+    for prefix in ["where is my ", "where's my ", "wheres my ", "find my "] {
+        if let Some(query) = rest(prefix) {
+            return call("file_search", json!({ "query": query }));
+        }
+    }
+
+    // "who was ada lovelace" -> Wikipedia; "who won the world series" -> web.
+    for prefix in ["who was ", "who were ", "who is "] {
+        if let Some(topic) = rest(prefix)
+            && topic.split_whitespace().count() >= 2
+            && !matches!(
+                topic.to_ascii_lowercase().as_str(),
+                "this song" | "singing this"
+            )
+        {
+            return call("wikipedia", json!({ "topic": topic }));
+        }
+    }
+    for prefix in ["who won ", "who's winning ", "who is winning "] {
+        if rest(prefix).is_some() {
+            return call("web_search", json!({ "query": original }));
+        }
+    }
+    None
+}
+
 fn try_reminders_route(original: &str, norm: &str) -> Option<ToolCall> {
     if matches!(
         norm,
@@ -1034,7 +1444,7 @@ fn try_app_control_route(original: &str, norm: &str) -> Option<ToolCall> {
         }
     }
 
-    for prefix in ["quit ", "close app "] {
+    for prefix in ["quit ", "close app ", "close ", "kill "] {
         if lower_orig.starts_with(prefix) {
             let app = original[prefix.len()..].trim().trim_end_matches(['.', '!']);
             if !app.is_empty() && app.split_whitespace().count() <= 3 {
@@ -1146,6 +1556,7 @@ fn try_lookup_route(original: &str, norm: &str) -> Option<ToolCall> {
         "search online for ",
         "search web for ",
         "web search ",
+        "look into ",
         "google ",
         "search for ",
         "look up ",
@@ -1205,6 +1616,8 @@ fn try_calculator_route(original: &str, norm: &str) -> Option<ToolCall> {
         "what is ",
         "how much is ",
         "how many ",
+        "how much is ",
+        "calculate ",
         "convert ",
     ] {
         if lower.starts_with(prefix) {
@@ -1212,11 +1625,13 @@ fn try_calculator_route(original: &str, norm: &str) -> Option<ToolCall> {
             break;
         }
     }
+    let worded = math_words(expr);
+    let expr = worded.as_str();
     let lower = expr.to_ascii_lowercase();
     let has_digit = lower.bytes().any(|b| b.is_ascii_digit());
     let has_op = lower
         .bytes()
-        .any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'^' | b'%'))
+        .any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'^' | b'%' | b'('))
         || [" in ", " to ", " of ", " as "]
             .iter()
             .any(|w| lower.contains(w));
@@ -1228,6 +1643,58 @@ fn try_calculator_route(original: &str, norm: &str) -> Option<ToolCall> {
     }
 
     None
+}
+
+/// Rewrites spoken math into calculator syntax: "12 times 37" -> "12 * 37",
+/// "square root of 144" -> "sqrt(144)", "ounces in a pound" -> "1 pound in ounces".
+fn math_words(expr: &str) -> String {
+    let mut e = format!(" {} ", expr.trim().to_ascii_lowercase());
+    for (from, to) in [
+        (" multiplied by ", " * "),
+        (" times ", " * "),
+        (" divided by ", " / "),
+        (" plus ", " + "),
+        (" minus ", " - "),
+        (" to the power of ", " ^ "),
+        (" squared ", " ^ 2 "),
+        (" cubed ", " ^ 3 "),
+    ] {
+        e = e.replace(from, to);
+    }
+    let mut e = e.trim().to_owned();
+    // "pound" means weight unless the question is about money.
+    let money = [
+        "$", "£", "€", "dollar", "euro", "usd", "gbp", "eur", "sterling", "currency",
+    ]
+    .iter()
+    .any(|m| e.contains(m));
+    if !money {
+        e = e
+            .split(' ')
+            .map(|w| match w {
+                "pound" | "pounds" => "lb",
+                w => w,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    if let Some(rest) = e
+        .strip_prefix("the square root of ")
+        .or_else(|| e.strip_prefix("square root of "))
+        .or_else(|| e.strip_prefix("sqrt of "))
+    {
+        e = format!("sqrt({})", rest.trim());
+    }
+    // "ounces in a pound" / "ounces are in a pound" (after "how many" is stripped).
+    for sep in [" are in a ", " in a ", " are in an ", " in an ", " in one "] {
+        if let Some((unit, of)) = e.split_once(sep)
+            && !unit.chars().any(|c| c.is_ascii_digit())
+        {
+            e = format!("1 {} in {}", of.trim(), unit.trim());
+            break;
+        }
+    }
+    e
 }
 
 /// Whether the calculator engine can evaluate `expr` (cheap: microseconds).
