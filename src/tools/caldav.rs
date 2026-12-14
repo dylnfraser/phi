@@ -547,6 +547,18 @@ fn retime_property(prop: &IcalProperty, local: NaiveDateTime) -> Result<IcalProp
 /// (local time), keeping its duration and every other property. All-day events
 /// stay all-day and move to `new_start`'s date. A `DURATION` is left as is.
 pub fn move_vevent(ical: &str, uid: &str, new_start: NaiveDateTime) -> Result<String, String> {
+    move_vevent_to(ical, uid, new_start, None)
+}
+
+/// Like [`move_vevent`], but with `new_end` the event ends then instead of
+/// keeping its length ("7 to 10 pm"). Ignored for all-day events and events
+/// without a DTEND.
+pub fn move_vevent_to(
+    ical: &str,
+    uid: &str,
+    new_start: NaiveDateTime,
+    new_end: Option<NaiveDateTime>,
+) -> Result<String, String> {
     ensure_single_event(ical, uid)?;
     let mut lines = unfold_lines(ical);
     let (top, _) = locate_vevent(&lines, uid).ok_or("that event no longer exists")?;
@@ -574,10 +586,14 @@ pub fn move_vevent(ical: &str, uid: &str, new_start: NaiveDateTime) -> Result<St
         let old_end = parse_ical_datetime(&end_prop)
             .ok_or("can't read that event's end time")?
             .naive_local();
-        let new_end = old_end
-            .checked_add_signed(delta)
-            .ok_or("that time is out of range")?;
-        lines[end_idx] = format_property(&retime_property(&end_prop, new_end)?);
+        let shifted = match new_end.filter(|_| !is_date_value(&end_prop)) {
+            Some(end) if end > new_start => end,
+            Some(_) => return Err("the new end has to be after the new start".to_owned()),
+            None => old_end
+                .checked_add_signed(delta)
+                .ok_or("that time is out of range")?,
+        };
+        lines[end_idx] = format_property(&retime_property(&end_prop, shifted)?);
     }
     Ok(join_lines(&lines))
 }
@@ -1102,6 +1118,10 @@ impl CalDavCalendarTool {
                             "type": "string",
                             "description": "New start date/time for 'move' ('7pm', 'friday at 10am'); a time alone keeps the event's day. Use this or shift_minutes"
                         },
+                        "new_end": {
+                            "type": "string",
+                            "description": "Optional new end time for 'move' ('10pm'), changing the length"
+                        },
                         "shift_minutes": {
                             "type": "integer",
                             "description": "For 'move' instead of new_start: minutes to shift the event by (positive = later, negative = earlier), e.g. 30 or -60"
@@ -1374,6 +1394,7 @@ impl Tool for CalDavCalendarTool {
         let location = str_arg(&args, "location");
         let notes = str_arg(&args, "notes");
         let new_start = str_arg(&args, "new_start");
+        let new_end = str_arg(&args, "new_end");
         let shift_minutes = int_arg(&args, "shift_minutes");
         let new_title = str_arg(&args, "new_title");
         // Undo and check calls address events by UID (not part of the public schema).
@@ -1420,15 +1441,31 @@ impl Tool for CalDavCalendarTool {
                         .start()
                         .ok_or("that event has no start time")?
                         .naive_local();
-                    let to = match (new_start.as_deref(), shift_minutes) {
+                    let old_end = stored
+                        .event
+                        .get("DTEND")
+                        .and_then(parse_ical_datetime)
+                        .map(|e| e.naive_local());
+                    let (to, end) = match (new_start.as_deref(), new_end.as_deref(), shift_minutes)
+                    {
+                        // "7 to 10 pm": both ends, on the event's day.
+                        (Some(raw), Some(end_raw), _) => {
+                            let (s, e) = crate::tools::fast_router::resolve_time_range(
+                                raw, end_raw, old_start,
+                            )?;
+                            (s, Some(e))
+                        }
                         // "7" means 7 on the event's own day (PM for an evening event).
-                        (Some(raw), _) => resolve_time_near(raw, old_start)?,
-                        (None, Some(minutes)) => chrono::Duration::try_minutes(minutes)
-                            .and_then(|d| old_start.checked_add_signed(d))
-                            .ok_or("that's too far to move it")?,
-                        (None, None) => old_start,
+                        (Some(raw), None, _) => (resolve_time_near(raw, old_start)?, None),
+                        (None, _, Some(minutes)) => (
+                            chrono::Duration::try_minutes(minutes)
+                                .and_then(|d| old_start.checked_add_signed(d))
+                                .ok_or("that's too far to move it")?,
+                            None,
+                        ),
+                        (None, _, None) => (old_start, None),
                     };
-                    let body = move_vevent(&stored.data, &uid, to)?;
+                    let body = move_vevent_to(&stored.data, &uid, to, end)?;
                     self.client
                         .update(&stored.url, body, stored.etag.as_deref())
                         .await?;
@@ -1440,7 +1477,14 @@ impl Tool for CalDavCalendarTool {
                             event_span(&stored.event).unwrap_or_default()
                         ),
                         "calendar",
-                        json!({ "action": "move", "id": uid, "new_start": exact_time(old_start) }),
+                        {
+                            let mut undo =
+                                json!({ "action": "move", "id": uid, "new_start": exact_time(old_start) });
+                            if let Some(e) = old_end.filter(|_| end.is_some()) {
+                                undo["new_end"] = json!(exact_time(e));
+                            }
+                            undo
+                        },
                     );
                     Ok(self.wrap(format!("moved {}", describe_event(&saved))))
                 }

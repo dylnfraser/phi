@@ -6,8 +6,9 @@ use fern::{
     tools::caldav::{
         CalDavCalendarTool, CalDavConfig, CalDavRemindersTool, build_vevent, build_vtodo,
         escape_text, format_event_list, mark_todo_completed, match_events, move_vevent,
-        parse_ical_components, parse_ical_datetime, parse_multistatus, parse_property,
-        resolve_href, retitle_vevent, single_event, unescape_text, unfold_lines, xml_unescape,
+        move_vevent_to, parse_ical_components, parse_ical_datetime, parse_multistatus,
+        parse_property, resolve_href, retitle_vevent, single_event, unescape_text, unfold_lines,
+        xml_unescape,
     },
 };
 use serde_json::json;
@@ -605,4 +606,26 @@ END:VCALENDAR\r\n";
         single_event(Vec::<u8>::new(), "gym", None, |n| n.to_string()).unwrap_err(),
         "no calendar event matching 'gym'"
     );
+}
+
+#[test]
+fn moves_with_a_new_end_change_the_length() {
+    let utc_start = Utc.with_ymd_and_hms(2026, 12, 15, 18, 0, 0).unwrap();
+    let old_local = utc_start.with_timezone(&Local).naive_local();
+    // "7 to 10": an hour later, three hours long.
+    let new_start = old_local + chrono::Duration::hours(1);
+    let new_end = new_start + chrono::Duration::hours(3);
+    let moved = move_vevent_to(EDITABLE, "utc-1", new_start, Some(new_end)).unwrap();
+    let events = parse_ical_components(&moved, "VEVENT");
+    let piano = event(&events, "utc-1");
+    let start = piano.start().unwrap().naive_local();
+    let end = piano
+        .get("DTEND")
+        .and_then(parse_ical_datetime)
+        .unwrap()
+        .naive_local();
+    assert_eq!(start, new_start);
+    assert_eq!(end, new_end);
+    // An end before the start is refused.
+    assert!(move_vevent_to(EDITABLE, "utc-1", new_start, Some(old_local)).is_err());
 }
