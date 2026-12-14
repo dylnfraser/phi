@@ -2979,12 +2979,20 @@ impl Tool for ItemCalendar {
                 );
                 Ok(ToolOutput::Direct(format!("added '{title}' on Work")))
             }
-            "move" => match events
-                .iter_mut()
-                .find(|e| Some(e.0.as_str()) == args["id"].as_str())
-            {
+            "move" => match events.iter_mut().find(|e| {
+                Some(e.0.as_str()) == args["id"].as_str()
+                    || args["title"].as_str().is_some_and(|t| e.1.contains(t))
+            }) {
                 Some(e) => {
-                    e.2 = args["new_start"].as_str().unwrap_or("").to_owned();
+                    e.2 = match (args["new_start"].as_str(), args["new_end"].as_str()) {
+                        (Some(s), Some(end)) => format!("{s}-{end}"),
+                        (Some(s), None) => s.to_owned(),
+                        _ => format!(
+                            "{} {:+} min",
+                            e.2,
+                            args["shift_minutes"].as_i64().unwrap_or(0)
+                        ),
+                    };
                     self.undo.set(
                         "moved back",
                         "calendar",
@@ -2994,6 +3002,36 @@ impl Tool for ItemCalendar {
                 }
                 None => Err("that event no longer exists".to_owned()),
             },
+            "rename" => match events.iter_mut().find(|e| {
+                Some(e.0.as_str()) == args["id"].as_str()
+                    || args["title"].as_str().is_some_and(|t| e.1.contains(t))
+            }) {
+                Some(e) => {
+                    let old = std::mem::replace(
+                        &mut e.1,
+                        args["new_title"].as_str().unwrap_or("").to_owned(),
+                    );
+                    self.undo.set(
+                        format!("renamed '{}' back to '{old}'", e.1),
+                        "calendar",
+                        json!({ "action": "rename", "id": e.0, "new_title": old }),
+                    );
+                    Ok(ToolOutput::Direct(format!(
+                        "renamed '{old}' to '{}' on Work",
+                        e.1
+                    )))
+                }
+                None => Err("that event no longer exists".to_owned()),
+            },
+            "check" => Ok(ToolOutput::Direct(
+                match events
+                    .iter()
+                    .find(|e| Some(e.0.as_str()) == args["id"].as_str())
+                {
+                    Some(e) => format!("'{}' is on Work, {}", e.1, e.2),
+                    None => "that event no longer exists in your calendar".to_owned(),
+                },
+            )),
             "delete" => match events
                 .iter()
                 .position(|e| Some(e.0.as_str()) == args["id"].as_str())
@@ -3266,4 +3304,395 @@ async fn a_separate_tool_server_picks_tools_while_the_main_one_prereads() {
     }
     let counts = picker.tool_message_counts.lock().unwrap().clone();
     assert!(counts.iter().all(|&n| n <= 8), "{counts:?}");
+}
+
+/// A model with the stand-in calendar, phrasing instant answers through the
+/// LLM (so verbatim replies prove no LLM call was made).
+fn item_model() -> (Arc<MockBackend>, Model, Arc<ItemCalendar>) {
+    let backend = Arc::new(MockBackend::new("llm reply"));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    )
+    .with_conversational_replies(true);
+    let calendar = Arc::new(ItemCalendar::new());
+    model.register_tool_arc(Arc::clone(&calendar) as Arc<dyn Tool>);
+    (backend, model, calendar)
+}
+
+const ADD_PIANO: &str = "add piano practice at 6 pm tomorrow to my work calendar";
+
+#[tokio::test]
+async fn disputing_a_change_looks_the_item_up_again() {
+    let (backend, mut model, calendar) = item_model();
+    model.prompt(ADD_PIANO).await.unwrap();
+    let reply = model.prompt("i don't see it").await.unwrap();
+    assert_eq!(reply, "'piano practice' is on Work, 6 pm tomorrow");
+    let calls = calendar.calls.lock().unwrap().clone();
+    assert_eq!(calls[1], json!({ "action": "check", "id": "e1" }));
+    // A lookup isn't a change: nothing new to undo, and no LLM call.
+    assert_eq!(model.undo_history().len(), 1);
+    assert!(backend.captured_calls().is_empty());
+
+    // Gone from the store (deleted elsewhere): said plainly.
+    calendar.events.lock().unwrap().clear();
+    let reply = model.prompt("it's not there").await.unwrap();
+    assert_eq!(reply, "that event no longer exists in your calendar");
+    assert!(backend.captured_calls().is_empty());
+
+    use fern::tools::needle::{is_read_only_call, result_ttl};
+    let check = ToolCall {
+        name: "calendar".to_owned(),
+        arguments: json!({ "action": "check", "id": "e1" }),
+    };
+    assert!(is_read_only_call(&check));
+    assert!(result_ttl(&check).is_none(), "re-checks are never cached");
+    let check = ToolCall {
+        name: "reminders".to_owned(),
+        arguments: json!({ "action": "check", "id": "r1" }),
+    };
+    assert!(is_read_only_call(&check));
+}
+
+#[tokio::test]
+async fn rename_by_it_and_by_title_with_undo() {
+    let (backend, mut model, calendar) = item_model();
+    model.prompt(ADD_PIANO).await.unwrap();
+    let reply = model.prompt("rename it to Piano Lesson").await.unwrap();
+    assert_eq!(reply, "renamed 'piano practice' to 'Piano Lesson' on Work");
+    assert_eq!(
+        calendar.calls.lock().unwrap()[1],
+        json!({ "action": "rename", "id": "e1", "new_title": "Piano Lesson" })
+    );
+    let reply = model.prompt("undo").await.unwrap();
+    assert_eq!(
+        reply,
+        "undone: renamed 'Piano Lesson' back to 'piano practice'"
+    );
+    assert_eq!(calendar.events.lock().unwrap()[0].1, "piano practice");
+    assert!(backend.captured_calls().is_empty());
+
+    // By title, through the instant router.
+    let reply = model
+        .prompt("rename piano practice to piano recital")
+        .await
+        .unwrap();
+    assert_eq!(reply, "renamed 'piano practice' to 'piano recital' on Work");
+
+    use fern::model::engine::rename_follow_up;
+    for (q, want) in [
+        ("call it piano lesson", Some("piano lesson")),
+        (
+            "actually, change the name to Piano Lesson",
+            Some("Piano Lesson"),
+        ),
+        (
+            "can you rename that to \"band practice\"?",
+            Some("band practice"),
+        ),
+        ("change its title to gym instead", Some("gym")),
+        ("call it a day", None),
+        ("rename it", None),
+        ("move it to 7", None),
+    ] {
+        assert_eq!(rename_follow_up(q).as_deref(), want, "{q}");
+    }
+
+    let route = |q: &str| match try_fast_route(q) {
+        Some(FastRoute::ToolCalls(c)) => Some((c[0].name.clone(), c[0].arguments.clone())),
+        _ => None,
+    };
+    assert_eq!(
+        route("rename dentist to Orthodontist").unwrap(),
+        (
+            "calendar".to_owned(),
+            json!({ "action": "rename", "title": "dentist", "new_title": "Orthodontist" })
+        )
+    );
+    assert_eq!(
+        route("rename my 3pm meeting to standup").unwrap().1,
+        json!({ "action": "rename", "start": "3pm", "new_title": "standup" })
+    );
+    assert_eq!(
+        route("rename the call mom reminder to call dad").unwrap(),
+        (
+            "reminders".to_owned(),
+            json!({ "action": "rename", "title": "call mom", "new_title": "call dad" })
+        )
+    );
+    assert!(route("rename my notes file to taxes").is_none());
+    assert!(route("rename it to taxes").is_none());
+    assert!(route("rename trip to paris to vacation").is_none());
+}
+
+#[tokio::test]
+async fn relative_moves_by_it_and_by_title() {
+    let (backend, mut model, calendar) = item_model();
+    model.prompt(ADD_PIANO).await.unwrap();
+    model.prompt("push it back an hour").await.unwrap();
+    model.prompt("make it 30 minutes earlier").await.unwrap();
+    model.prompt("delay it by 15 minutes").await.unwrap();
+    let calls = calendar.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls[1],
+        json!({ "action": "move", "id": "e1", "shift_minutes": 60 })
+    );
+    assert_eq!(
+        calls[2],
+        json!({ "action": "move", "id": "e1", "shift_minutes": -30 })
+    );
+    assert_eq!(
+        calls[3],
+        json!({ "action": "move", "id": "e1", "shift_minutes": 15 })
+    );
+    assert!(backend.captured_calls().is_empty());
+    // No amount: no guess (and "15 minutes" alone isn't a start time).
+    model.prompt("push it back").await.unwrap();
+    model.prompt("push it 15 minutes").await.unwrap();
+    assert_eq!(calendar.calls.lock().unwrap().len(), 4);
+
+    let route = |q: &str| match try_fast_route(q) {
+        Some(FastRoute::ToolCalls(c)) => Some(c[0].arguments.clone()),
+        _ => None,
+    };
+    assert_eq!(
+        route("push the dentist back 15 minutes").unwrap(),
+        json!({ "action": "move", "title": "dentist", "shift_minutes": 15 })
+    );
+    assert_eq!(
+        route("move my 3pm meeting an hour earlier").unwrap(),
+        json!({ "action": "move", "start": "3pm", "shift_minutes": -60 })
+    );
+    assert_eq!(
+        route("move piano practice 30 minutes later").unwrap(),
+        json!({ "action": "move", "title": "piano practice", "shift_minutes": 30 })
+    );
+    assert_eq!(
+        route("postpone standup by half an hour").unwrap(),
+        json!({ "action": "move", "title": "standup", "shift_minutes": 30 })
+    );
+    assert!(route("push the dentist back").is_none());
+    assert!(route("push it back an hour").is_none());
+    assert_eq!(
+        route("move piano practice to 7pm").unwrap()["new_start"],
+        "7pm"
+    );
+
+    use fern::tools::fast_router::shift_minutes_in;
+    assert_eq!(shift_minutes_in("back an hour"), Some(60));
+    assert_eq!(shift_minutes_in("an hour and a half later"), Some(90));
+    assert_eq!(shift_minutes_in("up by 20 minutes"), Some(-20));
+    assert_eq!(shift_minutes_in("back"), None);
+    assert_eq!(shift_minutes_in("15 minutes"), None);
+    assert_eq!(shift_minutes_in("back 15 minutes earlier"), None);
+}
+
+#[tokio::test]
+async fn time_ranges_set_the_start_and_end() {
+    let (backend, mut model, calendar) = item_model();
+    model.prompt(ADD_PIANO).await.unwrap();
+    for q in [
+        "change it to 7:30to8",
+        "change to 7-10",
+        "change it to 7 to 10 pm i mean",
+        "7-10 pm",
+        "change it to 8",
+        "8pm",
+    ] {
+        model.prompt(q).await.unwrap();
+    }
+    let calls = calendar.calls.lock().unwrap().clone();
+    let moves: Vec<Value> = calls[1..].to_vec();
+    assert_eq!(
+        moves,
+        vec![
+            json!({ "action": "move", "id": "e1", "new_start": "7:30", "new_end": "8" }),
+            json!({ "action": "move", "id": "e1", "new_start": "7", "new_end": "10" }),
+            json!({ "action": "move", "id": "e1", "new_start": "7", "new_end": "10 pm" }),
+            json!({ "action": "move", "id": "e1", "new_start": "7", "new_end": "10 pm" }),
+            json!({ "action": "move", "id": "e1", "new_start": "8" }),
+            json!({ "action": "move", "id": "e1", "new_start": "8pm" }),
+        ]
+    );
+    assert!(backend.captured_calls().is_empty());
+
+    // Times are never math.
+    for q in ["7-10 pm", "7 to 10", "8pm"] {
+        assert!(
+            !matches!(try_fast_route(q), Some(FastRoute::ToolCalls(c)) if c[0].name == "calculator"),
+            "{q}"
+        );
+    }
+    assert!(
+        matches!(try_fast_route("12 * 3"), Some(FastRoute::ToolCalls(c)) if c[0].name == "calculator")
+    );
+
+    use fern::tools::fast_router::{resolve_time_range, time_range_in};
+    let pair = |a: &str, b: &str| Some((a.to_owned(), b.to_owned()));
+    assert_eq!(time_range_in("7-10"), pair("7", "10"));
+    assert_eq!(time_range_in("7 to 10 pm"), pair("7", "10 pm"));
+    assert_eq!(time_range_in("7:30to8"), pair("7:30", "8"));
+    assert_eq!(time_range_in("7:30-8pm"), pair("7:30", "8pm"));
+    assert_eq!(time_range_in("from 7 to 10"), pair("7", "10"));
+    assert_eq!(time_range_in("between 7 and 10"), pair("7", "10"));
+    assert_eq!(time_range_in("friday"), None);
+    assert_eq!(time_range_in("5 miles to km"), None);
+
+    let six_pm = chrono::NaiveDate::from_ymd_opt(2026, 12, 15)
+        .unwrap()
+        .and_hms_opt(18, 0, 0)
+        .unwrap();
+    let range = |a: &str, b: &str| {
+        let (s, e) = resolve_time_range(a, b, six_pm).unwrap();
+        format!("{}-{}", s.format("%H:%M"), e.format("%H:%M"))
+    };
+    assert_eq!(range("7", "10"), "19:00-22:00");
+    assert_eq!(range("7", "10 pm"), "19:00-22:00");
+    assert_eq!(range("7:30", "8"), "19:30-20:00");
+    assert_eq!(range("7:30", "8pm"), "19:30-20:00");
+    assert_eq!(range("11", "1"), "11:00-13:00");
+    assert_eq!(range("11", "1pm"), "11:00-13:00");
+    assert_eq!(range("9am", "5pm"), "09:00-17:00");
+    assert_eq!(range("2026-12-15 18:00", "2026-12-15 19:00"), "18:00-19:00");
+    assert!(
+        resolve_time_range("8pm", "7pm", six_pm).is_ok(),
+        "ends the next day"
+    );
+}
+
+#[test]
+fn new_calendar_params_are_validated() {
+    use fern::tools::needle::validate_call;
+    let cal = |args: Value| ToolCall {
+        name: "calendar".to_owned(),
+        arguments: args,
+    };
+    let rem = |args: Value| ToolCall {
+        name: "reminders".to_owned(),
+        arguments: args,
+    };
+    let q = "rename the piano practice event to piano lesson";
+    assert_eq!(
+        validate_call(
+            &cal(
+                json!({ "action": "rename", "title": "piano practice", "new_title": "piano lesson" })
+            ),
+            q
+        ),
+        Some(true)
+    );
+    assert_eq!(
+        validate_call(
+            &cal(json!({ "action": "rename", "title": "piano practice", "new_title": "violin" })),
+            q
+        ),
+        Some(false),
+        "an invented title"
+    );
+    assert_eq!(
+        validate_call(
+            &cal(json!({ "action": "rename", "new_title": "piano lesson" })),
+            q
+        ),
+        Some(false),
+        "no target"
+    );
+    assert_eq!(
+        validate_call(
+            &cal(json!({ "action": "rename", "id": "e1", "new_title": "piano lesson" })),
+            q
+        ),
+        Some(true)
+    );
+    let q = "push the dentist appointment back 15 minutes";
+    assert_eq!(
+        validate_call(
+            &cal(json!({ "action": "move", "title": "dentist", "shift_minutes": 15 })),
+            q
+        ),
+        Some(true)
+    );
+    assert_eq!(
+        validate_call(
+            &cal(json!({ "action": "move", "title": "dentist", "shift_minutes": 0 })),
+            q
+        ),
+        Some(false)
+    );
+    assert_eq!(
+        validate_call(
+            &cal(json!({ "action": "move", "title": "dentist", "shift_minutes": 30 })),
+            "push the dentist appointment back"
+        ),
+        Some(false),
+        "no amount said"
+    );
+    assert_eq!(
+        validate_call(
+            &cal(
+                json!({ "action": "move", "title": "dentist", "new_start": "7", "new_end": "10 pm" })
+            ),
+            q
+        ),
+        Some(true)
+    );
+    assert_eq!(
+        validate_call(
+            &cal(
+                json!({ "action": "move", "title": "dentist", "new_start": "7", "new_end": "whenever" })
+            ),
+            q
+        ),
+        Some(false)
+    );
+    assert_eq!(
+        validate_call(
+            &cal(json!({ "action": "check", "id": "e1" })),
+            "is my event on the calendar"
+        ),
+        Some(false),
+        "check is internal"
+    );
+    let q = "push the call mom reminder back an hour";
+    assert_eq!(
+        validate_call(
+            &rem(json!({ "action": "reschedule", "title": "call mom", "shift_minutes": 60 })),
+            q
+        ),
+        Some(true)
+    );
+    assert_eq!(
+        validate_call(
+            &rem(json!({ "action": "rename", "title": "call mom", "new_title": "call dad" })),
+            "rename the call mom reminder to call dad"
+        ),
+        Some(true)
+    );
+}
+
+#[tokio::test]
+async fn add_it_back_restores_a_deleted_event() {
+    let (_backend, mut model, calendar) = item_model();
+    model.prompt(ADD_PIANO).await.unwrap();
+    model.prompt("remove it").await.unwrap();
+    assert!(calendar.events.lock().unwrap().is_empty());
+    let reply = model.prompt("add it back").await.unwrap();
+    assert_eq!(reply, "undone: restored");
+    assert_eq!(calendar.events.lock().unwrap()[0].1, "piano practice");
+
+    use fern::model::engine::is_undo_request;
+    for q in [
+        "add it back",
+        "bring it back",
+        "restore it",
+        "re-add it",
+        "put it back on my calendar",
+        "undo that delete",
+        "never mind, keep it",
+    ] {
+        assert!(is_undo_request(q), "{q}");
+    }
+    assert!(!is_undo_request("keep it"));
+    assert!(!is_undo_request("add it to my calendar"));
 }
