@@ -101,11 +101,14 @@ File search always falls back to a bounded home-directory walk when no OS index 
      https://huggingface.co/Cactus-Compute/needle3/resolve/c95d25b4efa1e9601e785d92438e4ade0dbddbf8/needle3.cact
    shasum -a 256 weights/needle3.cact  # c9d915eca282ed42d1a09b143b592adb4cc6744ffe2d294adf5cfc5548170c38
    ```
-3. **Start the local LLM server**:
+3. **Start the local LLM server** (Homebrew `llama-server`; Gemma's small MTP draft model roughly doubles generation speed, and the output is unchanged):
    ```bash
-   llama serve -hf ggml-org/gemma-4-E2B-it-GGUF:Q8_0 --port 9931 -c 2048 -fa on -ctk q8_0 -ctv q8_0
+   llama-server -hf ggml-org/gemma-4-E2B-it-GGUF:Q8_0 --port 9931 \
+     -ngl 99 -fa on -c 4096 -np 1 --no-mmproj --cache-reuse 256 \
+     --spec-type draft-mtp \
+     -md "$(ls ~/.cache/huggingface/hub/models--ggml-org--gemma-4-E2B-it-GGUF/snapshots/*/mtp-gemma-4-E2B-it-Q8_0.gguf)"
    ```
-   *(On 8 GB / lower-end devices, use `:Q4_K_M` and set `FERN_MODEL=ggml-org/gemma-4-E2B-it-GGUF:Q4_K_M` for ~1.6x–2x faster tok/s.)*
+   *Measured on an M3 MacBook Air: 57–62 tokens/s generation with `--spec-type draft-mtp`, vs 27 tok/s without it. `-np 1` gives Fern's single conversation the whole context, and `--no-mmproj` skips the vision projector Fern doesn't use. Start once without `-md` so `-hf` downloads the model (the MTP draft file comes with it), or use `:Q4_0` on 8 GB machines.*
 4. **Check your setup**:
    ```bash
    cargo run --release -- --doctor
@@ -235,7 +238,7 @@ system
 
 - **Replies stream in line by line**, with a footer showing how they were answered: `⚡ instant` (no LLM) or `llm`, plus tools used, time, time to first token, and tokens.
 - **Personality:** Fern answers like a quick, warm friend texting back: lowercase, short, no filler, no unprompted offers. Device context (battery, network, clipboard) is only shared with the model when you ask about it, and emoji are stripped unless you use them first (`emoji` setting).
-- **Conversational replies** (on by default): instant tool answers such as calendar events, timers, or math are handed to the LLM to phrase naturally. If the LLM is unreachable you get the raw answer instead. Turn it off with `/config set conversational_replies false` for raw, zero-LLM answers.
+- **Conversational replies** (on by default): instant answers from data-heavy tools (calendar, reminders, file search, memory, notes) are handed to the LLM to phrase naturally; exact results like math, timers, and volume stay verbatim and instant (`conversational_tools` setting). If the LLM is unreachable you get the raw answer instead. Turn it off with `/config set conversational_replies false` for raw, zero-LLM answers.
 - **The status line** shows server state (green online, yellow loading, red offline), the model, tool count, and context use against the server's window.
 - **Command menu:** type `/` to open it. Each entry shows the command, its arguments, a description, and its category and alias; it filters as you type and continues into subcommands (`/memory ` → list, set, delete…), setting keys with their current values (`/config set `), and memory keys (`/memory delete `). `↑`/`↓` select, `tab` completes, `enter` runs (or completes when arguments are needed), `esc` closes.
 - **Settings editor:** `/config` opens an editor grouped by category. `↑`/`↓` move, `enter` toggles on/off settings or edits text, `←`/`→` cycle choices, typing filters, `esc` closes. Each setting shows its description and whether it applies immediately or after a restart (↻); changes are saved to your config file right away.
