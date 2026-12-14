@@ -82,6 +82,20 @@ impl Tool for GitStatusTool {
 /// Confirmation callback invoked before executing a shell command.
 pub type ConfirmFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+/// App-wide approval prompt (set by full-screen UIs, which own the terminal).
+fn confirm_handler() -> &'static std::sync::RwLock<Option<ConfirmFn>> {
+    static HANDLER: std::sync::OnceLock<std::sync::RwLock<Option<ConfirmFn>>> =
+        std::sync::OnceLock::new();
+    HANDLER.get_or_init(|| std::sync::RwLock::new(None))
+}
+
+/// Routes [`ShellTool::interactive`] approvals through `handler` instead of a
+/// stdin prompt (`None` restores the stdin prompt). The TUI installs one that
+/// asks inside its input area.
+pub fn set_confirm_handler(handler: Option<ConfirmFn>) {
+    *confirm_handler().write().unwrap_or_else(|p| p.into_inner()) = handler;
+}
+
 /// Sandboxed shell command runner requiring explicit user confirmation before
 /// execution and blocking destructive patterns.
 pub struct ShellTool {
@@ -93,6 +107,13 @@ impl ShellTool {
     /// Creates a `ShellTool` that prompts the user on stdin/stdout for `[y/N]` confirmation.
     pub fn interactive() -> Self {
         Self::with_confirm(Arc::new(|cmd| {
+            let handler = confirm_handler()
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let Some(handler) = handler {
+                return handler(cmd);
+            }
             eprint!("fern wants to run: `{cmd}` — allow? [y/N]: ");
             let _ = io::stderr().flush();
             let mut line = String::new();
