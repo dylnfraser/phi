@@ -2919,3 +2919,255 @@ async fn system_changes_that_dont_happen_are_reported_as_failures() {
         Some(true)
     );
 }
+
+/// A stand-in calendar that keeps events by id and records undo like the real one.
+struct ItemCalendar {
+    schema: ToolSchema,
+    events: Mutex<Vec<(String, String, String)>>, // (id, title, start)
+    calls: Mutex<Vec<Value>>,
+    undo: fern::tools::UndoSlot,
+}
+
+impl ItemCalendar {
+    fn new() -> Self {
+        Self {
+            schema: ToolSchema::new(
+                "calendar",
+                "Create, move, or delete calendar events.",
+                json!({ "type": "object", "properties": { "action": { "type": "string" } } }),
+            ),
+            events: Mutex::new(Vec::new()),
+            calls: Mutex::new(Vec::new()),
+            undo: fern::tools::UndoSlot::default(),
+        }
+    }
+}
+
+impl Tool for ItemCalendar {
+    fn id(&self) -> &str {
+        "calendar"
+    }
+    fn schema(&self) -> &ToolSchema {
+        &self.schema
+    }
+    fn take_undo(&self) -> Option<fern::tools::Undo> {
+        self.undo.take()
+    }
+    fn execute(&self, args: Value) -> BoxFuture<'_, Result<ToolOutput, String>> {
+        self.calls.lock().unwrap().push(args.clone());
+        let mut events = self.events.lock().unwrap();
+        let out = match args["action"].as_str().unwrap_or("") {
+            "create" => {
+                let id = format!("e{}", events.len() + 1);
+                let title = args["title"].as_str().unwrap_or("").to_owned();
+                events.push((
+                    id.clone(),
+                    title.clone(),
+                    args["start"].as_str().unwrap_or("").to_owned(),
+                ));
+                self.undo.set(
+                    format!("removed '{title}'"),
+                    "calendar",
+                    json!({ "action": "delete", "id": id }),
+                );
+                Ok(ToolOutput::Direct(format!("added '{title}' on Work")))
+            }
+            "move" => match events
+                .iter_mut()
+                .find(|e| Some(e.0.as_str()) == args["id"].as_str())
+            {
+                Some(e) => {
+                    e.2 = args["new_start"].as_str().unwrap_or("").to_owned();
+                    self.undo.set(
+                        "moved back",
+                        "calendar",
+                        json!({ "action": "move", "id": e.0 }),
+                    );
+                    Ok(ToolOutput::Direct(format!("moved '{}' to {}", e.1, e.2)))
+                }
+                None => Err("that event no longer exists".to_owned()),
+            },
+            "delete" => match events
+                .iter()
+                .position(|e| Some(e.0.as_str()) == args["id"].as_str())
+            {
+                Some(i) => {
+                    let e = events.remove(i);
+                    self.undo.set(
+                        "restored",
+                        "calendar",
+                        json!({ "action": "create", "title": e.1 }),
+                    );
+                    Ok(ToolOutput::Direct(format!("deleted '{}'", e.1)))
+                }
+                None => Err("that event no longer exists".to_owned()),
+            },
+            _ => Ok(ToolOutput::Direct("events".to_owned())),
+        };
+        Box::pin(async move { out })
+    }
+}
+
+#[tokio::test]
+async fn it_refers_to_the_item_just_changed_and_changes_are_shown_verbatim() {
+    let backend = Arc::new(MockBackend::new(
+        "updated the piano practice time to 7 pm tomorrow.",
+    ));
+    let log = std::env::temp_dir().join(format!("fern_tool_log_{}.jsonl", std::process::id()));
+    let _ = std::fs::remove_file(&log);
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    )
+    .with_conversational_replies(true)
+    .with_tool_log(Some(log.clone()));
+    let calendar = Arc::new(ItemCalendar::new());
+    model.register_tool_arc(Arc::clone(&calendar) as Arc<dyn Tool>);
+
+    // The reported session.
+    let r1 = model
+        .prompt("add piano practice at 6 pm tomorrow to my work calendar")
+        .await
+        .unwrap();
+    let r2 = model.prompt("actually update it to 7").await.unwrap();
+    let r3 = model.prompt("remove it").await.unwrap();
+    // Confirmations are the tool's own words, not the LLM's (no LLM calls).
+    assert_eq!(r1, "added 'piano practice' on Work");
+    assert_eq!(r2, "moved 'piano practice' to 7");
+    assert_eq!(r3, "deleted 'piano practice'");
+    assert!(
+        backend.captured_calls().is_empty(),
+        "no LLM phrasing for changes"
+    );
+    let calls = calendar.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls[1],
+        json!({ "action": "move", "id": "e1", "new_start": "7" })
+    );
+    assert_eq!(calls[2], json!({ "action": "delete", "id": "e1" }));
+    assert!(calendar.events.lock().unwrap().is_empty());
+    // Nothing left to refer to: "remove it" no longer routes to the old id.
+    model.prompt("remove it").await.unwrap();
+    assert_eq!(calendar.calls.lock().unwrap().len(), 3);
+
+    // Every tool call is in the log.
+    let logged = std::fs::read_to_string(&log).unwrap();
+    let lines: Vec<Value> = logged
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3, "{logged}");
+    assert_eq!(lines[1]["request"], "actually update it to 7");
+    assert_eq!(lines[2]["arguments"]["action"], "delete");
+    assert_eq!(lines[2]["changed"], true);
+    let _ = std::fs::remove_file(&log);
+
+    // Bare times keep the item's day and pick the nearer AM/PM.
+    use fern::tools::productivity::resolve_time_near;
+    let six_pm = chrono::NaiveDate::from_ymd_opt(2026, 12, 14)
+        .unwrap()
+        .and_hms_opt(18, 0, 0)
+        .unwrap();
+    let near = |s: &str| resolve_time_near(s, six_pm).unwrap().to_string();
+    assert_eq!(near("7"), "2026-12-14 19:00:00");
+    assert_eq!(near("7:30"), "2026-12-14 19:30:00");
+    assert_eq!(near("7am"), "2026-12-14 07:00:00");
+    assert_eq!(near("1600"), "2026-12-14 16:00:00");
+    assert_eq!(near("noon"), "2026-12-14 12:00:00");
+}
+
+#[tokio::test]
+async fn the_action_router_setting_picks_who_chooses_tools() {
+    let log = std::env::temp_dir().join(format!("fern_router_log_{}.jsonl", std::process::id()));
+    let _ = std::fs::remove_file(&log);
+    let call = || ToolCall {
+        name: "calendar".to_owned(),
+        arguments: json!({ "action": "create", "title": "dentist", "start": "friday at 2pm" }),
+    };
+
+    // auto: the LLM's valid call is used (Needle has nothing here).
+    let backend = Arc::new(MockBackend::new("ok"));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    )
+    .with_tool_log(Some(log.clone()));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    model.register_tool(recording_calendar(Arc::clone(&seen)));
+    *backend.tool_calls.lock().unwrap() = vec![call()];
+    model
+        .prompt("i need to see the dentist friday at 2pm, put it on my calendar")
+        .await
+        .unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(logged.contains("\"router\":\"llm\""), "{logged}");
+
+    // needle: the LLM is never asked to pick tools.
+    let backend = Arc::new(MockBackend::new("ok"));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    )
+    .with_action_router(fern::model::ActionRouter::Needle);
+    model.register_tool(recording_calendar(Arc::new(Mutex::new(Vec::new()))));
+    *backend.tool_calls.lock().unwrap() = vec![call()];
+    model
+        .prompt("i need to see the dentist friday at 2pm, put it on my calendar")
+        .await
+        .unwrap();
+    assert!(backend.tool_offers.lock().unwrap().is_empty());
+
+    use fern::model::ActionRouter;
+    assert_eq!(ActionRouter::parse("LLM"), Some(ActionRouter::Llm));
+    assert_eq!(ActionRouter::parse("auto"), Some(ActionRouter::Auto));
+    assert_eq!(ActionRouter::parse("both"), None);
+    let cfg = FernConfig::from_toml_str("action_router = \"needle\"");
+    assert_eq!(cfg.action_router, ActionRouter::Needle);
+    let _ = std::fs::remove_file(&log);
+}
+
+#[test]
+fn more_action_phrasings_route_instantly_and_timer_lengths_must_match() {
+    let route = |q: &str| match try_fast_route(q) {
+        Some(FastRoute::ToolCalls(c)) => Some((c[0].name.clone(), c[0].arguments.clone())),
+        _ => None,
+    };
+    assert_eq!(
+        route("please start a countdown for ten minutes").unwrap().1["seconds"],
+        json!(600)
+    );
+    assert_eq!(
+        route("crank the volume up to 70").unwrap().1,
+        json!({ "action": "set", "level": 70 })
+    );
+    assert_eq!(
+        route("flip my screen over to dark mode").unwrap().1,
+        json!({ "action": "dark_mode", "mode": "on" })
+    );
+    assert_eq!(
+        route("switch to light mode").unwrap().1["mode"],
+        json!("off")
+    );
+    assert!(route("is dark mode better for your eyes?").is_none());
+    assert_ne!(route("turn it up").unwrap().1["action"], json!("set"));
+
+    use fern::tools::{fast_router::duration_in, needle::validate_call};
+    assert_eq!(duration_in("set a timer for 10 minutes"), Some(600));
+    assert_eq!(duration_in("hello there"), None);
+    let timer = |secs: u64| ToolCall {
+        name: "timer".to_owned(),
+        arguments: json!({ "action": "set", "seconds": secs }),
+    };
+    assert_eq!(
+        validate_call(&timer(10), "set a timer for 10 minutes"),
+        Some(false)
+    );
+    assert_eq!(
+        validate_call(&timer(600), "set a timer for 10 minutes"),
+        Some(true)
+    );
+}
