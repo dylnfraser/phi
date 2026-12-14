@@ -24,7 +24,7 @@ use ratatui::{
             KeyEventKind, KeyModifiers,
         },
         execute,
-        terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
+        terminal::{BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate},
     },
     layout::{Constraint, Layout, Position, Rect},
     style::{Color, Style},
@@ -78,6 +78,19 @@ pub async fn run_tui(
     let (cancel_tx, cancel_rx) = mpsc::unbounded_channel();
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
 
+    // Shell approvals can't read stdin while the UI owns the terminal: ask in
+    // the input area instead. Runs on a blocking thread, so waiting is fine.
+    let confirm_tx = ev_tx.clone();
+    crate::tools::dev::set_confirm_handler(Some(Arc::new(move |cmd: &str| {
+        let (reply, answer) = std::sync::mpsc::channel();
+        if confirm_tx.send(Ev::Confirm(cmd.to_owned(), reply)).is_err() {
+            return false;
+        }
+        answer
+            .recv_timeout(Duration::from_secs(120))
+            .unwrap_or(false)
+    })));
+
     let worker = tokio::spawn(worker(
         Session {
             model,
@@ -109,6 +122,7 @@ pub async fn run_tui(
     let _ = execute!(io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     worker.abort();
+    crate::tools::dev::set_confirm_handler(None);
     result
 }
 
@@ -141,6 +155,8 @@ enum Ev {
     Status(Box<Status>),
     Health(BackendHealth),
     ContextWindow(u32),
+    /// A shell command waiting for the user's yes/no.
+    Confirm(String, std::sync::mpsc::Sender<bool>),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -570,6 +586,20 @@ enum Who {
     Error,
 }
 
+/// One finished transcript item, kept so it can be re-wrapped after a resize.
+#[derive(Clone)]
+enum Entry {
+    Message(Who, String),
+    /// The muted line under a reply (timings, "stopped").
+    Meta(String),
+}
+
+/// How long the size must stay unchanged before the screen is rebuilt, so a
+/// window drag causes one rebuild, not dozens.
+const RESIZE_SETTLE: Duration = Duration::from_millis(120);
+/// Transcript items kept for rebuilding after a resize.
+const LOG_LIMIT: usize = 2000;
+
 /// A reply being streamed: its full text and how many wrapped rows have
 /// already been pushed into scrollback.
 struct Reply {
@@ -607,9 +637,13 @@ struct App {
     /// Input text the menu was dismissed for (Esc); reopens when it changes.
     menu_dismissed: Option<String>,
     editor: Option<Editor>,
+    /// Shell command awaiting approval, and where to send the answer.
+    confirm: Option<(String, std::sync::mpsc::Sender<bool>)>,
     /// Whether anything has been printed yet (messages are separated by one
     /// blank line placed *before* each new message, never after the last).
     printed_any: bool,
+    /// Everything printed so far, for re-wrapping after a resize.
+    log: Vec<Entry>,
 }
 
 impl App {
@@ -634,7 +668,9 @@ impl App {
             menu_selected: 0,
             menu_dismissed: None,
             editor: None,
+            confirm: None,
             printed_any: false,
+            log: Vec::new(),
         }
     }
 
@@ -648,7 +684,10 @@ impl App {
     ) -> Result<(), FernError> {
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         let mut viewport_height = IDLE_HEIGHT;
-        let mut last_size = (0, 0);
+        let start = terminal.size()?;
+        let mut last_size = (start.width, start.height);
+        // Set when the window size changes; the screen is rebuilt once it settles.
+        let mut resized_at: Option<Instant> = None;
         // Redraw only when something changed, so an idle UI does no work.
         let mut dirty = true;
         loop {
@@ -656,6 +695,28 @@ impl App {
             (self.width, self.height) = (size.width, size.height);
             if (size.width, size.height) != last_size {
                 last_size = (size.width, size.height);
+                resized_at = Some(Instant::now());
+            }
+            if let Some(at) = resized_at {
+                let waited = at.elapsed();
+                if waited < RESIZE_SETTLE {
+                    // Still resizing: keep handling input and events, but don't
+                    // draw into a terminal that is mid-reflow.
+                    tokio::select! {
+                        Some(event) = input.recv() => self.on_input(event, &cmds, &cancel),
+                        Some(ev) = events.recv() => self.on_event(ev),
+                        _ = tokio::time::sleep(RESIZE_SETTLE - waited) => {}
+                    }
+                    if self.quit {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                resized_at = None;
+                viewport_height = self.viewport_height();
+                execute!(io::stdout(), BeginSynchronizedUpdate)?;
+                self.rebuild(terminal, viewport_height)?;
+                execute!(io::stdout(), EndSynchronizedUpdate)?;
                 dirty = true;
             }
             if !dirty && self.pending.is_empty() {
@@ -696,14 +757,28 @@ impl App {
         if self.editor.is_some() {
             return EDITOR_MAX_HEIGHT.min(cap);
         }
+        let hidden = 1 - self.status_rows();
         let menu = self.menu().len().min(MENU_ROWS) as u16;
         if menu > 0 {
-            (menu + 5).min(cap)
+            // gap + input box + suggestions + gap + key hints (no status bar).
+            (menu + 6).min(cap)
         } else if self.live_active() {
-            CHAT_HEIGHT
+            CHAT_HEIGHT - hidden
         } else {
-            IDLE_HEIGHT
+            IDLE_HEIGHT - hidden
         }
+    }
+
+    /// The `chat_only` setting: no model/status bar or reply timings.
+    fn chat_only(&self) -> bool {
+        self.status.config.as_deref().is_some_and(|c| c.chat_only)
+    }
+
+    /// The status bar row, hidden in chat-only mode unless the server needs
+    /// attention (loading or offline).
+    fn status_rows(&self) -> u16 {
+        let trouble = matches!(self.health, BackendHealth::Loading | BackendHealth::Offline);
+        u16::from(!self.chat_only() || trouble)
     }
 
     /// A reply, spinner, or listening indicator needs the live row.
@@ -723,6 +798,76 @@ impl App {
             })?;
         }
         Ok(())
+    }
+
+    /// After a resize the terminal has reflowed (and often mangled) what was on
+    /// screen, and where the input area ended up can't be known reliably. So
+    /// start clean: clear the screen and scrollback, then reprint the
+    /// conversation wrapped to the new width with the input area below it.
+    fn rebuild(&mut self, terminal: &mut DefaultTerminal, height: u16) -> io::Result<()> {
+        execute!(
+            io::stdout(),
+            Clear(ClearType::Purge),
+            Clear(ClearType::All),
+            MoveTo(0, 0)
+        )?;
+        *terminal = Terminal::with_options(
+            CrosstermBackend::new(io::stdout()),
+            TerminalOptions {
+                viewport: Viewport::Inline(height),
+            },
+        )?;
+        self.relayout();
+        Ok(())
+    }
+
+    /// Queues the whole transcript again, wrapped to the current width.
+    fn relayout(&mut self) {
+        self.pending.clear();
+        self.printed_any = false;
+        let log = std::mem::take(&mut self.log);
+        for entry in &log {
+            self.render_entry(entry);
+        }
+        self.log = log;
+        // A reply still streaming: reprint its finished rows at the new width.
+        if let Some(text) = self.reply.as_ref().map(|r| r.text.clone()) {
+            self.label(Who::Fern);
+            let rows = wrap(&text, self.body_width());
+            let complete = rows.len().saturating_sub(1);
+            for row in rows.into_iter().take(complete) {
+                self.pending.push(Self::body_line(Who::Fern, row));
+            }
+            if let Some(reply) = self.reply.as_mut() {
+                reply.flushed = complete;
+            }
+        }
+    }
+
+    /// Records a finished transcript item (for rebuilding after a resize).
+    fn remember(&mut self, entry: Entry) {
+        self.log.push(entry);
+        let excess = self.log.len().saturating_sub(LOG_LIMIT);
+        self.log.drain(..excess);
+    }
+
+    fn render_entry(&mut self, entry: &Entry) {
+        match entry {
+            Entry::Message(who, text) => {
+                self.label(*who);
+                for row in wrap(text, self.body_width()) {
+                    self.pending.push(Self::body_line(*who, row));
+                }
+            }
+            Entry::Meta(meta) => self.pending.push(Self::meta_line(meta.clone())),
+        }
+    }
+
+    fn meta_line(meta: String) -> Line<'static> {
+        Line::from(vec![
+            Span::raw(INDENT),
+            Span::styled(meta, Style::new().fg(MUTED)),
+        ])
     }
 
     fn body_width(&self) -> usize {
@@ -757,10 +902,9 @@ impl App {
     /// Appends a complete labeled message to the transcript.
     fn block(&mut self, who: Who, text: &str) {
         self.finish_reply(None);
-        self.label(who);
-        for row in wrap(text, self.body_width()) {
-            self.pending.push(Self::body_line(who, row));
-        }
+        let entry = Entry::Message(who, text.to_owned());
+        self.render_entry(&entry);
+        self.remember(entry);
     }
 
     /// Adds streamed text, pushing every completed wrapped row into scrollback
@@ -794,11 +938,10 @@ impl App {
         for row in rows.into_iter().skip(reply.flushed) {
             self.pending.push(Self::body_line(Who::Fern, row));
         }
+        self.remember(Entry::Message(Who::Fern, reply.text));
         if let Some(meta) = meta.filter(|m| !m.is_empty()) {
-            self.pending.push(Line::from(vec![
-                Span::raw(INDENT),
-                Span::styled(meta, Style::new().fg(MUTED)),
-            ]));
+            self.pending.push(Self::meta_line(meta.clone()));
+            self.remember(Entry::Meta(meta));
         }
     }
 
@@ -816,7 +959,11 @@ impl App {
             Ev::Delta(delta) => self.stream(&delta),
             Ev::TurnDone(metrics) => {
                 self.busy = false;
-                self.finish_reply(metrics.as_ref().map(describe_turn));
+                let meta = metrics
+                    .as_ref()
+                    .filter(|_| !self.chat_only())
+                    .map(describe_turn);
+                self.finish_reply(meta);
             }
             Ev::TurnCancelled => {
                 self.busy = false;
@@ -850,6 +997,7 @@ impl App {
             Ev::Status(status) => self.status = *status,
             Ev::Health(health) => self.health = health,
             Ev::ContextWindow(n) => self.context_window = Some(n),
+            Ev::Confirm(cmd, reply) => self.confirm = Some((cmd, reply)),
         }
     }
 
@@ -936,6 +1084,9 @@ impl App {
                     self.insert(c);
                 }
             }
+            Event::Key(key) if key.kind != KeyEventKind::Release && self.confirm.is_some() => {
+                self.on_confirm_key(key);
+            }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 if self.editor.is_some() {
                     self.on_editor_key(key, cmds);
@@ -944,6 +1095,25 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// y approves the pending shell command; n, Esc, Enter, or Ctrl-C decline.
+    fn on_confirm_key(&mut self, key: KeyEvent) {
+        let approve = match key.code {
+            KeyCode::Char('y' | 'Y') => true,
+            KeyCode::Char('n' | 'N') | KeyCode::Esc | KeyCode::Enter => false,
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => false,
+            _ => return,
+        };
+        if let Some((cmd, reply)) = self.confirm.take() {
+            let _ = reply.send(approve);
+            let note = if approve {
+                format!("running `{cmd}`")
+            } else {
+                format!("declined `{cmd}`")
+            };
+            self.block(Who::System, &note);
         }
     }
 
@@ -1170,11 +1340,12 @@ impl App {
         }
         let area = f.area();
         let menu = self.menu();
+        let status_rows = self.status_rows();
         if menu.is_empty() && !self.live_active() {
             let [_gap, input, status] = Layout::vertical([
                 Constraint::Length(1),
                 Constraint::Length(3),
-                Constraint::Length(1),
+                Constraint::Length(status_rows),
             ])
             .areas(area);
             self.draw_input(f, input);
@@ -1185,29 +1356,38 @@ impl App {
                 Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Length(3),
-                Constraint::Length(1),
+                Constraint::Length(status_rows),
             ])
             .areas(area);
             self.draw_live(f, live);
             self.draw_input(f, input);
             self.draw_status(f, status);
         } else {
-            let [menu_area, _gap, input, status] = Layout::vertical([
-                Constraint::Min(1),
+            // Suggestions open below the input, with key hints under them.
+            let [_gap, input, menu_area, _gap2, hints] = Layout::vertical([
                 Constraint::Length(1),
                 Constraint::Length(3),
+                Constraint::Min(1),
+                Constraint::Length(1),
                 Constraint::Length(1),
             ])
             .areas(area);
-            self.draw_menu(f, menu_area, &menu);
             self.draw_input(f, input);
-            self.draw_status(f, status);
+            self.draw_menu(f, menu_area, &menu);
+            self.draw_menu_hints(f, hints);
         }
     }
 
     /// One line above the input: the streaming reply's current row or a spinner.
     fn draw_live(&self, f: &mut Frame, area: Rect) {
-        let line = if let Some(row) = self.live_row() {
+        let line = if let Some((cmd, _)) = &self.confirm {
+            Line::from(vec![
+                Span::raw(INDENT),
+                Span::styled("run ", Style::new().fg(ACCENT)),
+                Span::raw(format!("`{cmd}`")),
+                Span::styled("?  y / n", Style::new().fg(ACCENT)),
+            ])
+        } else if let Some(row) = self.live_row() {
             Line::from(vec![Span::raw(INDENT), Span::raw(row)])
         } else if self.busy || self.listening {
             let label = if self.listening {
@@ -1242,11 +1422,7 @@ impl App {
         for (row, item) in items.iter().enumerate().skip(start).take(rows) {
             let is_sel = row == selected;
             let rect = Rect::new(area.x, area.y + (row - start) as u16, area.width, 1);
-            let base = if is_sel {
-                Style::new().bg(HIGHLIGHT)
-            } else {
-                Style::new()
-            };
+            let base = Style::new();
             let name_style = if is_sel {
                 Style::new().fg(ACCENT).bold()
             } else {
@@ -1254,7 +1430,7 @@ impl App {
             };
             let hint: String = item.hint.chars().take(28).collect();
             let left = Line::from(vec![
-                Span::styled(if is_sel { " › " } else { "   " }, Style::new().fg(ACCENT)),
+                Span::styled(if is_sel { " > " } else { "   " }, Style::new().fg(ACCENT)),
                 Span::styled(format!("{:<label_w$}", item.label), name_style),
                 Span::styled(format!("  {hint:<hint_w$}  "), Style::new().fg(MUTED)),
                 Span::styled(item.description.clone(), Style::new().fg(Color::Gray)),
@@ -1270,6 +1446,29 @@ impl App {
         }
     }
 
+    /// "↑/↓ navigate · enter select · tab complete · esc close" under the suggestions.
+    fn draw_menu_hints(&self, f: &mut Frame, area: Rect) {
+        let key = Style::new().fg(ACCENT).bold();
+        let text = Style::new().fg(MUTED);
+        let mut spans = vec![Span::raw(INDENT)];
+        for (i, (k, what)) in [
+            ("↑/↓", "navigate"),
+            ("enter", "select"),
+            ("tab", "complete"),
+            ("esc", "close"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if i > 0 {
+                spans.push(Span::styled(" · ", text));
+            }
+            spans.push(Span::styled(k, key));
+            spans.push(Span::styled(format!(" {what}"), text));
+        }
+        f.render_widget(Paragraph::new(Line::from(spans)), area);
+    }
+
     fn draw_input(&self, f: &mut Frame, area: Rect) {
         let mut block = Block::new()
             .borders(Borders::ALL)
@@ -1277,14 +1476,6 @@ impl App {
             .border_style(Style::new().fg(MUTED));
         if self.busy {
             block = block.title(Span::styled(" ctrl+c to stop ", Style::new().fg(MUTED)));
-        } else if !self.menu().is_empty() {
-            block = block.title_bottom(
-                Line::from(Span::styled(
-                    " ↑↓ select · tab complete · enter run · esc close ",
-                    Style::new().fg(MUTED),
-                ))
-                .right_aligned(),
-            );
         }
         let inner = block.inner(area);
         let width = inner.width.saturating_sub(2).max(1) as usize;
@@ -1346,6 +1537,11 @@ impl App {
             left.push(Span::styled(" · speaking", muted));
         }
 
+        if self.chat_only() {
+            // Only shown when the server needs attention; keep it to that.
+            f.render_widget(Paragraph::new(Line::from(left)), area);
+            return;
+        }
         let mut right = vec![Span::styled(format!("{} tools · ", s.tools), muted)];
         right.extend(context_spans(s, self.context_window));
         right.push(Span::raw(" "));
@@ -1708,6 +1904,122 @@ mod tests {
     }
 
     #[test]
+    fn a_resize_rewraps_the_whole_transcript_at_the_new_width() {
+        let mut app = sample_app();
+        app.width = 80;
+        app.block(
+            Who::User,
+            "add piano practice at 8 pm tomorrow to my work calendar please",
+        );
+        app.busy = true;
+        app.stream("added 'piano practice' on Work, Mon Dec 14, 8:00-9:00 PM. ");
+        app.on_event(Ev::TurnDone(Some(TurnMetrics::default())));
+        app.stream("a second reply that is still streaming in right now and is long");
+        app.pending.clear();
+
+        // Narrow the window: every message is re-wrapped, nothing is lost.
+        app.width = 30;
+        app.relayout();
+        let text: Vec<String> = app.pending.iter().map(ToString::to_string).collect();
+        let width = app.body_width() + INDENT.len();
+        assert!(
+            text.iter().all(|l| l.trim_end().chars().count() <= width),
+            "{text:#?}"
+        );
+        let joined = text.join(" ");
+        for expected in [
+            "you",
+            "fern",
+            "piano practice",
+            "8:00-9:00",
+            "still streaming",
+        ] {
+            assert!(joined.contains(expected), "{expected:?} missing: {text:#?}");
+        }
+        // Blank lines only between messages, never doubled or trailing.
+        assert!(
+            !text
+                .windows(2)
+                .any(|w| w[0].trim().is_empty() && w[1].trim().is_empty())
+        );
+        // The streaming reply keeps going from where the reprint left off.
+        let flushed = app.reply.as_ref().unwrap().flushed;
+        app.stream(" and more");
+        assert!(app.reply.as_ref().unwrap().flushed >= flushed);
+    }
+
+    #[test]
+    fn shell_commands_are_approved_in_the_input_area() {
+        let mut app = sample_app();
+        let (cmds, _cmd_rx) = mpsc::unbounded_channel();
+        let (cancel, _cancel_rx) = mpsc::unbounded_channel();
+        app.busy = true;
+
+        let (reply, answer) = std::sync::mpsc::channel();
+        app.on_event(Ev::Confirm("git pull".to_owned(), reply));
+        let text = screen(&app, 100, CHAT_HEIGHT);
+        assert!(text.contains("run `git pull`?  y / n"), "{text}");
+        // Other keys are ignored while waiting.
+        press(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            &cmds,
+            &cancel,
+        );
+        assert!(app.confirm.is_some());
+        press(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &cmds,
+            &cancel,
+        );
+        assert!(answer.recv().unwrap());
+        assert!(app.confirm.is_none());
+        assert!(app.input.is_empty(), "the y isn't typed into the input");
+
+        let (reply, answer) = std::sync::mpsc::channel();
+        app.on_event(Ev::Confirm("rm notes.txt".to_owned(), reply));
+        press(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &cmds,
+            &cancel,
+        );
+        assert!(!answer.recv().unwrap(), "enter declines");
+    }
+
+    #[test]
+    fn chat_only_hides_the_status_bar_and_reply_timings() {
+        let mut app = sample_app();
+        app.status.config = Some(Box::new(FernConfig {
+            chat_only: true,
+            ..FernConfig::default()
+        }));
+        app.health = BackendHealth::Online;
+        assert_eq!(app.viewport_height(), IDLE_HEIGHT - 1);
+        let text = screen(&app, 120, IDLE_HEIGHT - 1);
+        assert!(text.contains("ask fern anything"), "{text}");
+        for hidden in ["gemma", "tools", "ctx"] {
+            assert!(!text.contains(hidden), "{hidden:?} shown:\n{text}");
+        }
+
+        app.busy = true;
+        app.stream("hi there");
+        app.on_event(Ev::TurnDone(Some(TurnMetrics::default())));
+        let printed: String = app.pending.iter().map(|l| l.to_string() + "\n").collect();
+        assert!(printed.contains("hi there"), "{printed}");
+        assert!(
+            !printed.contains("instant") && !printed.contains("ms"),
+            "{printed}"
+        );
+
+        // Server trouble still shows.
+        app.health = BackendHealth::Offline;
+        assert_eq!(app.viewport_height(), IDLE_HEIGHT);
+        assert!(screen(&app, 120, IDLE_HEIGHT).contains("offline"));
+    }
+
+    #[test]
     fn pinned_area_is_minimal() {
         let app = sample_app();
         assert_eq!(app.viewport_height(), IDLE_HEIGHT);
@@ -1858,8 +2170,16 @@ mod tests {
         for c in "/me".chars() {
             app.on_key(key(KeyCode::Char(c)), &cmd_tx, &cancel_tx);
         }
-        assert_eq!(app.viewport_height(), 2 + 5);
+        assert_eq!(app.viewport_height(), 2 + 6);
         let text = screen(&app, 120, app.viewport_height());
+        // Input box first, then the suggestions, then the key hints.
+        let row_of = |needle: &str| text.lines().position(|l| l.contains(needle)).unwrap();
+        assert!(row_of("› /me") < row_of("> /memory"), "{text}");
+        assert!(row_of("> /memory") < row_of("tab complete"), "{text}");
+        assert!(
+            !text.contains("gemma"),
+            "no status bar while suggesting:\n{text}"
+        );
         assert!(
             text.contains("/memory") && text.contains("list saved memories"),
             "{text}"
