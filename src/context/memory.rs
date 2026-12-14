@@ -522,13 +522,29 @@ impl Tool for MemoryTool {
                     if key.is_empty() {
                         Err("delete requires 'key'".to_owned())
                     } else {
-                        self.store
-                            .remove(&key)
-                            .map(|prev| match prev {
-                                Some(_) => ToolOutput::Direct(format!("deleted memory '{key}'")),
-                                None => ToolOutput::Direct(format!("no memory found for '{key}'")),
-                            })
-                            .map_err(|e| e.to_string())
+                        // Accept "favorite color" for `favorite_color`, and near matches.
+                        let keys: Vec<String> = self.store.entries_snapshot().into_keys().collect();
+                        let spaced: Vec<String> =
+                            keys.iter().map(|k| k.replace('_', " ")).collect();
+                        let wanted = key.replace('_', " ");
+                        let resolved = keys.iter().find(|k| **k == key).cloned().or_else(|| {
+                            crate::tools::fuzzy_match_title(&wanted, &spaced)
+                                .and_then(|m| spaced.iter().position(|s| s == m))
+                                .map(|i| keys[i].clone())
+                        });
+                        match resolved {
+                            Some(found) => self
+                                .store
+                                .remove(&found)
+                                .map(|_| {
+                                    ToolOutput::Direct(format!(
+                                        "forgot {}",
+                                        found.replace('_', " ")
+                                    ))
+                                })
+                                .map_err(|e| e.to_string()),
+                            None => Ok(ToolOutput::Direct(format!("nothing saved about {wanted}"))),
+                        }
                     }
                 }
                 "list" => {

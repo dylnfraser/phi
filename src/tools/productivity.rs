@@ -169,7 +169,19 @@ impl Tool for TimerTool {
                     Ok(ToolOutput::Direct(lines.join("\n")))
                 }
                 "cancel" => {
-                    let id = cancel_id.ok_or("missing timer 'id' to cancel")?;
+                    // Without an id, cancel the only (or most recent) timer.
+                    let id = match cancel_id {
+                        Some(id) => id,
+                        None => {
+                            let guard = self.timers.lock().unwrap_or_else(|p| p.into_inner());
+                            match guard.keys().next_back() {
+                                Some(&latest) => latest,
+                                None => {
+                                    return Ok(ToolOutput::Direct("no active timers".to_owned()));
+                                }
+                            }
+                        }
+                    };
                     let removed = self
                         .timers
                         .lock()
