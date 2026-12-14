@@ -8,6 +8,11 @@
 //! | `dev`    | git_status, shell                                                           | all |
 //! | `system` | volume, media_control, system_state, app_control, file_search, screen_ocr  | macOS, Linux, Windows |
 //! | `apple`  | shortcuts, calendar, reminders, notes                                       | macOS (`macos` feature) |
+//! | `caldav` | calendar, reminders (any CalDAV server; needs `caldav_*` config)           | all |
+//!
+//! When two loaded toolsets provide the same tool id, the one listed later wins
+//! (by default `caldav` comes after `apple`, so a configured CalDAV account
+//! replaces the Apple calendar and reminders tools).
 
 use std::{
     path::{Path, PathBuf},
@@ -15,9 +20,10 @@ use std::{
 };
 
 use crate::{
-    AppLauncherTool, CalculatorTool, FernConfig, FileSearchTool, GitStatusTool, MediaControlTool,
-    MemoryStore, MemoryTool, ScreenOcrTool, ShellTool, SystemStateTool, TimerTool, Tool,
-    VolumeTool, WeatherTool, WebSearchTool, WikipediaTool, system::default_backend,
+    AppLauncherTool, CalDavCalendarTool, CalDavRemindersTool, CalculatorTool, FernConfig,
+    FileSearchTool, GitStatusTool, MediaControlTool, MemoryStore, MemoryTool, ScreenOcrTool,
+    ShellTool, SystemStateTool, TimerTool, Tool, VolumeTool, WeatherTool, WebSearchTool,
+    WikipediaTool, system::default_backend,
 };
 
 /// A named group of related tools.
@@ -28,10 +34,18 @@ pub enum Toolset {
     Dev,
     System,
     Apple,
+    CalDav,
 }
 
 impl Toolset {
-    pub const ALL: [Toolset; 5] = [Self::Core, Self::Web, Self::Dev, Self::System, Self::Apple];
+    pub const ALL: [Toolset; 6] = [
+        Self::Core,
+        Self::Web,
+        Self::Dev,
+        Self::System,
+        Self::Apple,
+        Self::CalDav,
+    ];
 
     pub const fn name(self) -> &'static str {
         match self {
@@ -40,6 +54,7 @@ impl Toolset {
             Self::Dev => "dev",
             Self::System => "system",
             Self::Apple => "apple",
+            Self::CalDav => "caldav",
         }
     }
 
@@ -50,6 +65,9 @@ impl Toolset {
             Self::Dev => "git status, shell commands",
             Self::System => "volume, media, lock/sleep, apps, dark mode, file search, screen OCR",
             Self::Apple => "Shortcuts, Calendar, Reminders, Notes",
+            Self::CalDav => {
+                "calendar & reminders on any CalDAV server (Fastmail, Nextcloud, iCloud, ...)"
+            }
         }
     }
 
@@ -102,8 +120,14 @@ pub fn build_tools(
         }
     }
 
-    tools.retain(|t| config.tool_enabled(t.id()));
-    (tools, skipped)
+    // Later toolsets override earlier ones that provide the same tool id.
+    let mut deduped: Vec<Arc<dyn Tool>> = Vec::with_capacity(tools.len());
+    for tool in tools {
+        deduped.retain(|t| t.id() != tool.id());
+        deduped.push(tool);
+    }
+    deduped.retain(|t| config.tool_enabled(t.id()));
+    (deduped, skipped)
 }
 
 fn toolset_tools(
@@ -121,7 +145,7 @@ fn toolset_tools(
         Toolset::Web => vec![
             Arc::new(WeatherTool::new()),
             Arc::new(WikipediaTool::new()),
-            Arc::new(WebSearchTool::new()),
+            Arc::new(WebSearchTool::new().with_backend(config.search_backend())),
         ],
         Toolset::Dev => vec![
             Arc::new(GitStatusTool::new(workdir.to_path_buf())),
@@ -147,6 +171,19 @@ fn toolset_tools(
             ]
         }
         Toolset::Apple => apple_tools(config),
+        Toolset::CalDav => {
+            let Some(caldav) = config.caldav_config() else {
+                return Vec::new();
+            };
+            let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
+            if caldav.calendar_url.is_some() {
+                tools.push(Arc::new(CalDavCalendarTool::new(caldav.clone())));
+            }
+            if caldav.tasks_url.is_some() {
+                tools.push(Arc::new(CalDavRemindersTool::new(caldav)));
+            }
+            tools
+        }
     }
 }
 

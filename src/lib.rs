@@ -37,10 +37,11 @@ pub use model::{
 pub use platform::Os;
 pub use system::{MediaAction, PowerAction, SystemBackend, default_backend, ocr::OcrBackend};
 pub use tools::{
-    AppLauncherTool, CalculatorTool, FastRoute, FileSearchTool, FnTool, GitStatusTool,
-    MediaControlTool, Needle, NeedleConfig, ScreenOcrTool, ShellTool, SystemStateTool, TimerTool,
-    Tool, ToolCall, ToolExecution, ToolOutput, ToolSchema, VolumeTool, WeatherTool, WebSearchTool,
-    WikipediaTool, fuzzy_match_title, try_fast_route,
+    AppLauncherTool, CalDavCalendarTool, CalDavConfig, CalDavRemindersTool, CalculatorTool,
+    FastRoute, FileSearchTool, FnTool, GitStatusTool, MediaControlTool, Needle, NeedleConfig,
+    ScreenOcrTool, SearchBackend, ShellTool, SystemStateTool, TimerTool, Tool, ToolCall,
+    ToolExecution, ToolOutput, ToolSchema, VolumeTool, WeatherTool, WebSearchTool, WikipediaTool,
+    fuzzy_match_title, try_fast_route,
 };
 pub use toolsets::{Toolset, build_tools};
 pub use voice::{

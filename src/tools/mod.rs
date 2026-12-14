@@ -1,4 +1,5 @@
 pub mod calculator;
+pub mod caldav;
 pub mod dev;
 pub mod fast_router;
 pub mod needle;
@@ -8,6 +9,7 @@ pub mod tool;
 pub mod web;
 
 pub use calculator::CalculatorTool;
+pub use caldav::{CalDavCalendarTool, CalDavConfig, CalDavRemindersTool};
 pub use dev::{GitStatusTool, ShellTool};
 pub use fast_router::{FastRoute, try_fast_route};
 pub use needle::{Needle, NeedleConfig};
@@ -16,4 +18,4 @@ pub use system::{
     AppLauncherTool, FileSearchTool, MediaControlTool, ScreenOcrTool, SystemStateTool, VolumeTool,
 };
 pub use tool::{FnTool, Tool, ToolCall, ToolExecution, ToolOutput, ToolSchema};
-pub use web::{WeatherTool, WebSearchTool, WikipediaTool};
+pub use web::{SearchBackend, WeatherTool, WebSearchTool, WikipediaTool};

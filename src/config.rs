@@ -20,6 +20,8 @@ pub struct FernConfig {
     pub memory_path: PathBuf,
     pub connect_timeout_secs: u64,
     pub request_timeout_secs: u64,
+    /// Seconds to keep retrying while the LLM server reports it is loading (503).
+    pub loading_wait_secs: u64,
     pub max_tokens: Option<u32>,
     pub cache_prompt: bool,
     pub max_history_messages: usize,
@@ -39,8 +41,22 @@ pub struct FernConfig {
     pub reminders_backend: AppleBackend,
     /// OCR engine for `screen_ocr`: `auto` (Vision if compiled in, else Tesseract), `vision`, or `tesseract`.
     pub ocr_backend: OcrBackend,
+    /// Web search provider: `duckduckgo` (default) or `searxng` (needs `searxng_url`).
+    pub search_backend: String,
+    /// Base URL of a SearXNG instance with JSON output enabled.
+    pub searxng_url: Option<String>,
+    /// CalDAV calendar collection URL (enables the `caldav` toolset's `calendar` tool).
+    pub caldav_calendar_url: Option<String>,
+    /// CalDAV task-list (VTODO) collection URL (enables the `caldav` `reminders` tool).
+    pub caldav_tasks_url: Option<String>,
+    pub caldav_username: String,
+    /// CalDAV password or app password. Prefer `FERN_CALDAV_PASSWORD` over the config file.
+    pub caldav_password: String,
     /// Default media player for `media_control` (e.g. `Spotify`, `Music`, an MPRIS name like `vlc`).
     pub media_player: Option<String>,
+    /// Live context providers: any of `time`, `battery`, `network`, `clipboard`, `active_app`.
+    /// `clipboard` is also added when `clipboard_context = true`.
+    pub context_providers: Vec<String>,
     /// Toolsets to load (`core`, `web`, `dev`, `system`, `apple`); defaults to all available.
     pub toolsets: Vec<String>,
     /// Tool ids to skip registering (e.g. `["shell", "screen_ocr"]`).
@@ -58,6 +74,7 @@ impl Default for FernConfig {
             memory_path: base_dir.join("memory.json"),
             connect_timeout_secs: 5,
             request_timeout_secs: 60,
+            loading_wait_secs: 120,
             max_tokens: Some(384),
             cache_prompt: true,
             max_history_messages: 40,
@@ -74,7 +91,18 @@ impl Default for FernConfig {
             calendar_backend: AppleBackend::Auto,
             reminders_backend: AppleBackend::Auto,
             ocr_backend: OcrBackend::Auto,
+            search_backend: "duckduckgo".to_owned(),
+            searxng_url: None,
+            caldav_calendar_url: None,
+            caldav_tasks_url: None,
+            caldav_username: String::new(),
+            caldav_password: String::new(),
             media_player: None,
+            context_providers: vec![
+                "time".to_owned(),
+                "battery".to_owned(),
+                "network".to_owned(),
+            ],
             toolsets: crate::toolsets::Toolset::available_names(),
             disabled_tools: Vec::new(),
         }
@@ -138,6 +166,11 @@ impl FernConfig {
                         cfg.request_timeout_secs = v;
                     }
                 }
+                "loading_wait_secs" => {
+                    if let Ok(v) = val.parse() {
+                        cfg.loading_wait_secs = v;
+                    }
+                }
                 "max_tokens" => {
                     cfg.max_tokens = val.parse::<u32>().ok().filter(|&n| n > 0);
                 }
@@ -199,7 +232,14 @@ impl FernConfig {
                         cfg.ocr_backend = b;
                     }
                 }
+                "search_backend" => cfg.search_backend = val,
+                "searxng_url" => cfg.searxng_url = (!val.is_empty()).then_some(val),
+                "caldav_calendar_url" => cfg.caldav_calendar_url = (!val.is_empty()).then_some(val),
+                "caldav_tasks_url" => cfg.caldav_tasks_url = (!val.is_empty()).then_some(val),
+                "caldav_username" => cfg.caldav_username = val,
+                "caldav_password" => cfg.caldav_password = val,
                 "media_player" => cfg.media_player = (!val.is_empty()).then_some(val),
+                "context_providers" => cfg.context_providers = parse_list(raw_val.trim()),
                 "toolsets" => cfg.toolsets = parse_list(raw_val.trim()),
                 "disabled_tools" => cfg.disabled_tools = parse_list(raw_val.trim()),
                 _ => {}
@@ -207,6 +247,34 @@ impl FernConfig {
         }
 
         cfg
+    }
+
+    /// Resolves the configured web search provider (falls back to DuckDuckGo
+    /// if the name is unknown or `searxng` has no URL).
+    pub fn search_backend(&self) -> crate::tools::SearchBackend {
+        crate::tools::SearchBackend::parse(&self.search_backend, self.searxng_url.as_deref())
+            .unwrap_or_default()
+    }
+
+    /// CalDAV settings, if a calendar or task-list URL is configured.
+    pub fn caldav_config(&self) -> Option<crate::tools::CalDavConfig> {
+        (self.caldav_calendar_url.is_some() || self.caldav_tasks_url.is_some()).then(|| {
+            crate::tools::CalDavConfig {
+                calendar_url: self.caldav_calendar_url.clone(),
+                tasks_url: self.caldav_tasks_url.clone(),
+                username: self.caldav_username.clone(),
+                password: self.caldav_password.clone(),
+            }
+        })
+    }
+
+    /// Context provider names to register, adding `clipboard` when `clipboard_context` is on.
+    pub fn effective_context_providers(&self) -> Vec<String> {
+        let mut names = self.context_providers.clone();
+        if self.clipboard_context && !names.iter().any(|n| n == "clipboard") {
+            names.push("clipboard".to_owned());
+        }
+        names
     }
 
     /// Whether the tool with this id should be registered.
@@ -283,8 +351,31 @@ impl FernConfig {
         {
             self.ocr_backend = b;
         }
+        if let Ok(v) = env::var("FERN_SEARCH_BACKEND")
+            && !v.trim().is_empty()
+        {
+            self.search_backend = v;
+        }
+        if let Ok(v) = env::var("FERN_SEARXNG_URL") {
+            self.searxng_url = (!v.trim().is_empty()).then_some(v);
+        }
+        if let Ok(v) = env::var("FERN_CALDAV_CALENDAR_URL") {
+            self.caldav_calendar_url = (!v.trim().is_empty()).then_some(v);
+        }
+        if let Ok(v) = env::var("FERN_CALDAV_TASKS_URL") {
+            self.caldav_tasks_url = (!v.trim().is_empty()).then_some(v);
+        }
+        if let Ok(v) = env::var("FERN_CALDAV_USERNAME") {
+            self.caldav_username = v;
+        }
+        if let Ok(v) = env::var("FERN_CALDAV_PASSWORD") {
+            self.caldav_password = v;
+        }
         if let Ok(v) = env::var("FERN_MEDIA_PLAYER") {
             self.media_player = (!v.trim().is_empty()).then_some(v);
+        }
+        if let Ok(v) = env::var("FERN_CONTEXT_PROVIDERS") {
+            self.context_providers = parse_list(&v);
         }
         if let Ok(v) = env::var("FERN_TOOLSETS") {
             self.toolsets = parse_list(&v);
@@ -303,6 +394,7 @@ impl FernConfig {
                 Duration::from_secs(self.request_timeout_secs),
             )
             .with_max_tokens(self.max_tokens)
+            .with_loading_wait(Duration::from_secs(self.loading_wait_secs))
             .with_cache_prompt(self.cache_prompt);
 
         if let Some(key) = &self.api_key {
