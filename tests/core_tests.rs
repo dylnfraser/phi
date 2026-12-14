@@ -4002,6 +4002,8 @@ async fn the_tool_model_catches_schedule_questions_the_keywords_miss() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let mut model = model_with(&backend, &seen);
     model.prompt("how's it going").await.unwrap();
+    // Nor do everyday words that schedule questions share ("dinner").
+    model.prompt("what should i make for dinner").await.unwrap();
     assert!(backend.tool_offers.lock().unwrap().is_empty());
     assert!(seen.lock().unwrap().is_empty());
 

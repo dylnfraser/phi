@@ -1805,8 +1805,11 @@ pub fn is_undo_request(req: &str) -> bool {
 }
 
 /// Whether a message could be about the user's plans: it mentions a time of
-/// day, a day, or a plans word ("later", "after lunch", "slammed"). A cheap
-/// filter that decides when the schedule check is worth a model call.
+/// day, a day, or a plans word ("later", "slammed", "agenda"). A cheap filter
+/// that decides when the schedule check is worth a model call. Words common
+/// in everyday chat ("dinner", "free", "busy", "week") are left out: the
+/// schedule questions that use them ("am i free", "do i have a dinner thing")
+/// are caught by `schedule_lookup` without a model.
 fn might_be_about_schedule(text: &str) -> bool {
     const HINTS: &[&str] = &[
         "today",
@@ -1817,7 +1820,6 @@ fn might_be_about_schedule(text: &str) -> bool {
         "afternoon",
         "evening",
         "weekend",
-        "week",
         "monday",
         "tuesday",
         "wednesday",
@@ -1825,12 +1827,7 @@ fn might_be_about_schedule(text: &str) -> bool {
         "friday",
         "saturday",
         "sunday",
-        "lunch",
-        "dinner",
-        "breakfast",
         "noon",
-        "free",
-        "busy",
         "booked",
         "slammed",
         "packed",
