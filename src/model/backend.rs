@@ -148,6 +148,50 @@ pub trait LlmBackend: Send + Sync {
     ) -> BoxFuture<'a, Result<(), FernError>> {
         Box::pin(async { Ok(()) })
     }
+
+    /// Token usage reported for the most recent completion, if the server sent it.
+    fn last_usage(&self) -> Option<TokenUsage> {
+        None
+    }
+
+    /// The server's context window in tokens, if it can be discovered.
+    fn context_window(&self) -> BoxFuture<'_, Option<u32>> {
+        Box::pin(async { None })
+    }
+
+    /// Whether the server is reachable and ready.
+    fn health(&self) -> BoxFuture<'_, BackendHealth> {
+        Box::pin(async { BackendHealth::Unknown })
+    }
+
+    /// Model name sent with requests (shown in the UI).
+    fn model_name(&self) -> &str {
+        ""
+    }
+}
+
+/// Prompt/completion token counts for one completion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+}
+
+impl TokenUsage {
+    /// Tokens occupying the context window after this turn.
+    pub fn total(&self) -> u32 {
+        self.prompt_tokens + self.completion_tokens
+    }
+}
+
+/// Readiness of the LLM server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackendHealth {
+    Online,
+    /// Reachable but still loading its model (HTTP 503).
+    Loading,
+    Offline,
+    Unknown,
 }
 
 /// OpenAI-compatible HTTP chat completions backend.
@@ -158,6 +202,7 @@ pub trait LlmBackend: Send + Sync {
 pub struct OpenAiCompatBackend {
     client: Client,
     config: BackendConfig,
+    last_usage: std::sync::Mutex<Option<TokenUsage>>,
 }
 
 #[derive(Serialize)]
@@ -170,6 +215,9 @@ struct ChatRequest<'a> {
     stream: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     cache_prompt: bool,
+    /// Ask streaming servers to append a final chunk with token usage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<Value>,
     #[serde(flatten)]
     extra: &'a Map<String, Value>,
 }
@@ -177,6 +225,25 @@ struct ChatRequest<'a> {
 #[derive(Deserialize)]
 struct ChatResponse {
     choices: Vec<ChatChoice>,
+    #[serde(default)]
+    usage: Option<UsagePayload>,
+}
+
+#[derive(Deserialize)]
+struct UsagePayload {
+    #[serde(default)]
+    prompt_tokens: u32,
+    #[serde(default)]
+    completion_tokens: u32,
+}
+
+impl From<UsagePayload> for TokenUsage {
+    fn from(u: UsagePayload) -> Self {
+        Self {
+            prompt_tokens: u.prompt_tokens,
+            completion_tokens: u.completion_tokens,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -191,7 +258,10 @@ struct ChatChoiceMessage {
 
 #[derive(Deserialize)]
 struct StreamChunk {
+    #[serde(default)]
     choices: Vec<StreamChoice>,
+    #[serde(default)]
+    usage: Option<UsagePayload>,
 }
 
 #[derive(Deserialize)]
@@ -208,6 +278,8 @@ struct StreamDelta {
 #[derive(Debug, PartialEq, Eq)]
 pub enum SseEvent {
     Delta(String),
+    /// Token usage (sent in a final chunk when `stream_options.include_usage` is set).
+    Usage(TokenUsage),
     Done,
 }
 
@@ -227,11 +299,12 @@ pub fn parse_sse_data_line(line: &str) -> Option<SseEvent> {
         .choices
         .into_iter()
         .next()
-        .and_then(|c| c.delta.content)?;
-    if content.is_empty() {
-        None
-    } else {
-        Some(SseEvent::Delta(content))
+        .and_then(|c| c.delta.content)
+        .filter(|c| !c.is_empty());
+    match (content, chunk.usage) {
+        (Some(content), _) => Some(SseEvent::Delta(content)),
+        (None, Some(usage)) => Some(SseEvent::Usage(usage.into())),
+        (None, None) => None,
     }
 }
 
@@ -249,7 +322,24 @@ impl OpenAiCompatBackend {
         }
 
         let client = builder.build()?;
-        Ok(Self { client, config })
+        Ok(Self {
+            client,
+            config,
+            last_usage: std::sync::Mutex::new(None),
+        })
+    }
+
+    /// Server root derived from the chat endpoint (`.../v1/chat/completions` -> `...`).
+    fn base_url(&self) -> &str {
+        let endpoint = self.config.endpoint.trim_end_matches('/');
+        endpoint
+            .strip_suffix("/chat/completions")
+            .map(|b| b.strip_suffix("/v1").unwrap_or(b))
+            .unwrap_or(endpoint)
+    }
+
+    fn set_usage(&self, usage: Option<TokenUsage>) {
+        *self.last_usage.lock().unwrap_or_else(|p| p.into_inner()) = usage;
     }
 
     pub fn config(&self) -> &BackendConfig {
@@ -274,7 +364,13 @@ impl OpenAiCompatBackend {
     ) -> Result<reqwest::Response, FernError> {
         let deadline = tokio::time::Instant::now() + self.config.loading_wait;
         loop {
-            let response = self.post_request(payload).send().await?;
+            let response = match self.post_request(payload).send().await {
+                Ok(response) => response,
+                Err(err) if err.is_connect() => {
+                    return Err(FernError::BackendUnreachable(self.config.endpoint.clone()));
+                }
+                Err(err) => return Err(err.into()),
+            };
             let status = response.status();
             if status.is_success() {
                 return Ok(response);
@@ -332,6 +428,7 @@ impl OpenAiCompatBackend {
                         on_delta(&delta);
                         full.push_str(&delta);
                     }
+                    Some(SseEvent::Usage(usage)) => self.set_usage(Some(usage)),
                     Some(SseEvent::Done) => {
                         done = true;
                         break;
@@ -374,11 +471,13 @@ impl LlmBackend for OpenAiCompatBackend {
                 max_tokens: self.config.max_tokens,
                 stream: false,
                 cache_prompt: self.config.cache_prompt,
+                stream_options: None,
                 extra: &self.config.extra_body,
             };
 
             let response = self.send(&payload, true).await?;
             let parsed: ChatResponse = response.json().await?;
+            self.set_usage(parsed.usage.map(Into::into));
             parsed
                 .choices
                 .into_iter()
@@ -400,9 +499,11 @@ impl LlmBackend for OpenAiCompatBackend {
                 max_tokens: self.config.max_tokens,
                 stream: true,
                 cache_prompt: self.config.cache_prompt,
+                stream_options: Some(serde_json::json!({ "include_usage": true })),
                 extra: &self.config.extra_body,
             };
 
+            self.set_usage(None);
             // One retry if the stream drops before any text (e.g. a server
             // that just finished loading resets the first connection).
             match self.stream_once(&payload, on_delta).await {
@@ -440,6 +541,7 @@ impl LlmBackend for OpenAiCompatBackend {
                 max_tokens: Some(1),
                 stream: false,
                 cache_prompt: true,
+                stream_options: None,
                 extra: &self.config.extra_body,
             };
 
@@ -450,5 +552,48 @@ impl LlmBackend for OpenAiCompatBackend {
             let _ = response.bytes().await?;
             Ok(())
         })
+    }
+
+    fn last_usage(&self) -> Option<TokenUsage> {
+        *self.last_usage.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn context_window(&self) -> BoxFuture<'_, Option<u32>> {
+        Box::pin(async move {
+            // llama.cpp: GET /props -> default_generation_settings.n_ctx
+            let url = format!("{}/props", self.base_url());
+            let props: Value = self.client.get(&url).send().await.ok()?.json().await.ok()?;
+            props
+                .pointer("/default_generation_settings/n_ctx")
+                .or_else(|| props.get("n_ctx"))
+                .and_then(Value::as_u64)
+                .map(|n| n as u32)
+        })
+    }
+
+    fn health(&self) -> BoxFuture<'_, BackendHealth> {
+        Box::pin(async move {
+            let url = format!("{}/health", self.base_url());
+            match self
+                .client
+                .get(&url)
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => BackendHealth::Online,
+                Ok(r) if r.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE => {
+                    BackendHealth::Loading
+                }
+                // Servers without /health (hosted APIs) still answered.
+                Ok(_) => BackendHealth::Online,
+                Err(e) if e.is_connect() => BackendHealth::Offline,
+                Err(_) => BackendHealth::Unknown,
+            }
+        })
+    }
+
+    fn model_name(&self) -> &str {
+        &self.config.model
     }
 }
