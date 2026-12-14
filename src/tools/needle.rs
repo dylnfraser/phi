@@ -567,7 +567,8 @@ impl Needle {
         ids.iter()
             .filter_map(|id| self.tools.get(id))
             .map(|tool| {
-                let schema = needle_schema(tool.schema(), true);
+                // The LLM handles full descriptions easily; give it everything.
+                let schema = needle_schema(tool.schema(), false);
                 serde_json::json!({
                     "type": "function",
                     "function": {
@@ -832,21 +833,82 @@ const KEEP_PARAM_DOCS: &[&str] = &["calendar", "reminders", "timer", "memory"];
 /// [`NeedleConfig::compact_schemas`]).
 pub fn needle_schema(schema: &ToolSchema, compact: bool) -> serde_json::Value {
     let mut value = serde_json::to_value(schema).unwrap_or_default();
-    if compact
-        && !KEEP_PARAM_DOCS.contains(&schema.name())
-        && let Some(props) = value
-            .pointer_mut("/parameters/properties")
-            .and_then(serde_json::Value::as_object_mut)
+    if !compact {
+        return value;
+    }
+    // Needle's time grows with prompt length, so send it the essentials: the
+    // first sentence of the tool description, no rarely used optional fields,
+    // and short parameter notes (only where they carry a format it needs).
+    if let Some(desc) = value.get_mut("description")
+        && let Some(text) = desc.as_str()
     {
+        let first = text
+            .split(". ")
+            .next()
+            .unwrap_or(text)
+            .trim_end_matches('.');
+        *desc = serde_json::Value::String(first.to_owned());
+    }
+    let required: Vec<String> = value
+        .pointer("/parameters/required")
+        .and_then(serde_json::Value::as_array)
+        .map(|r| {
+            r.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let keep_docs = KEEP_PARAM_DOCS.contains(&schema.name());
+    if let Some(props) = value
+        .pointer_mut("/parameters/properties")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        props.retain(|name, _| {
+            required.contains(name) || !NEEDLE_SKIPS_PARAMS.contains(&name.as_str())
+        });
         for prop in props.values_mut() {
-            if let Some(obj) = prop.as_object_mut() {
-                obj.remove("description");
-                obj.remove("minimum");
-                obj.remove("maximum");
+            let Some(obj) = prop.as_object_mut() else {
+                continue;
+            };
+            obj.remove("minimum");
+            obj.remove("maximum");
+            match obj.get("description").and_then(serde_json::Value::as_str) {
+                Some(text) if keep_docs => {
+                    let short = shorten(text, 60);
+                    obj.insert("description".to_owned(), serde_json::Value::String(short));
+                }
+                _ => {
+                    obj.remove("description");
+                }
             }
         }
     }
     value
+}
+
+/// Optional parameters Needle doesn't need offered (the LLM still sees them).
+const NEEDLE_SKIPS_PARAMS: &[&str] = &[
+    "location",
+    "notes",
+    "duration_minutes",
+    "list",
+    "label",
+    "tier",
+    "expires",
+    "limit",
+    "days",
+];
+
+/// `text` cut at a word boundary to about `max` characters.
+fn shorten(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let cut: String = text.chars().take(max).collect();
+    match cut.rfind(' ') {
+        Some(i) => format!("{}…", &cut[..i]),
+        None => cut,
+    }
 }
 
 /// Whether `value` is taken from the user's words: some word of 3+ letters in
@@ -954,7 +1016,10 @@ pub fn validate_call(call: &ToolCall, query: &str) -> Option<bool> {
         "system_state" => matches!(action, "lock_screen" | "sleep_display"),
         "app_control" => match action {
             "open" | "quit" => grounded_arg("app"),
-            "dark_mode" => true,
+            // "shut down slack" must not toggle dark mode.
+            "dark_mode" => ["dark", "light", "theme", "mode"]
+                .iter()
+                .any(|w| query.to_lowercase().contains(w)),
             _ => false,
         },
         "shortcuts" => match action {
