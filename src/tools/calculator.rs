@@ -57,9 +57,27 @@ impl CalculatorTool {
 
         self.abacus
             .eval(trimmed)
-            .map(|res| res.to_string())
+            .map(|res| tidy_number(&res.to_string()))
             .map_err(|err| format!("eval error for '{trimmed}': {err}"))
     }
+}
+
+/// Rounds the leading number of an abacus result to 6 decimal places, removing
+/// floating-point noise (`259.20000000000005 m` -> `259.2 m`).
+pub fn tidy_number(result: &str) -> String {
+    let end = result
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+        .unwrap_or(result.len());
+    let (number, rest) = result.split_at(end);
+    if !number.contains('.') {
+        return result.to_owned();
+    }
+    let Ok(value) = number.parse::<f64>() else {
+        return result.to_owned();
+    };
+    let rounded = format!("{value:.6}");
+    let rounded = rounded.trim_end_matches('0').trim_end_matches('.');
+    format!("{rounded}{rest}")
 }
 
 impl Default for CalculatorTool {
