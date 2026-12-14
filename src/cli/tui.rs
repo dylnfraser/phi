@@ -37,7 +37,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::{
     BackendHealth, FernConfig, FernError, LlmBackend, Model, TokenUsage, TurnMetrics,
     cli::{
-        repl::{COMMANDS, SlashCommand, apply_command, help_lines, parse_slash_command},
+        repl::{COMMANDS, SlashCommand, apply_command, parse_slash_command},
         theme::{self, accent, accent_alt, dim, error, muted, subtle, surface, text, warn},
     },
     context::MemoryStore,
@@ -63,6 +63,8 @@ pub fn terminal_supported() -> bool {
     if terminal::enable_raw_mode().is_err() {
         return false;
     }
+    // Before crossterm starts reading input, ask what the background is.
+    theme::probe_background();
     let ok = cursor::position().is_ok();
     let _ = terminal::disable_raw_mode();
     ok
@@ -77,6 +79,8 @@ pub async fn run_tui(
     stt: Option<Box<dyn SttProvider>>,
     speak: bool,
 ) -> Result<(), FernError> {
+    // `terminal_supported` may have learned the real background color.
+    theme::set_mode(config.theme);
     let backend = Arc::clone(model.backend());
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (cancel_tx, cancel_rx) = mpsc::unbounded_channel();
@@ -85,6 +89,11 @@ pub async fn run_tui(
     // Shell approvals can't read stdin while the UI owns the terminal: ask in
     // the input area instead. Runs on a blocking thread, so waiting is fine.
     let confirm_tx = ev_tx.clone();
+    // Say which tool is running ("checking your calendar") instead of "thinking".
+    let activity_tx = ev_tx.clone();
+    crate::tools::needle::set_activity_handler(Some(Arc::new(move |call| {
+        let _ = activity_tx.send(Ev::Activity(activity_label(call)));
+    })));
     crate::tools::dev::set_confirm_handler(Some(Arc::new(move |cmd: &str| {
         let (reply, answer) = std::sync::mpsc::channel();
         if confirm_tx.send(Ev::Confirm(cmd.to_owned(), reply)).is_err() {
@@ -95,6 +104,8 @@ pub async fn run_tui(
             .unwrap_or(false)
     })));
 
+    // Input history lives next to the memory file.
+    let history_path = config.memory_path.with_file_name("input_history.jsonl");
     let worker = tokio::spawn(worker(
         Session {
             model,
@@ -118,6 +129,8 @@ pub async fn run_tui(
     let input_rx = spawn_input_thread();
     let _ = execute!(io::stdout(), EnableBracketedPaste);
     let mut app = App::new();
+    app.smooth = true;
+    app.load_history(history_path);
     app.print_banner();
     let result = app
         .run(&mut terminal, input_rx, ev_rx, cmd_tx, cancel_tx)
@@ -128,6 +141,7 @@ pub async fn run_tui(
     ratatui::restore();
     worker.abort();
     crate::tools::dev::set_confirm_handler(None);
+    crate::tools::needle::set_activity_handler(None);
     result
 }
 
@@ -162,6 +176,8 @@ enum Ev {
     ContextWindow(u32),
     /// A shell command waiting for the user's yes/no.
     Confirm(String, std::sync::mpsc::Sender<bool>),
+    /// A tool started running: what to show while waiting.
+    Activity(String),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -643,6 +659,8 @@ enum Entry {
     Message(Who, String),
     /// The muted line under a reply (timings, "stopped").
     Meta(String),
+    /// The `/help` table.
+    Help,
 }
 
 /// How long the size must stay unchanged before the screen is rebuilt, so a
@@ -669,6 +687,10 @@ const SYSTEM_MARK: &str = "·";
 const ERROR_MARK: &str = "✕";
 /// The gutter: continuation rows (and metadata) line up with the text after a marker.
 const INDENT: &str = "  ";
+/// Most lines of text the input box grows to before scrolling.
+const INPUT_MAX_ROWS: u16 = 5;
+/// Input history entries kept between sessions.
+const HISTORY_LIMIT: usize = 1000;
 /// Cells in the context gauge on the input box's bottom border.
 const GAUGE_CELLS: usize = 10;
 
@@ -703,6 +725,8 @@ struct App {
     height: u16,
     /// Transcript lines waiting to be pushed into terminal scrollback.
     pending: Vec<Line<'static>>,
+    /// Links on those lines, by index into `pending`.
+    pending_links: Vec<(usize, Vec<Link>)>,
     reply: Option<Reply>,
     menu_selected: usize,
     /// Input text the menu was dismissed for (Esc); reopens when it changes.
@@ -717,6 +741,28 @@ struct App {
     log: Vec<Entry>,
     /// Whether the welcome header was printed (and so is reprinted on a rebuild).
     banner: bool,
+    /// What the running turn is doing ("checking your calendar"), if a tool said.
+    activity: Option<String>,
+    /// Where input history is saved between sessions (JSON string per line).
+    history_path: Option<std::path::PathBuf>,
+    /// Ctrl+R history search in progress.
+    search: Option<Search>,
+    /// Reveal streamed text at a steady pace instead of in bursts.
+    smooth: bool,
+    /// Streamed text received but not shown yet.
+    backlog: String,
+    /// A finished turn waiting for its backlog to be shown.
+    deferred: Option<Ev>,
+}
+
+/// Ctrl+R reverse history search.
+#[derive(Clone, Debug, Default)]
+struct Search {
+    query: String,
+    /// Index into the history of the current match.
+    found: Option<usize>,
+    /// The input before searching, restored on cancel.
+    saved: String,
 }
 
 impl App {
@@ -737,6 +783,7 @@ impl App {
             width: 80,
             height: 24,
             pending: Vec::new(),
+            pending_links: Vec::new(),
             reply: None,
             menu_selected: 0,
             menu_dismissed: None,
@@ -745,6 +792,12 @@ impl App {
             printed_any: false,
             log: Vec::new(),
             banner: false,
+            activity: None,
+            history_path: None,
+            search: None,
+            smooth: false,
+            backlog: String::new(),
+            deferred: None,
         }
     }
 
@@ -760,6 +813,9 @@ impl App {
         // The tick only runs while a reply is live; don't replay the ticks
         // missed while idle as a burst of frames when the next one starts.
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Paces the reveal of streamed text (about one frame at 60 Hz).
+        let mut reveal = tokio::time::interval(Duration::from_millis(16));
+        reveal.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut viewport_height = IDLE_HEIGHT;
         let mut menu_was_open = false;
         let start = terminal.size()?;
@@ -821,6 +877,7 @@ impl App {
                     _ = tick.tick(), if self.live_active() => {
                         self.frame = self.frame.wrapping_add(1);
                     }
+                    _ = reveal.tick(), if !self.backlog.is_empty() => self.reveal_step(),
                 }
                 // Apply everything else already queued (a burst of streamed
                 // tokens, fast typing, a paste) before drawing, so the screen
@@ -873,15 +930,32 @@ impl App {
         if self.editor.is_some() {
             return EDITOR_MAX_HEIGHT.min(cap);
         }
+        // The input box grows with its text; the constants assume one line.
+        let extra = self.input_rows() - 1;
         let menu = self.menu().len().min(MENU_ROWS) as u16;
         if menu > 0 {
             // gap + input box + suggestions + gap + key hints.
-            (menu + 6).min(cap)
+            (menu + 6 + extra).min(cap)
         } else if self.live_active() {
-            CHAT_HEIGHT
+            CHAT_HEIGHT + extra
         } else {
-            IDLE_HEIGHT
+            IDLE_HEIGHT + extra
         }
+    }
+
+    /// Columns available for text inside the input box (borders and padding).
+    fn input_width(&self) -> usize {
+        (self.width as usize).saturating_sub(4).max(1)
+    }
+
+    /// Lines of text the input box shows: one per wrapped line, up to
+    /// [`INPUT_MAX_ROWS`] (longer input scrolls inside the box).
+    fn input_rows(&self) -> u16 {
+        if self.search.is_some() {
+            return 1;
+        }
+        let lines = wrap(&self.input_text(), self.input_width()).len();
+        (lines as u16).clamp(1, INPUT_MAX_ROWS)
     }
 
     /// The `chat_only` setting: no model/status bar or reply timings.
@@ -898,7 +972,7 @@ impl App {
 
     /// A reply, spinner, or listening indicator needs the live row.
     fn live_active(&self) -> bool {
-        self.busy || self.listening || self.reply.is_some()
+        self.busy || self.listening || self.reply.is_some() || !self.backlog.is_empty()
     }
 
     /// Pushes finished transcript lines above the pinned area, into scrollback.
@@ -906,10 +980,19 @@ impl App {
     /// above the pinned area, so the input box isn't cleared and redrawn.
     fn flush_pending<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<(), B::Error> {
         let lines = std::mem::take(&mut self.pending);
-        for chunk in lines.chunks(32) {
+        let links = std::mem::take(&mut self.pending_links);
+        for (n, chunk) in lines.chunks(32).enumerate() {
+            let base = n * 32;
             let chunk = chunk.to_vec();
+            let chunk_links: Vec<&(usize, Vec<Link>)> = links
+                .iter()
+                .filter(|(i, _)| (base..base + chunk.len()).contains(i))
+                .collect();
             terminal.insert_before(chunk.len() as u16, |buf| {
                 Paragraph::new(chunk).render(buf.area, buf);
+                for (i, row_links) in chunk_links {
+                    hyperlink_cells(buf, (*i - base) as u16, row_links);
+                }
             })?;
         }
         Ok(())
@@ -972,6 +1055,7 @@ impl App {
     /// Queues the whole transcript again, wrapped to the current width.
     fn relayout(&mut self) {
         self.pending.clear();
+        self.pending_links.clear();
         self.printed_any = false;
         if self.banner {
             self.print_banner();
@@ -984,11 +1068,8 @@ impl App {
         // A reply still streaming: reprint its finished rows at the new width.
         if let Some(text) = self.reply.as_ref().map(|r| r.text.clone()) {
             self.separate();
-            let rows = wrap(&text, self.body_width());
-            let complete = rows.len().saturating_sub(1);
-            for (i, row) in rows.into_iter().take(complete).enumerate() {
-                self.pending.push(Self::body_line(Who::Fern, row, i == 0));
-            }
+            let complete = wrap(&text, self.body_width()).len().saturating_sub(1);
+            self.emit_rows(Who::Fern, &text, 0..complete);
             if let Some(reply) = self.reply.as_mut() {
                 reply.flushed = complete;
             }
@@ -1017,11 +1098,14 @@ impl App {
         match entry {
             Entry::Message(who, text) => {
                 self.separate();
-                for (i, row) in wrap(text, self.body_width()).into_iter().enumerate() {
-                    self.pending.push(Self::body_line(*who, row, i == 0));
-                }
+                self.emit_rows(*who, text, 0..usize::MAX);
             }
             Entry::Meta(meta) => self.pending.push(Self::meta_line(meta.clone())),
+            Entry::Help => {
+                self.separate();
+                let rows = help_rows(self.width as usize);
+                self.pending.extend(rows);
+            }
         }
     }
 
@@ -1043,9 +1127,27 @@ impl App {
         self.printed_any = true;
     }
 
+    /// Queues wrapped rows `range` of a message, with its links styled and
+    /// registered so [`Self::flush_pending`] can make them clickable.
+    fn emit_rows(&mut self, who: Who, text: &str, range: std::ops::Range<usize>) {
+        let rows = wrap(text, self.body_width());
+        let links = row_links(&rows, text);
+        let end = range.end.min(rows.len());
+        for i in range.start.min(end)..end {
+            let row_links = &links[i];
+            if !row_links.is_empty() {
+                self.pending_links
+                    .push((self.pending.len(), row_links.clone()));
+            }
+            self.pending
+                .push(Self::body_line(who, &rows[i], i == 0, row_links));
+        }
+    }
+
     /// One wrapped row of a message. The first row carries the speaker's
-    /// marker in the gutter; the rest line up under its text.
-    fn body_line(who: Who, row: String, first: bool) -> Line<'static> {
+    /// marker in the gutter; the rest line up under its text. Links are
+    /// underlined.
+    fn body_line(who: Who, row: &str, first: bool, links: &[Link]) -> Line<'static> {
         let (mark, mark_style, text_style) = match who {
             Who::User => (USER_MARK, fg(accent_alt()).bold(), fg(text())),
             Who::Fern => ("", Style::new(), Style::new()),
@@ -1057,7 +1159,20 @@ impl App {
         } else {
             Span::raw(INDENT)
         };
-        Line::from(vec![gutter, Span::styled(row, text_style)])
+        let mut spans = vec![gutter];
+        let link_style = text_style.patch(fg(accent_alt())).underlined();
+        let mut at = 0;
+        for link in links {
+            spans.push(Span::styled(row[at..link.start].to_owned(), text_style));
+            spans.push(Span::styled(
+                row[link.start..link.end].to_owned(),
+                link_style,
+            ));
+            at = link.end;
+        }
+        spans.push(Span::styled(row[at..].to_owned(), text_style));
+        spans.retain(|s| !s.content.is_empty());
+        Line::from(spans)
     }
 
     /// Appends a complete labeled message to the transcript.
@@ -1081,14 +1196,12 @@ impl App {
         let width = self.body_width();
         let reply = self.reply.as_mut().unwrap();
         reply.text.push_str(delta);
-        let rows = wrap(&reply.text, width);
-        let complete = rows.len().saturating_sub(1);
+        let complete = wrap(&reply.text, width).len().saturating_sub(1);
         let start = reply.flushed.min(complete);
-        let new_rows: Vec<String> = rows[start..complete].to_vec();
         reply.flushed = complete.max(reply.flushed);
-        for (i, row) in new_rows.into_iter().enumerate() {
-            self.pending
-                .push(Self::body_line(Who::Fern, row, start + i == 0));
+        if start < complete {
+            let text = reply.text.clone();
+            self.emit_rows(Who::Fern, &text, start..complete);
         }
     }
 
@@ -1097,10 +1210,7 @@ impl App {
         let Some(reply) = self.reply.take() else {
             return;
         };
-        let rows = wrap(&reply.text, self.body_width());
-        for (i, row) in rows.into_iter().enumerate().skip(reply.flushed) {
-            self.pending.push(Self::body_line(Who::Fern, row, i == 0));
-        }
+        self.emit_rows(Who::Fern, &reply.text, reply.flushed..usize::MAX);
         self.remember(Entry::Message(Who::Fern, reply.text));
         if let Some(meta) = meta.filter(|m| !m.is_empty()) {
             self.pending.push(Self::meta_line(meta.clone()));
@@ -1118,6 +1228,28 @@ impl App {
     }
 
     fn on_event(&mut self, ev: Ev) {
+        match ev {
+            Ev::Delta(delta) if self.smooth => {
+                self.backlog.push_str(&delta);
+                return;
+            }
+            // Let the backlog finish revealing before wrapping up the turn.
+            Ev::TurnDone(_) if !self.backlog.is_empty() => {
+                self.deferred = Some(ev);
+                return;
+            }
+            Ev::TurnCancelled | Ev::TurnError(_) if !self.backlog.is_empty() => {
+                let rest = std::mem::take(&mut self.backlog);
+                self.stream(&rest);
+            }
+            _ => {}
+        }
+        if matches!(
+            ev,
+            Ev::TurnDone(_) | Ev::TurnCancelled | Ev::TurnError(_) | Ev::Notice(_)
+        ) {
+            self.activity = None;
+        }
         match ev {
             Ev::Delta(delta) => self.stream(&delta),
             Ev::TurnDone(metrics) => {
@@ -1161,6 +1293,7 @@ impl App {
             Ev::Health(health) => self.health = health,
             Ev::ContextWindow(n) => self.context_window = Some(n),
             Ev::Confirm(cmd, reply) => self.confirm = Some((cmd, reply)),
+            Ev::Activity(label) => self.activity = Some(label),
         }
     }
 
@@ -1177,7 +1310,10 @@ impl App {
     /// Menu entries for the current input (empty when closed or dismissed).
     fn menu(&self) -> Vec<MenuItem> {
         let text = self.input_text();
-        if self.busy || self.menu_dismissed.as_deref() == Some(text.as_str()) {
+        if self.busy
+            || self.search.is_some()
+            || self.menu_dismissed.as_deref() == Some(text.as_str())
+        {
             return Vec::new();
         }
         menu_items(&text, &self.status)
@@ -1198,6 +1334,7 @@ impl App {
         }
         if self.history.last().map(String::as_str) != Some(trimmed) {
             self.history.push(trimmed.to_owned());
+            self.save_history_entry(trimmed);
         }
         self.history_pos = None;
         let trimmed = trimmed.to_owned();
@@ -1210,16 +1347,9 @@ impl App {
                 self.editor = Some(Editor::default());
             }
             Some(SlashCommand::Help) => {
-                let lines: Vec<String> = help_lines()
-                    .into_iter()
-                    .chain([
-                        String::new(),
-                        "keys: enter send · alt+enter newline · ↑↓ history · tab complete"
-                            .to_owned(),
-                        "      ctrl+c stop / clear / quit · scroll with your terminal".to_owned(),
-                    ])
-                    .collect();
-                self.block(Who::System, &lines.join("\n"));
+                self.finish_reply(None);
+                self.render_entry(&Entry::Help);
+                self.remember(Entry::Help);
             }
             Some(cmd) => {
                 self.busy = true;
@@ -1242,6 +1372,14 @@ impl App {
         cancel: &UnboundedSender<()>,
     ) {
         match event {
+            Event::Paste(text) if self.search.is_some() => {
+                if let Some(search) = self.search.as_mut() {
+                    search
+                        .query
+                        .extend(text.chars().filter(|c| !c.is_control()));
+                }
+                self.refresh_search(usize::MAX);
+            }
             Event::Paste(text) => {
                 for c in text.chars().filter(|c| *c != '\r') {
                     self.insert(c);
@@ -1249,6 +1387,9 @@ impl App {
             }
             Event::Key(key) if key.kind != KeyEventKind::Release && self.confirm.is_some() => {
                 self.on_confirm_key(key);
+            }
+            Event::Key(key) if key.kind != KeyEventKind::Release && self.search.is_some() => {
+                self.on_search_key(key);
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 if self.editor.is_some() {
@@ -1346,6 +1487,13 @@ impl App {
                 self.input.drain(start..self.cursor);
                 self.cursor = start;
             }
+            KeyCode::Char('r') if ctrl => {
+                self.search = Some(Search {
+                    saved: self.input_text(),
+                    ..Search::default()
+                });
+                self.refresh_search(usize::MAX);
+            }
             KeyCode::Char('a') if ctrl => self.cursor = 0,
             KeyCode::Char('e') if ctrl => self.cursor = self.input.len(),
             KeyCode::Char('j') if ctrl => self.insert('\n'),
@@ -1393,6 +1541,124 @@ impl App {
                 }
                 None => {}
             },
+            _ => {}
+        }
+    }
+
+    /// Shows the next slice of the streamed backlog: a fraction of what's
+    /// waiting, so a burst drains in about a tenth of a second while a
+    /// steady stream shows as it arrives.
+    fn reveal_step(&mut self) {
+        let chars = self.backlog.chars().count();
+        let take = if chars <= 3 { chars } else { chars.div_ceil(6) };
+        let split = self
+            .backlog
+            .char_indices()
+            .nth(take)
+            .map_or(self.backlog.len(), |(i, _)| i);
+        let chunk: String = self.backlog.drain(..split).collect();
+        self.stream(&chunk);
+        if self.backlog.is_empty()
+            && let Some(ev) = self.deferred.take()
+        {
+            self.on_event(ev);
+        }
+    }
+
+    /// Loads saved input history (most recent [`HISTORY_LIMIT`] entries) and
+    /// saves new entries to `path` from now on. A file that has grown well
+    /// past the limit is rewritten with just the kept entries.
+    fn load_history(&mut self, path: std::path::PathBuf) {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            let entries: Vec<String> = raw
+                .lines()
+                .filter_map(|l| serde_json::from_str::<String>(l).ok())
+                .collect();
+            let skip = entries.len().saturating_sub(HISTORY_LIMIT);
+            self.history = entries[skip..].to_vec();
+            if skip > HISTORY_LIMIT {
+                let kept: String = self
+                    .history
+                    .iter()
+                    .filter_map(|e| serde_json::to_string(e).ok())
+                    .map(|l| l + "\n")
+                    .collect();
+                let _ = std::fs::write(&path, kept);
+            }
+        }
+        self.history_path = Some(path);
+    }
+
+    fn save_history_entry(&self, entry: &str) {
+        use std::io::Write as _;
+        let Some(path) = &self.history_path else {
+            return;
+        };
+        let Ok(line) = serde_json::to_string(entry) else {
+            return;
+        };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+
+    /// Points the search at the newest entry before `before` containing the query.
+    fn refresh_search(&mut self, before: usize) {
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        let query = search.query.to_lowercase();
+        let end = before.min(self.history.len());
+        search.found = self.history[..end]
+            .iter()
+            .rposition(|h| h.to_lowercase().contains(&query));
+    }
+
+    /// Keys during a Ctrl+R search: type to search, Ctrl+R for older
+    /// matches, Enter or arrows to take the match, Esc to cancel.
+    fn on_search_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Char('r') if ctrl => {
+                let before = search.found.unwrap_or(self.history.len());
+                if let Some(older) = self.history[..before]
+                    .iter()
+                    .rposition(|h| h.to_lowercase().contains(&search.query.to_lowercase()))
+                {
+                    search.found = Some(older);
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('c' | 'g') if ctrl || key.code == KeyCode::Esc => {
+                let saved = std::mem::take(&mut search.saved);
+                self.search = None;
+                self.set_input(&saved);
+            }
+            KeyCode::Enter | KeyCode::Left | KeyCode::Right | KeyCode::Tab => {
+                let text = search.found.map(|i| self.history[i].clone());
+                let saved = std::mem::take(&mut search.saved);
+                self.search = None;
+                let text = text.unwrap_or(saved);
+                self.set_input(&text);
+                self.menu_dismissed = Some(text);
+            }
+            KeyCode::Backspace => {
+                search.query.pop();
+                self.refresh_search(usize::MAX);
+            }
+            KeyCode::Char(c) if !ctrl => {
+                search.query.push(c);
+                self.refresh_search(usize::MAX);
+            }
             _ => {}
         }
     }
@@ -1503,16 +1769,18 @@ impl App {
         }
         let area = f.area();
         let menu = self.menu();
+        let box_height = self.input_rows() + 2;
         if menu.is_empty() && !self.live_active() {
             let [_gap, input] =
-                Layout::vertical([Constraint::Length(1), Constraint::Length(3)]).areas(area);
+                Layout::vertical([Constraint::Length(1), Constraint::Length(box_height)])
+                    .areas(area);
             self.draw_input(f, input);
         } else if menu.is_empty() {
             // A blank row keeps streaming text from touching the input box.
             let [live, _gap, input] = Layout::vertical([
                 Constraint::Length(1),
                 Constraint::Length(1),
-                Constraint::Length(3),
+                Constraint::Length(box_height),
             ])
             .areas(area);
             self.draw_live(f, live);
@@ -1521,7 +1789,7 @@ impl App {
             // Suggestions open below the input, with key hints under them.
             let [_gap, input, menu_area, _gap2, hints] = Layout::vertical([
                 Constraint::Length(1),
-                Constraint::Length(3),
+                Constraint::Length(box_height),
                 Constraint::Min(1),
                 Constraint::Length(1),
                 Constraint::Length(1),
@@ -1570,7 +1838,10 @@ impl App {
                 Span::styled(SPINNER[self.frame % SPINNER.len()], fg(accent()).bold()),
                 Span::raw(" "),
             ];
-            spans.extend(shimmer("thinking", self.frame));
+            spans.extend(shimmer(
+                self.activity.as_deref().unwrap_or("thinking"),
+                self.frame,
+            ));
             spans.push(Span::styled(elapsed, fg(muted())));
             Line::from(spans)
         } else {
@@ -1634,20 +1905,45 @@ impl App {
         let text = self.input_text();
         let rows = wrap(&text, width);
         let (cur_row, cur_col) = cursor_position(&self.input[..self.cursor], width);
-        let line = if text.is_empty() {
-            Line::from(vec![
+        // Rows shown: all of them, or a window that keeps the cursor in view.
+        let visible = (inner.height as usize).max(1);
+        let first = (cur_row + 1).saturating_sub(visible);
+        let lines: Vec<Line> = if let Some(search) = &self.search {
+            vec![self.search_line(search)]
+        } else if text.is_empty() {
+            vec![Line::from(vec![
                 Span::raw(" "),
                 Span::styled("ask fern anything", fg(muted())),
                 Span::styled(" · ", fg(dim())),
                 Span::styled("/", fg(subtle())),
                 Span::styled(" for commands", fg(muted())),
-            ])
+            ])]
         } else {
-            // One visible row: the one holding the cursor.
-            let row = rows.get(cur_row).cloned().unwrap_or_default();
-            Line::from(vec![Span::raw(" "), Span::styled(row, fg(theme::text()))])
+            rows.iter()
+                .skip(first)
+                .take(visible)
+                .map(|row| {
+                    Line::from(vec![
+                        Span::raw(" "),
+                        Span::styled(row.clone(), fg(theme::text())),
+                    ])
+                })
+                .collect()
         };
 
+        if let Some(search) = &self.search {
+            // The query sits in the top border, with the cursor after it.
+            let label = " search history ";
+            let query = format!("{} ", search.query);
+            block = block.title_top(Line::from(vec![
+                Span::styled(label, fg(muted())),
+                Span::styled(query, fg(theme::text()).bold()),
+            ]));
+            f.render_widget(Paragraph::new(lines).block(block), area);
+            let x = area.x + 1 + (label.width() + search.query.width()) as u16;
+            f.set_cursor_position(Position::new(x, area.y));
+            return;
+        }
         // Top right: how to stop a reply, or where the cursor is in a long input.
         if self.busy {
             block = block.title_top(
@@ -1657,7 +1953,7 @@ impl App {
                 ])
                 .right_aligned(),
             );
-        } else if rows.len() > 1 {
+        } else if rows.len() > visible {
             block = block.title_top(
                 Line::from(Span::styled(
                     format!(" {}/{} ", cur_row + 1, rows.len()),
@@ -1676,8 +1972,42 @@ impl App {
                 block = block.title_bottom(right.right_aligned());
             }
         }
-        f.render_widget(Paragraph::new(line).block(block), area);
-        f.set_cursor_position(Position::new(inner.x + 1 + cur_col as u16, inner.y));
+        f.render_widget(Paragraph::new(lines).block(block), area);
+        f.set_cursor_position(Position::new(
+            inner.x + 1 + cur_col as u16,
+            inner.y + (cur_row - first) as u16,
+        ));
+    }
+
+    /// The current Ctrl+R match with the query highlighted, or "no match".
+    fn search_line(&self, search: &Search) -> Line<'static> {
+        let Some(found) = search.found.map(|i| self.history[i].replace('\n', " ")) else {
+            let what = if self.history.is_empty() {
+                "no history yet"
+            } else {
+                "no match"
+            };
+            return Line::from(vec![Span::raw(" "), Span::styled(what, fg(muted()))]);
+        };
+        let mut spans = vec![Span::raw(" ")];
+        let at = (!search.query.is_empty())
+            .then(|| found.to_lowercase().find(&search.query.to_lowercase()))
+            .flatten()
+            // Lowercasing can shift byte offsets for some scripts; only
+            // highlight when the match lines up with the original.
+            .filter(|&i| {
+                found.is_char_boundary(i) && found.is_char_boundary(i + search.query.len())
+            });
+        match at {
+            Some(i) => {
+                let end = i + search.query.len();
+                spans.push(Span::styled(found[..i].to_owned(), fg(subtle())));
+                spans.push(Span::styled(found[i..end].to_owned(), fg(accent()).bold()));
+                spans.push(Span::styled(found[end..].to_owned(), fg(subtle())));
+            }
+            None => spans.push(Span::styled(found, fg(subtle()))),
+        }
+        Line::from(spans)
     }
 
     /// `● gemma-4-E2B-it · Q8_0`, with the server state when it isn't ready.
@@ -1917,6 +2247,239 @@ fn key_hints(pairs: &[(&str, &str)]) -> Vec<Span<'static>> {
         spans.push(Span::styled(format!(" {what}"), fg(muted())));
     }
     spans
+}
+
+/// The `/help` table: commands grouped by category (name, arguments,
+/// description), then the keys. Descriptions are cut to fit `width`.
+fn help_rows(width: usize) -> Vec<Line<'static>> {
+    let name_w = COMMANDS
+        .iter()
+        .flat_map(|c| {
+            std::iter::once(c.name.len()).chain(c.subcommands.iter().map(|s| s.name.len() + 2))
+        })
+        .max()
+        .unwrap_or(0);
+    let args_w = COMMANDS
+        .iter()
+        .flat_map(|c| {
+            std::iter::once(c.args.len()).chain(c.subcommands.iter().map(|s| s.args.len()))
+        })
+        .max()
+        .unwrap_or(0)
+        .min(28);
+    let row = |name: String, name_style: Style, args: &str, desc: &str| {
+        let used = INDENT.len() + name_w + 2 + args_w + 2;
+        let desc: String = desc.chars().take(width.saturating_sub(used + 1)).collect();
+        let args: String = args.chars().take(28).collect();
+        Line::from(vec![
+            Span::raw(INDENT),
+            Span::styled(format!("{name:<name_w$}  "), name_style),
+            Span::styled(format!("{args:<args_w$}  "), fg(muted())),
+            Span::styled(desc, fg(subtle())),
+        ])
+    };
+    let mut out = Vec::new();
+    let mut category = "";
+    for c in COMMANDS {
+        if c.category != category {
+            if !category.is_empty() {
+                out.push(Line::default());
+            }
+            category = c.category;
+            out.push(Line::from(vec![
+                Span::raw(INDENT),
+                Span::styled(category.to_uppercase(), fg(muted()).bold()),
+            ]));
+        }
+        out.push(row(
+            c.name.to_owned(),
+            fg(theme::text()).bold(),
+            c.args,
+            c.description,
+        ));
+        for s in c.subcommands {
+            out.push(row(
+                format!("  {}", s.name),
+                fg(theme::text()),
+                s.args,
+                s.description,
+            ));
+        }
+    }
+    out.push(Line::default());
+    out.push(Line::from(vec![
+        Span::raw(INDENT),
+        Span::styled("KEYS", fg(muted()).bold()),
+    ]));
+    for keys in [
+        &[
+            ("enter", "send"),
+            ("shift+enter", "new line"),
+            ("tab", "complete"),
+        ][..],
+        &[
+            ("↑↓", "history"),
+            ("ctrl+r", "search history"),
+            ("esc", "stop / clear"),
+        ][..],
+        &[("ctrl+c", "stop / clear / quit"), ("ctrl+u", "clear line")][..],
+    ] {
+        let mut spans = vec![Span::raw(INDENT)];
+        spans.extend(key_hints(keys));
+        out.push(Line::from(spans));
+    }
+    out
+}
+
+/// A URL (or the part of one that fits) on one wrapped row: byte range
+/// `start..end` of the row's text, which starts at display column `col`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Link {
+    start: usize,
+    end: usize,
+    col: usize,
+    url: String,
+}
+
+/// The `http(s)://` URLs in `text`, in order, minus trailing punctuation.
+fn find_urls(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .filter_map(|word| {
+            let at = word.find("https://").or_else(|| word.find("http://"))?;
+            let url =
+                word[at..].trim_end_matches(['.', ',', ')', ']', '!', '?', ';', ':', '"', '\'']);
+            (url.is_ascii() && url.len() > "https://".len()).then(|| url.to_owned())
+        })
+        .collect()
+}
+
+/// For each of `rows` (the wrapped `text`), the links on it. A URL longer
+/// than a row continues at the start of the next one(s).
+fn row_links(rows: &[String], text: &str) -> Vec<Vec<Link>> {
+    let mut urls = find_urls(text).into_iter();
+    let mut next = urls.next();
+    // A URL cut off at the end of the previous row, and how much was placed.
+    let mut open: Option<(String, usize)> = None;
+    let link = |row: &str, start: usize, end: usize, url: &str| Link {
+        start,
+        end,
+        col: row[..start].width(),
+        url: url.to_owned(),
+    };
+    rows.iter()
+        .map(|row| {
+            let mut out = Vec::new();
+            let mut pos = 0;
+            if let Some((url, placed)) = open.take() {
+                let rest = &url[placed..];
+                if row.starts_with(rest) {
+                    out.push(link(row, 0, rest.len(), &url));
+                    pos = rest.len();
+                } else if !row.is_empty() && rest.starts_with(row.as_str()) {
+                    out.push(link(row, 0, row.len(), &url));
+                    open = Some((url.clone(), placed + row.len()));
+                    return out;
+                }
+            }
+            while let Some(url) = next.clone() {
+                let head = &url[..url.len().min(8)];
+                let Some(at) = row[pos..].find(head).map(|i| i + pos) else {
+                    break;
+                };
+                let tail = &row[at..];
+                if tail.starts_with(&url) {
+                    out.push(link(row, at, at + url.len(), &url));
+                    pos = at + url.len();
+                    next = urls.next();
+                } else if url.starts_with(tail) {
+                    out.push(link(row, at, row.len(), &url));
+                    open = Some((url, tail.len()));
+                    next = urls.next();
+                    break;
+                } else {
+                    break;
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+/// Wraps each link's cells on buffer row `y` in an OSC 8 hyperlink, so
+/// terminals that support it open the URL on click. Each cell carries the
+/// full link, so a URL wrapped across rows stays clickable everywhere; the
+/// forced width keeps ratatui from counting the escape bytes as columns.
+fn hyperlink_cells(buf: &mut ratatui::buffer::Buffer, y: u16, links: &[Link]) {
+    use ratatui::buffer::CellDiffOption;
+    let area = buf.area;
+    let one = std::num::NonZeroU16::MIN;
+    for link in links {
+        let x0 = area.x as usize + INDENT.len() + link.col;
+        for x in x0..x0 + (link.end - link.start) {
+            if x >= (area.x + area.width) as usize {
+                break;
+            }
+            let cell = &mut buf[(x as u16, area.y + y)];
+            let symbol = format!("\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\", link.url, cell.symbol());
+            cell.set_symbol(&symbol);
+            cell.set_diff_option(CellDiffOption::ForcedWidth(one));
+        }
+    }
+}
+
+/// What to show while `call` runs: "checking your calendar", "searching the web".
+fn activity_label(call: &crate::tools::ToolCall) -> String {
+    let action = call
+        .arguments
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let writes = [
+        "add",
+        "create",
+        "move",
+        "delete",
+        "remove",
+        "update",
+        "complete",
+        "set",
+        "edit",
+        "rename",
+        "append",
+        "reschedule",
+        "restore",
+    ]
+    .iter()
+    .any(|w| action.starts_with(w));
+    let read_write = |thing: &str| {
+        if writes {
+            format!("updating your {thing}")
+        } else {
+            format!("checking your {thing}")
+        }
+    };
+    match call.name.as_str() {
+        "calendar" => read_write("calendar"),
+        "reminders" => read_write("reminders"),
+        "notes" => read_write("notes"),
+        "memory" if writes => "saving that".to_owned(),
+        "memory" => "remembering".to_owned(),
+        "weather" => "checking the weather".to_owned(),
+        "web_search" => "searching the web".to_owned(),
+        "wikipedia" => "looking it up".to_owned(),
+        "file_search" => "searching your files".to_owned(),
+        "screen_ocr" => "reading your screen".to_owned(),
+        "shell" => "running a command".to_owned(),
+        "git_status" => "checking git".to_owned(),
+        "system_state" => "checking your system".to_owned(),
+        "shortcuts" => "running a shortcut".to_owned(),
+        "timer" => "setting a timer".to_owned(),
+        "volume" => "adjusting the volume".to_owned(),
+        "media_control" => "controlling playback".to_owned(),
+        "app_control" => "working on it".to_owned(),
+        "calculator" => "calculating".to_owned(),
+        other => format!("using {}", other.replace('_', " ")),
+    }
 }
 
 /// `text` with a soft highlight sweeping across it, one cell per frame.
@@ -2670,5 +3233,143 @@ mod tests {
         theme::set_mode(theme::ThemeMode::Dark);
         assert_eq!(*theme::palette(), theme::DARK);
         assert_ne!(theme::LIGHT.text, theme::DARK.text);
+    }
+
+    #[test]
+    fn the_input_box_grows_with_its_text_up_to_a_limit() {
+        let mut app = sample_app();
+        app.width = 40; // 36 columns of text
+        assert_eq!(app.viewport_height(), IDLE_HEIGHT);
+        app.set_input("one\ntwo\nthree");
+        assert_eq!(app.input_rows(), 3);
+        assert_eq!(app.viewport_height(), IDLE_HEIGHT + 2);
+        let text = screen(&app, 40, app.viewport_height());
+        for word in ["one", "two", "three"] {
+            assert!(text.contains(word), "{text}");
+        }
+        app.set_input(&"word ".repeat(80));
+        assert_eq!(app.input_rows(), INPUT_MAX_ROWS);
+        let text = screen(&app, 40, app.viewport_height());
+        // The cursor's row (the last) is in view, with a position marker.
+        assert!(text.contains("/12 "), "{text}");
+    }
+
+    #[test]
+    fn urls_are_found_across_wrapped_rows() {
+        let text = "see https://example.com/a/very/long/path/to/a/page, ok";
+        let rows = wrap(text, 16);
+        let links = row_links(&rows, text);
+        let url = "https://example.com/a/very/long/path/to/a/page";
+        // Every piece of the URL is linked, and nothing else is.
+        let linked: String = rows
+            .iter()
+            .zip(&links)
+            .flat_map(|(row, ls)| ls.iter().map(move |l| row[l.start..l.end].to_owned()))
+            .collect();
+        assert_eq!(linked, url);
+        assert!(links.iter().flatten().all(|l| l.url == url));
+        assert_eq!(
+            find_urls("go to http://a.io. or https://b.dev/x)"),
+            vec!["http://a.io", "https://b.dev/x"]
+        );
+    }
+
+    #[test]
+    fn links_become_osc8_hyperlinks_in_scrollback() {
+        let (mut app, mut terminal) = printed(60, 20, 0);
+        app.block(Who::Fern, "docs at https://fern.dev/start now");
+        app.flush_pending(&mut terminal).unwrap();
+        let backend = terminal.backend();
+        let cells: Vec<String> = backend
+            .buffer()
+            .content
+            .iter()
+            .chain(&backend.scrollback().content)
+            .map(|c| c.symbol().to_owned())
+            .collect();
+        let linked = cells
+            .iter()
+            .filter(|s| s.starts_with("\x1b]8;;https://fern.dev/start\x1b\\"))
+            .count();
+        assert_eq!(linked, "https://fern.dev/start".len());
+    }
+
+    #[test]
+    fn history_persists_and_ctrl_r_searches_it() {
+        let (cmds, _rx) = mpsc::unbounded_channel();
+        let (cancel, _crx) = mpsc::unbounded_channel();
+        let path = std::env::temp_dir().join(format!("fern-history-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+
+        let mut app = sample_app();
+        app.load_history(path.clone());
+        for text in ["add piano at 6", "what's the weather", "line one\nline two"] {
+            app.set_input(text);
+            app.submit(&cmds);
+            app.busy = false;
+        }
+
+        // A new session sees the same history.
+        let mut app = sample_app();
+        app.load_history(path.clone());
+        assert_eq!(
+            app.history,
+            vec!["add piano at 6", "what's the weather", "line one\nline two"]
+        );
+
+        press(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            &cmds,
+            &cancel,
+        );
+        for c in "pia".chars() {
+            press(&mut app, key(KeyCode::Char(c)), &cmds, &cancel);
+        }
+        let text = screen(&app, 80, app.viewport_height());
+        assert!(text.contains("search history pia"), "{text}");
+        assert!(text.contains("add piano at 6"), "{text}");
+        press(&mut app, key(KeyCode::Enter), &cmds, &cancel);
+        assert!(app.search.is_none());
+        assert_eq!(app.input_text(), "add piano at 6");
+
+        // Esc restores what was typed before searching.
+        app.set_input("draft");
+        press(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            &cmds,
+            &cancel,
+        );
+        press(&mut app, key(KeyCode::Char('z')), &cmds, &cancel);
+        assert!(screen(&app, 80, app.viewport_height()).contains("no match"));
+        press(&mut app, key(KeyCode::Esc), &cmds, &cancel);
+        assert_eq!(app.input_text(), "draft");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn smooth_streaming_reveals_bursts_gradually_and_finishes_in_order() {
+        let mut app = sample_app();
+        app.smooth = true;
+        app.busy = true;
+        app.on_event(Ev::Delta("a burst of text that arrived all at once".into()));
+        app.on_event(Ev::TurnDone(None));
+        // Nothing shown yet, and the turn isn't wrapped up before its text.
+        assert!(app.reply.is_none() && app.busy);
+        app.reveal_step();
+        let shown = app.reply.as_ref().unwrap().text.clone();
+        assert!(!shown.is_empty() && shown.len() < 40, "{shown:?}");
+        let mut steps = 1;
+        while !app.backlog.is_empty() {
+            app.reveal_step();
+            steps += 1;
+        }
+        assert!(steps > 3 && steps < 30, "{steps}");
+        assert!(
+            !app.busy && app.reply.is_none(),
+            "turn finished after the text"
+        );
+        assert!(transcript(&app).contains("a burst of text that arrived all at once"));
     }
 }
