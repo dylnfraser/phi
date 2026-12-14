@@ -535,8 +535,14 @@ pub fn names_a_day(raw: &str) -> bool {
 }
 
 /// Whether a date/time phrase includes a time of day ("3pm", "15:00",
-/// "noon", "tonight"), as opposed to only a day ("friday", "dec 20").
+/// "noon", "tonight", "7-10 pm"), as opposed to only a day ("friday", "dec
+/// 20", "in 2 days").
 pub fn has_clock_time(raw: &str) -> bool {
+    const UNITS: &[&str] = &[
+        "day", "days", "week", "weeks", "wk", "wks", "month", "months", "year", "years", "hour",
+        "hours", "hr", "hrs", "minute", "minutes", "min", "mins", "second", "seconds", "sec",
+        "secs",
+    ];
     let lower = raw.to_lowercase();
     let words: Vec<&str> = lower
         .split(|c: char| c.is_whitespace() || c == ',')
@@ -546,16 +552,58 @@ pub fn has_clock_time(raw: &str) -> bool {
     words.iter().enumerate().any(|(i, w)| {
         let part_of_date = (i > 0 && month_day(words[i - 1], Some(w), today).is_some())
             || month_day(w, words.get(i + 1).copied(), today).is_some()
-            || w.contains('-')
+            // The year in "dec 20 2025".
+            || (i > 1 && w.len() == 4 && month_day(words[i - 2], Some(words[i - 1]), today).is_some())
             || w.contains('/');
-        (w.chars().next().is_some_and(|c| c.is_ascii_digit()) && !part_of_date)
+        let counts_something = words.get(i + 1).is_some_and(|n| UNITS.contains(n));
+        let clock = match w.split_once('-') {
+            // "7-10", "7:30-8pm": a time range; "2024-12-20": a date.
+            Some((from, to)) => looks_like_clock(from) && looks_like_clock(to),
+            None => looks_like_clock(w),
+        };
+        (clock && !part_of_date && !counts_something)
             || matches!(
                 *w,
-                "noon" | "midnight" | "morning" | "afternoon" | "evening" | "night" | "tonight"
+                "am" | "pm"
+                    | "noon"
+                    | "midnight"
+                    | "morning"
+                    | "afternoon"
+                    | "evening"
+                    | "night"
+                    | "tonight"
             )
-            || w.ends_with("am")
-            || w.ends_with("pm")
     })
+}
+
+/// Whether one word reads as a clock time: "6", "6:30", "1600", "6pm",
+/// "6:30am", "@7". Not "2nd", "team", or "2024".
+fn looks_like_clock(word: &str) -> bool {
+    let word = word.strip_prefix('@').unwrap_or(word);
+    let split = word
+        .find(|c: char| !c.is_ascii_digit() && c != ':')
+        .unwrap_or(word.len());
+    let (num, suffix) = word.split_at(split);
+    if !matches!(suffix, "" | "am" | "pm" | "a" | "p" | "a.m." | "p.m.") {
+        return false;
+    }
+    match num.split_once(':') {
+        Some((h, m)) => {
+            (1..=2).contains(&h.len())
+                && h.chars().all(|c| c.is_ascii_digit())
+                && m.len() == 2
+                && m.chars().all(|c| c.is_ascii_digit())
+        }
+        None => {
+            let value: Option<u32> = num.parse().ok();
+            match num.len() {
+                1 | 2 => value.is_some_and(|v| v <= 24),
+                // "930", "1600": a time without a colon.
+                3 | 4 => value.is_some_and(|v| v % 100 < 60 && v / 100 <= 24),
+                _ => false,
+            }
+        }
+    }
 }
 
 /// A start time the user gave without a day is the next one coming up: "6:30

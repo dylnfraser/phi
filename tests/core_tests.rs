@@ -3867,3 +3867,34 @@ async fn schedule_questions_always_look_at_the_calendar() {
         "{system}"
     );
 }
+
+#[test]
+fn clock_times_are_told_apart_from_days_and_words() {
+    use fern::tools::productivity::has_clock_time;
+    for timed in [
+        "6",
+        "6:30",
+        "at 6pm",
+        "1600",
+        "7-10 pm",
+        "7:30-8",
+        "noon",
+        "tonight",
+        "friday at 2",
+    ] {
+        assert!(has_clock_time(timed), "{timed:?} has a time");
+    }
+    for dayonly in [
+        "friday",
+        "dec 20",
+        "dec 20 2025",
+        "in 2 days",
+        "the 2nd",
+        "team",
+        "with sam",
+        "2024-12-20",
+        "next wk",
+    ] {
+        assert!(!has_clock_time(dayonly), "{dayonly:?} has no time");
+    }
+}
