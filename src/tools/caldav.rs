@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use crate::{
     BoxFuture,
     tools::{
-        Tool, ToolOutput, ToolSchema,
+        Tool, ToolOutput, ToolSchema, Undo, UndoSlot,
         productivity::{fuzzy_match_title, parse_datetime_input},
     },
 };
@@ -738,6 +738,7 @@ pub struct CalDavCalendarTool {
     schema: ToolSchema,
     client: DavClient,
     direct: bool,
+    undo: UndoSlot,
 }
 
 impl CalDavCalendarTool {
@@ -745,14 +746,18 @@ impl CalDavCalendarTool {
         Self {
             schema: ToolSchema::new(
                 "calendar",
-                "Check today's, tomorrow's, or upcoming schedule in your calendar, or create/delete calendar events.",
+                "Check the schedule in your calendar (today, tomorrow, a given day, or the next N days), or create/delete calendar events.",
                 json!({
                     "type": "object",
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["today", "tomorrow", "upcoming", "create", "delete"],
+                            "enum": ["today", "tomorrow", "day", "upcoming", "create", "delete"],
                             "description": "Calendar action"
+                        },
+                        "date": {
+                            "type": "string",
+                            "description": "The day to show for 'day' ('friday', 'dec 20', '2026-12-20')"
                         },
                         "days": {
                             "type": "integer",
@@ -791,6 +796,7 @@ impl CalDavCalendarTool {
             ),
             client: DavClient::new(config),
             direct: true,
+            undo: UndoSlot::default(),
         }
     }
 
@@ -807,6 +813,21 @@ impl CalDavCalendarTool {
         }
     }
 
+    /// Events from yesterday through the next 90 days.
+    async fn nearby_events(&self, collection: &str) -> Result<Vec<Resource>, String> {
+        let now = Utc::now();
+        self.client
+            .report(
+                collection,
+                "VEVENT",
+                Some((
+                    now - chrono::Duration::days(1),
+                    now + chrono::Duration::days(90),
+                )),
+            )
+            .await
+    }
+
     fn collection(&self) -> Result<String, String> {
         self.client
             .config
@@ -817,6 +838,28 @@ impl CalDavCalendarTool {
     }
 }
 
+/// The event's UID, if it has one.
+fn uid_of(c: &IcalComponent) -> Option<String> {
+    c.text("UID")
+}
+
+/// "'title', Mon Dec 14, 6:00-7:00 PM" for an event component.
+fn describe_event(c: &IcalComponent) -> String {
+    match (c.start(), c.get("DTEND").and_then(parse_ical_datetime)) {
+        (Some(start), Some(end)) => format!(
+            "'{}', {}",
+            c.summary(),
+            crate::apple::eventkit::format_span(start.naive_local(), end.naive_local())
+        ),
+        (Some(start), None) => format!(
+            "'{}', {}",
+            c.summary(),
+            start.format("%a %b %-d, %-I:%M %p")
+        ),
+        _ => format!("'{}'", c.summary()),
+    }
+}
+
 impl Tool for CalDavCalendarTool {
     fn id(&self) -> &str {
         "calendar"
@@ -824,6 +867,10 @@ impl Tool for CalDavCalendarTool {
 
     fn schema(&self) -> &ToolSchema {
         &self.schema
+    }
+
+    fn take_undo(&self) -> Option<Undo> {
+        self.undo.take()
     }
 
     fn execute(&self, args: Value) -> BoxFuture<'_, Result<ToolOutput, String>> {
@@ -837,6 +884,7 @@ impl Tool for CalDavCalendarTool {
             .clamp(1, 30) as i64;
         let title = str_arg(&args, "title").unwrap_or_default();
         let start = str_arg(&args, "start");
+        let date = str_arg(&args, "date");
         let duration_minutes = args
             .get("duration_minutes")
             .and_then(Value::as_i64)
@@ -844,20 +892,33 @@ impl Tool for CalDavCalendarTool {
             .max(5);
         let location = str_arg(&args, "location");
         let notes = str_arg(&args, "notes");
+        // Undo calls address events by UID (not part of the public schema).
+        let id = str_arg(&args, "id");
 
         Box::pin(async move {
+            self.undo.clear();
             match action.as_str() {
-                "today" | "tomorrow" | "upcoming" => {
+                "today" | "tomorrow" | "upcoming" | "day" => {
+                    let today = Local::now().date_naive();
                     let (offset, span, label) = match action.as_str() {
                         "today" => (0, 1, "today".to_owned()),
                         "tomorrow" => (1, 1, "tomorrow".to_owned()),
+                        "day" => {
+                            let raw = date
+                                .as_deref()
+                                .or(start.as_deref())
+                                .ok_or("which day? ('date' is missing, e.g. 'friday')")?;
+                            let day = parse_datetime_input(raw)?.date();
+                            (
+                                (day - today).num_days(),
+                                1,
+                                day.format("%a %b %-d").to_string(),
+                            )
+                        }
                         _ => (0, days, format!("next {days} days")),
                     };
                     let collection = self.collection()?;
-                    let midnight = Local::now()
-                        .date_naive()
-                        .and_hms_opt(0, 0, 0)
-                        .ok_or("invalid date")?;
+                    let midnight = today.and_hms_opt(0, 0, 0).ok_or("invalid date")?;
                     let from = to_utc(midnight)? + chrono::Duration::days(offset);
                     let to = from + chrono::Duration::days(span);
                     let resources = self
@@ -895,36 +956,104 @@ impl Tool for CalDavCalendarTool {
                     self.client
                         .put(&item_url(&collection, &uid), body, None)
                         .await?;
-                    Ok(self.wrap(format!(
-                        "created calendar event '{title}' starting {start_raw} ({duration_minutes}m)"
-                    )))
+                    // Read it back: only report what the server actually has.
+                    let window = (
+                        start_utc - chrono::Duration::minutes(1),
+                        end_utc + chrono::Duration::minutes(1),
+                    );
+                    let saved = self
+                        .client
+                        .report(&collection, "VEVENT", Some(window))
+                        .await?
+                        .into_iter()
+                        .flat_map(|r| r.components)
+                        .find(|c| uid_of(c).as_deref() == Some(uid.as_str()))
+                        .ok_or("the server accepted the event but it isn't in the calendar")?;
+                    self.undo.set(
+                        format!("removed {}", describe_event(&saved)),
+                        "calendar",
+                        json!({ "action": "delete", "id": uid }),
+                    );
+                    Ok(self.wrap(format!("added {}", describe_event(&saved))))
                 }
                 "delete" => {
-                    if title.is_empty() {
+                    if id.is_none() && title.is_empty() {
                         return Err("calendar delete requires 'title'".to_owned());
                     }
                     let collection = self.collection()?;
-                    let now = Utc::now();
-                    let resources = self
-                        .client
-                        .report(
-                            &collection,
-                            "VEVENT",
-                            Some((
-                                now - chrono::Duration::days(1),
-                                now + chrono::Duration::days(90),
-                            )),
-                        )
-                        .await?;
-                    match best_match(&title, &resources, |_| true) {
-                        Some((resource, matched)) => {
-                            self.client
-                                .delete(&resource.url, resource.etag.as_deref())
-                                .await?;
-                            Ok(self.wrap(format!("deleted calendar event: {matched}")))
+                    let resources = self.nearby_events(&collection).await?;
+                    let (resource, component) = if let Some(id) = &id {
+                        resources
+                            .iter()
+                            .find_map(|r| {
+                                r.components
+                                    .iter()
+                                    .find(|c| uid_of(c).as_deref() == Some(id.as_str()))
+                                    .map(|c| (r, c))
+                            })
+                            .ok_or("that event no longer exists")?
+                    } else {
+                        if title.is_empty() {
+                            return Err("calendar delete requires 'title'".to_owned());
                         }
-                        None => Ok(self.wrap(format!("no calendar event matching '{title}'"))),
+                        let q = title.to_lowercase();
+                        let containing: Vec<(&Resource, &IcalComponent)> = resources
+                            .iter()
+                            .flat_map(|r| r.components.iter().map(move |c| (r, c)))
+                            .filter(|(_, c)| c.summary().to_lowercase().contains(&q))
+                            .collect();
+                        match containing.len() {
+                            1 => containing[0],
+                            n if n > 1 => {
+                                let names: Vec<String> = containing
+                                    .iter()
+                                    .take(5)
+                                    .map(|(_, c)| describe_event(c))
+                                    .collect();
+                                return Err(format!(
+                                    "several calendar events match '{title}': {}. ask the user which one",
+                                    names.join("; ")
+                                ));
+                            }
+                            _ => {
+                                let (resource, matched) = best_match(&title, &resources, |_| true)
+                                    .ok_or_else(|| {
+                                        format!("no calendar event matching '{title}'")
+                                    })?;
+                                let component = resource
+                                    .components
+                                    .iter()
+                                    .find(|c| c.summary() == matched)
+                                    .ok_or("event changed while deleting")?;
+                                (resource, component)
+                            }
+                        }
+                    };
+                    self.client
+                        .delete(&resource.url, resource.etag.as_deref())
+                        .await?;
+                    if let Some(start) = component.start() {
+                        let end = component.get("DTEND").and_then(parse_ical_datetime);
+                        let minutes = end.map_or(60, |e| (e - start).num_minutes().max(5));
+                        let mut undo = json!({
+                            "action": "create",
+                            "title": component.summary(),
+                            "start": start.naive_local().format("%Y-%m-%d %H:%M").to_string(),
+                            "duration_minutes": minutes,
+                        });
+                        if let Some(loc) = component.text("LOCATION") {
+                            undo["location"] = json!(loc);
+                        }
+                        if let Some(desc) = component.text("DESCRIPTION") {
+                            undo["notes"] = json!(desc);
+                        }
+                        self.undo.set(
+                            format!("restored {}", describe_event(component)),
+                            "calendar",
+                            undo,
+                        );
                     }
+                    Ok(self.wrap(format!("deleted {}", describe_event(component))))
                 }
                 other => Err(format!("unknown calendar action '{other}'")),
             }
@@ -937,6 +1066,7 @@ pub struct CalDavRemindersTool {
     schema: ToolSchema,
     client: DavClient,
     direct: bool,
+    undo: UndoSlot,
 }
 
 impl CalDavRemindersTool {
@@ -975,6 +1105,7 @@ impl CalDavRemindersTool {
             ),
             client: DavClient::new(config),
             direct: true,
+            undo: UndoSlot::default(),
         }
     }
 
@@ -1010,6 +1141,10 @@ impl Tool for CalDavRemindersTool {
         &self.schema
     }
 
+    fn take_undo(&self) -> Option<Undo> {
+        self.undo.take()
+    }
+
     fn execute(&self, args: Value) -> BoxFuture<'_, Result<ToolOutput, String>> {
         let action = str_arg(&args, "action")
             .unwrap_or_else(|| "list".to_owned())
@@ -1017,8 +1152,11 @@ impl Tool for CalDavRemindersTool {
         let title = str_arg(&args, "title").unwrap_or_default();
         let due = str_arg(&args, "due");
         let notes = str_arg(&args, "notes");
+        // Undo calls address tasks by UID (not part of the public schema).
+        let id = str_arg(&args, "id");
 
         Box::pin(async move {
+            self.undo.clear();
             match action.as_str() {
                 "create" => {
                     if title.is_empty() {
@@ -1034,11 +1172,25 @@ impl Tool for CalDavRemindersTool {
                     self.client
                         .put(&item_url(&collection, &uid), body, None)
                         .await?;
-                    let suffix = due
-                        .as_deref()
-                        .map(|d| format!(" (due {d})"))
+                    // Read it back: only report what the server actually has.
+                    let saved = self
+                        .client
+                        .report(&collection, "VTODO", None)
+                        .await?
+                        .into_iter()
+                        .flat_map(|r| r.components)
+                        .find(|c| uid_of(c).as_deref() == Some(uid.as_str()))
+                        .ok_or("the server accepted the reminder but it isn't in the list")?;
+                    let suffix = saved
+                        .due()
+                        .map(|d| format!(", due {}", d.format("%a %b %-d, %-I:%M %p")))
                         .unwrap_or_default();
-                    Ok(self.wrap(format!("created reminder: {title}{suffix}")))
+                    self.undo.set(
+                        format!("removed reminder '{}'", saved.summary()),
+                        "reminders",
+                        json!({ "action": "delete", "id": uid }),
+                    );
+                    Ok(self.wrap(format!("added reminder '{}'{suffix}", saved.summary())))
                 }
                 "list" => {
                     let collection = self.collection()?;
@@ -1069,15 +1221,34 @@ impl Tool for CalDavRemindersTool {
                                 .await?;
                             Ok(self.wrap(format!("completed reminder: {matched}")))
                         }
-                        None => Ok(self.wrap(format!("no open reminder matching '{title}'"))),
+                        None => Err(format!("no open reminder matching '{title}'")),
                     }
                 }
                 "delete" => {
+                    let collection = self.collection()?;
+                    let resources = self.client.report(&collection, "VTODO", None).await?;
+                    if let Some(id) = &id {
+                        let resource = resources
+                            .iter()
+                            .find(|r| {
+                                r.components
+                                    .iter()
+                                    .any(|c| uid_of(c).as_deref() == Some(id.as_str()))
+                            })
+                            .ok_or("that reminder no longer exists")?;
+                        self.client
+                            .delete(&resource.url, resource.etag.as_deref())
+                            .await?;
+                        let name = resource
+                            .components
+                            .first()
+                            .map(IcalComponent::summary)
+                            .unwrap_or_default();
+                        return Ok(self.wrap(format!("deleted reminder '{name}'")));
+                    }
                     if title.is_empty() {
                         return Err("missing reminder 'title' to delete".to_owned());
                     }
-                    let collection = self.collection()?;
-                    let resources = self.client.report(&collection, "VTODO", None).await?;
                     match best_match(&title, &resources, |_| true) {
                         Some((resource, matched)) => {
                             self.client
@@ -1085,7 +1256,7 @@ impl Tool for CalDavRemindersTool {
                                 .await?;
                             Ok(self.wrap(format!("deleted reminder: {matched}")))
                         }
-                        None => Ok(self.wrap(format!("no reminder matching '{title}'"))),
+                        None => Err(format!("no reminder matching '{title}'")),
                     }
                 }
                 other => Err(format!("unknown reminders action '{other}'")),

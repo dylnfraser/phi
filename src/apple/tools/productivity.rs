@@ -1,16 +1,22 @@
 //! Apple Reminders, Calendar, and Notes tools (EventKit with AppleScript fallback).
+//!
+//! Every change is read back from the store before Fern reports it, so a reply
+//! like "added 'piano practice' on Work, Mon Dec 14, 6:00-7:00 PM" means the
+//! event exists. Changes made through EventKit record how to undo them.
 
-use chrono::NaiveDateTime;
+use chrono::{Local, NaiveDateTime};
 use serde_json::{Value, json};
 
 use crate::{
     BoxFuture,
     apple::{
         AppleBackend, escape_applescript,
-        eventkit::{self, NewEvent, NewReminder},
+        eventkit::{
+            self, EventInfo, EventQuery, NewEvent, NewReminder, ReminderInfo, single_match,
+        },
         run_osascript,
     },
-    tools::{Tool, ToolOutput, ToolSchema, productivity::parse_datetime_input},
+    tools::{Tool, ToolOutput, ToolSchema, Undo, UndoSlot, productivity::parse_datetime_input},
 };
 
 /// Generates a locale-independent AppleScript block assigning `dt` to variable `var_name`.
@@ -35,12 +41,32 @@ pub fn applescript_date_block(var_name: &str, dt: NaiveDateTime) -> String {
     )
 }
 
-/// Creates, lists, completes, or deletes tasks in Apple Reminders via EventKit/AppleScript.
-/// Defaults to `ToolOutput::Direct` to avoid waking the LLM for deterministic actions.
+/// A trimmed, non-empty string argument.
+fn str_arg(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Format for times passed back into tools (undo calls), which
+/// `parse_datetime_input` reads exactly.
+fn exact_time(dt: NaiveDateTime) -> String {
+    dt.format("%Y-%m-%d %H:%M").to_string()
+}
+
+const NEEDS_EVENTKIT: &str =
+    "this needs native Calendar/Reminders access (EventKit), which isn't available here";
+
+/// Creates, lists, completes, reschedules, or deletes tasks in Apple Reminders
+/// via EventKit/AppleScript. Defaults to `ToolOutput::Direct` to avoid waking
+/// the LLM for deterministic actions.
 pub struct RemindersTool {
     schema: ToolSchema,
     direct: bool,
     backend: AppleBackend,
+    undo: UndoSlot,
 }
 
 impl RemindersTool {
@@ -48,22 +74,22 @@ impl RemindersTool {
         Self {
             schema: ToolSchema::new(
                 "reminders",
-                "Create, list, complete, or delete tasks in Apple Reminders (with optional due date, list name, and notes).",
+                "Create, list, complete, reschedule, or delete tasks in Apple Reminders (with optional due date, list name, and notes).",
                 json!({
                     "type": "object",
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["create", "list", "complete", "delete"],
+                            "enum": ["create", "list", "complete", "reschedule", "delete"],
                             "description": "Reminder action"
                         },
                         "title": {
                             "type": "string",
-                            "description": "Title of the reminder (required for create/complete/delete)"
+                            "description": "Title of the reminder (required for create/complete/reschedule/delete)"
                         },
                         "due": {
                             "type": "string",
-                            "description": "Optional due date/time ('YYYY-MM-DD HH:MM', 'tomorrow at 3pm', 'in 20 minutes')"
+                            "description": "Due date/time ('YYYY-MM-DD HH:MM', 'tomorrow at 3pm', 'in 20 minutes'); the new one for reschedule"
                         },
                         "list": {
                             "type": "string",
@@ -79,6 +105,7 @@ impl RemindersTool {
             ),
             direct: true,
             backend: AppleBackend::default(),
+            undo: UndoSlot::default(),
         }
     }
 
@@ -100,6 +127,41 @@ impl RemindersTool {
             ToolOutput::Context(text)
         }
     }
+
+    /// The one reminder `id` or `title` refers to (EventKit only).
+    async fn target(
+        &self,
+        id: Option<String>,
+        title: &str,
+        include_completed: bool,
+    ) -> Result<ReminderInfo, String> {
+        if let Some(id) = id {
+            return eventkit::get_reminder(id)
+                .await
+                .map_err(|_| "that reminder no longer exists".to_owned());
+        }
+        if title.is_empty() {
+            return Err("which reminder? ('title' is missing)".to_owned());
+        }
+        let matches = eventkit::find_reminders(title.to_owned(), include_completed).await?;
+        single_match(matches, &format!("reminder matching '{title}'"), |r| {
+            r.describe()
+        })
+    }
+
+    fn recreate_args(r: &ReminderInfo) -> Value {
+        let mut args = json!({ "action": "create", "title": r.title });
+        if let Some(due) = r.due {
+            args["due"] = json!(exact_time(due));
+        }
+        if let Some(list) = &r.list {
+            args["list"] = json!(list);
+        }
+        if let Some(notes) = &r.notes {
+            args["notes"] = json!(notes);
+        }
+        args
+    }
 }
 
 impl Default for RemindersTool {
@@ -117,92 +179,78 @@ impl Tool for RemindersTool {
         &self.schema
     }
 
+    fn take_undo(&self) -> Option<Undo> {
+        self.undo.take()
+    }
+
     fn execute(&self, args: Value) -> BoxFuture<'_, Result<ToolOutput, String>> {
-        let action = args
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("list")
+        let action = str_arg(&args, "action")
+            .unwrap_or_else(|| "list".to_owned())
             .to_ascii_lowercase();
-        let title = args
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_owned();
-        let due = args
-            .get("due")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let list_name = args
-            .get("list")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let notes = args
-            .get("notes")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        let title = str_arg(&args, "title").unwrap_or_default();
+        let due = str_arg(&args, "due");
+        let list_name = str_arg(&args, "list");
+        let notes = str_arg(&args, "notes");
+        // Undo calls address reminders by id (not part of the public schema).
+        let id = str_arg(&args, "id");
 
         Box::pin(async move {
+            self.undo.clear();
+            let native = self.backend.use_native(eventkit::AVAILABLE)?;
             match action.as_str() {
                 "create" => {
                     if title.is_empty() {
                         return Err("missing reminder 'title'".to_owned());
                     }
-                    let due_dt = match &due {
-                        Some(due_raw) => Some(parse_datetime_input(due_raw)?),
-                        None => None,
-                    };
+                    let due_dt = due.as_deref().map(parse_datetime_input).transpose()?;
 
-                    if self.backend.use_native(eventkit::AVAILABLE)? {
-                        eventkit::create_reminder(NewReminder {
+                    if native {
+                        let saved = eventkit::create_reminder(NewReminder {
                             title: title.clone(),
                             due: due_dt,
                             list: list_name.clone(),
                             notes: notes.clone(),
                         })
                         .await?;
-                    } else {
-                        let safe_title = escape_applescript(&title);
-                        let mut props = vec![format!("name:\"{safe_title}\"")];
-                        if let Some(body) = &notes {
-                            props.push(format!("body:\"{}\"", escape_applescript(body)));
-                        }
-
-                        let date_setup = if let Some(dt) = due_dt {
-                            props.push("remind me date:dueDate".to_owned());
-                            format!("{}\n", applescript_date_block("dueDate", dt))
-                        } else {
-                            String::new()
-                        };
-
-                        let target = match &list_name {
-                            Some(l) => format!("list \"{}\"", escape_applescript(l)),
-                            None => "default list".to_owned(),
-                        };
-
-                        let script = format!(
-                            "{date_setup}tell application \"Reminders\"\n\
-                             \tmake new reminder at end of {target} with properties {{{}}}\n\
-                             end tell",
-                            props.join(", ")
+                        self.undo.set(
+                            format!("removed reminder {}", saved.describe()),
+                            "reminders",
+                            json!({ "action": "delete", "id": saved.id }),
                         );
-                        run_osascript(&script).await?;
+                        return Ok(self.wrap_output(format!("added reminder {}", saved.describe())));
                     }
 
-                    let suffix = due
-                        .as_deref()
-                        .map(|d| format!(" (due {d})"))
+                    let safe_title = escape_applescript(&title);
+                    let mut props = vec![format!("name:\"{safe_title}\"")];
+                    if let Some(body) = &notes {
+                        props.push(format!("body:\"{}\"", escape_applescript(body)));
+                    }
+                    let date_setup = if let Some(dt) = due_dt {
+                        props.push("remind me date:dueDate".to_owned());
+                        format!("{}\n", applescript_date_block("dueDate", dt))
+                    } else {
+                        String::new()
+                    };
+                    let target = match &list_name {
+                        Some(l) => format!("list \"{}\"", escape_applescript(l)),
+                        None => "default list".to_owned(),
+                    };
+                    // Return the list it landed in, as confirmation it exists.
+                    let script = format!(
+                        "{date_setup}tell application \"Reminders\"\n\
+                         \tset newReminder to make new reminder at end of {target} with properties {{{}}}\n\
+                         \treturn name of container of newReminder\n\
+                         end tell",
+                        props.join(", ")
+                    );
+                    let list = run_osascript(&script).await?;
+                    let suffix = due_dt
+                        .map(|d| format!(", due {}", d.format("%a %b %-d, %-I:%M %p")))
                         .unwrap_or_default();
-                    Ok(self.wrap_output(format!("created reminder: {title}{suffix}")))
+                    Ok(self.wrap_output(format!("added reminder '{title}' in {list}{suffix}")))
                 }
                 "list" => {
-                    let out = if self.backend.use_native(eventkit::AVAILABLE)? {
+                    let out = if native {
                         eventkit::list_reminders(list_name.clone()).await?
                     } else {
                         let target = match &list_name {
@@ -224,58 +272,100 @@ impl Tool for RemindersTool {
                         Ok(self.wrap_output(format!("open reminders: {out}")))
                     }
                 }
-                "complete" => {
+                "complete" | "uncomplete" => {
+                    let done = action == "complete";
+                    if native {
+                        let target = self.target(id, &title, !done).await?;
+                        let saved = eventkit::set_reminder_done(target.id.clone(), done).await?;
+                        let (verb, undo_action, undo_verb) = if done {
+                            ("completed", "uncomplete", "reopened")
+                        } else {
+                            ("reopened", "complete", "completed")
+                        };
+                        self.undo.set(
+                            format!("{undo_verb} reminder '{}'", saved.title),
+                            "reminders",
+                            json!({ "action": undo_action, "id": saved.id }),
+                        );
+                        return Ok(self.wrap_output(format!("{verb} reminder '{}'", saved.title)));
+                    }
+                    if !done {
+                        return Err(NEEDS_EVENTKIT.to_owned());
+                    }
                     if title.is_empty() {
                         return Err("missing reminder 'title' to complete".to_owned());
                     }
-                    let out = if self.backend.use_native(eventkit::AVAILABLE)? {
-                        eventkit::complete_reminder(title.clone())
-                            .await?
-                            .unwrap_or_else(|| "not_found".to_owned())
-                    } else {
-                        let safe = escape_applescript(&title);
-                        let script = format!(
-                            "tell application \"Reminders\"\n\
-                             \tset matches to (every reminder whose name contains \"{safe}\" and completed is false)\n\
-                             \tif (count of matches) is 0 then return \"not_found\"\n\
-                             \tset matchedName to name of (item 1 of matches)\n\
-                             \tset completed of (item 1 of matches) to true\n\
-                             \treturn matchedName\n\
-                             end tell"
-                        );
-                        run_osascript(&script).await?
-                    };
-                    if out == "not_found" {
-                        Ok(self.wrap_output(format!("no open reminder matching '{title}'")))
-                    } else {
-                        Ok(self.wrap_output(format!("completed reminder: {out}")))
+                    let safe = escape_applescript(&title);
+                    let script = format!(
+                        "tell application \"Reminders\"\n\
+                         \tset matches to (every reminder whose name contains \"{safe}\" and completed is false)\n\
+                         \tif (count of matches) is 0 then return \"not_found\"\n\
+                         \tif (count of matches) > 1 then return \"several\"\n\
+                         \tset matchedName to name of (item 1 of matches)\n\
+                         \tset completed of (item 1 of matches) to true\n\
+                         \treturn matchedName\n\
+                         end tell"
+                    );
+                    match run_osascript(&script).await?.as_str() {
+                        "not_found" => Err(format!("no open reminder matching '{title}'")),
+                        "several" => Err(format!(
+                            "several open reminders match '{title}'. ask the user which one"
+                        )),
+                        name => Ok(self.wrap_output(format!("completed reminder '{name}'"))),
                     }
                 }
+                "reschedule" => {
+                    if !native {
+                        return Err(NEEDS_EVENTKIT.to_owned());
+                    }
+                    let new_due = due.as_deref().map(parse_datetime_input).transpose()?;
+                    let target = self.target(id, &title, false).await?;
+                    let (before, after) =
+                        eventkit::reschedule_reminder(target.id.clone(), new_due).await?;
+                    let mut undo_args = json!({ "action": "reschedule", "id": before.id });
+                    if let Some(old) = before.due {
+                        undo_args["due"] = json!(exact_time(old));
+                    }
+                    self.undo.set(
+                        format!("put reminder back to {}", before.describe()),
+                        "reminders",
+                        undo_args,
+                    );
+                    Ok(self.wrap_output(format!("rescheduled reminder {}", after.describe())))
+                }
                 "delete" => {
+                    if native {
+                        let target = self.target(id, &title, true).await?;
+                        let deleted = eventkit::delete_reminder_by_id(target.id.clone()).await?;
+                        self.undo.set(
+                            format!("restored reminder {}", deleted.describe()),
+                            "reminders",
+                            Self::recreate_args(&deleted),
+                        );
+                        return Ok(
+                            self.wrap_output(format!("deleted reminder {}", deleted.describe()))
+                        );
+                    }
                     if title.is_empty() {
                         return Err("missing reminder 'title' to delete".to_owned());
                     }
-                    let out = if self.backend.use_native(eventkit::AVAILABLE)? {
-                        eventkit::delete_reminder(title.clone())
-                            .await?
-                            .unwrap_or_else(|| "not_found".to_owned())
-                    } else {
-                        let safe = escape_applescript(&title);
-                        let script = format!(
-                            "tell application \"Reminders\"\n\
-                                 \tset matches to (every reminder whose name contains \"{safe}\")\n\
-                                 \tif (count of matches) is 0 then return \"not_found\"\n\
-                                 \tset matchedName to name of (item 1 of matches)\n\
-                                 \tdelete (item 1 of matches)\n\
-                                 \treturn matchedName\n\
-                                 end tell"
-                        );
-                        run_osascript(&script).await?
-                    };
-                    if out == "not_found" {
-                        Ok(self.wrap_output(format!("no reminder matching '{title}'")))
-                    } else {
-                        Ok(self.wrap_output(format!("deleted reminder: {out}")))
+                    let safe = escape_applescript(&title);
+                    let script = format!(
+                        "tell application \"Reminders\"\n\
+                         \tset matches to (every reminder whose name contains \"{safe}\")\n\
+                         \tif (count of matches) is 0 then return \"not_found\"\n\
+                         \tif (count of matches) > 1 then return \"several\"\n\
+                         \tset matchedName to name of (item 1 of matches)\n\
+                         \tdelete (item 1 of matches)\n\
+                         \treturn matchedName\n\
+                         end tell"
+                    );
+                    match run_osascript(&script).await?.as_str() {
+                        "not_found" => Err(format!("no reminder matching '{title}'")),
+                        "several" => Err(format!(
+                            "several reminders match '{title}'. ask the user which one"
+                        )),
+                        name => Ok(self.wrap_output(format!("deleted reminder '{name}'"))),
                     }
                 }
                 other => Err(format!("unknown reminders action '{other}'")),
@@ -284,12 +374,14 @@ impl Tool for RemindersTool {
     }
 }
 
-/// Queries today's/tomorrow's/upcoming schedule or creates/deletes events in Apple Calendar.
-/// Defaults to `ToolOutput::Direct` to avoid waking the LLM for deterministic actions.
+/// Reads the schedule (today, tomorrow, a given day, the next N days) and
+/// creates, moves, or deletes events in Apple Calendar. Defaults to
+/// `ToolOutput::Direct` to avoid waking the LLM for deterministic actions.
 pub struct CalendarTool {
     schema: ToolSchema,
     direct: bool,
     backend: AppleBackend,
+    undo: UndoSlot,
 }
 
 impl CalendarTool {
@@ -297,14 +389,18 @@ impl CalendarTool {
         Self {
             schema: ToolSchema::new(
                 "calendar",
-                "Check today's, tomorrow's, or upcoming schedule in Apple Calendar, or create/delete calendar events.",
+                "Check the schedule in Apple Calendar (today, tomorrow, a given day, or the next N days), or create, move, or delete events. Find events to move/delete by title or by start time.",
                 json!({
                     "type": "object",
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["today", "tomorrow", "upcoming", "create", "delete"],
+                            "enum": ["today", "tomorrow", "day", "upcoming", "create", "move", "delete"],
                             "description": "Calendar action"
+                        },
+                        "date": {
+                            "type": "string",
+                            "description": "The day to show for 'day' ('friday', 'dec 20', '2026-12-20')"
                         },
                         "days": {
                             "type": "integer",
@@ -314,11 +410,15 @@ impl CalendarTool {
                         },
                         "title": {
                             "type": "string",
-                            "description": "Event title/summary (required for create/delete)"
+                            "description": "Event title (create; or which event to move/delete)"
                         },
                         "start": {
                             "type": "string",
-                            "description": "Event start date/time ('YYYY-MM-DD HH:MM', 'tomorrow at 3pm', 'friday at 10am') for 'create'"
+                            "description": "Start date/time ('tomorrow at 3pm', 'friday at 10am'): the new event's for create, or the existing event's for move/delete ('my 3pm meeting')"
+                        },
+                        "new_start": {
+                            "type": "string",
+                            "description": "New start date/time for 'move'"
                         },
                         "duration_minutes": {
                             "type": "integer",
@@ -327,7 +427,7 @@ impl CalendarTool {
                         },
                         "calendar": {
                             "type": "string",
-                            "description": "Optional target calendar name (defaults to first writable calendar)"
+                            "description": "Optional calendar name, e.g. 'work' (defaults to the default calendar)"
                         },
                         "location": {
                             "type": "string",
@@ -343,6 +443,7 @@ impl CalendarTool {
             ),
             direct: true,
             backend: AppleBackend::default(),
+            undo: UndoSlot::default(),
         }
     }
 
@@ -364,6 +465,76 @@ impl CalendarTool {
             ToolOutput::Context(text)
         }
     }
+
+    /// The one event `id`, `title`, and/or `start` refer to (EventKit only).
+    async fn target(
+        &self,
+        id: Option<String>,
+        title: &str,
+        start: Option<NaiveDateTime>,
+    ) -> Result<EventInfo, String> {
+        if let Some(id) = id {
+            return eventkit::get_event(id)
+                .await
+                .map_err(|_| "that event no longer exists".to_owned());
+        }
+        if title.is_empty() && start.is_none() {
+            return Err("which event? give its title or start time".to_owned());
+        }
+        let matches = eventkit::find_events(EventQuery {
+            title: (!title.is_empty()).then(|| title.to_owned()),
+            at: start,
+        })
+        .await?;
+        let what = match (title.is_empty(), start) {
+            (false, _) => format!("calendar event matching '{title}'"),
+            (true, Some(at)) => format!("calendar event at {}", at.format("%a %b %-d, %-I:%M %p")),
+            (true, None) => "calendar event".to_owned(),
+        };
+        single_match(matches, &what, EventInfo::describe)
+    }
+
+    fn recreate_args(e: &EventInfo) -> Value {
+        let mut args = json!({
+            "action": "create",
+            "title": e.title,
+            "start": exact_time(e.start),
+            "duration_minutes": e.duration_minutes(),
+        });
+        for (key, value) in [
+            ("calendar", &e.calendar),
+            ("location", &e.location),
+            ("notes", &e.notes),
+        ] {
+            if let Some(v) = value {
+                args[key] = json!(v);
+            }
+        }
+        args
+    }
+
+    async fn list(&self, offset_days: i64, span_days: i64) -> Result<String, String> {
+        if self.backend.use_native(eventkit::AVAILABLE)? {
+            return eventkit::list_events(offset_days, span_days).await;
+        }
+        let script = format!(
+            "set startDate to (current date)\n\
+             set time of startDate to 0\n\
+             set startDate to startDate + ({offset_days} * 86400)\n\
+             set endDate to startDate + ({span_days} * 86400)\n\
+             tell application \"Calendar\"\n\
+             \tset outList to {{}}\n\
+             \trepeat with c in calendars\n\
+             \t\trepeat with e in (every event of c whose start date >= startDate and start date < endDate)\n\
+             \t\t\tset end of outList to (summary of e) & \" (\" & (short date string of (start date of e)) & \" \" & (time string of (start date of e)) & \")\"\n\
+             \t\tend repeat\n\
+             \tend repeat\n\
+             \tset AppleScript's text item delimiters to \"; \"\n\
+             \treturn outList as text\n\
+             end tell"
+        );
+        run_osascript(&script).await
+    }
 }
 
 impl Default for CalendarTool {
@@ -381,83 +552,53 @@ impl Tool for CalendarTool {
         &self.schema
     }
 
+    fn take_undo(&self) -> Option<Undo> {
+        self.undo.take()
+    }
+
     fn execute(&self, args: Value) -> BoxFuture<'_, Result<ToolOutput, String>> {
-        let action = args
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("today")
+        let action = str_arg(&args, "action")
+            .unwrap_or_else(|| "today".to_owned())
             .to_ascii_lowercase();
         let days = args
             .get("days")
             .and_then(Value::as_u64)
             .unwrap_or(7)
             .clamp(1, 30);
-        let title = args
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_owned();
-        let start = args
-            .get("start")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        let title = str_arg(&args, "title").unwrap_or_default();
+        let start = str_arg(&args, "start");
+        let new_start = str_arg(&args, "new_start");
+        let date = str_arg(&args, "date");
         let duration_minutes = args
             .get("duration_minutes")
             .and_then(Value::as_i64)
             .unwrap_or(60)
             .max(5);
-        let calendar_name = args
-            .get("calendar")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let location = args
-            .get("location")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let notes = args
-            .get("notes")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        let calendar_name = str_arg(&args, "calendar");
+        let location = str_arg(&args, "location");
+        let notes = str_arg(&args, "notes");
+        // Undo calls address events by id (not part of the public schema).
+        let id = str_arg(&args, "id");
 
         Box::pin(async move {
+            self.undo.clear();
             match action.as_str() {
-                "today" | "tomorrow" | "upcoming" => {
+                "today" | "tomorrow" | "upcoming" | "day" => {
                     let (offset_days, span_days, label) = match action.as_str() {
-                        "today" => (0u64, 1u64, "today".to_owned()),
-                        "tomorrow" => (1u64, 1u64, "tomorrow".to_owned()),
-                        _ => (0u64, days, format!("next {days} days")),
+                        "today" => (0, 1, "today".to_owned()),
+                        "tomorrow" => (1, 1, "tomorrow".to_owned()),
+                        "day" => {
+                            let raw = date
+                                .as_deref()
+                                .or(start.as_deref())
+                                .ok_or("which day? ('date' is missing, e.g. 'friday')")?;
+                            let day = parse_datetime_input(raw)?.date();
+                            let offset = (day - Local::now().date_naive()).num_days();
+                            (offset, 1, day.format("%a %b %-d").to_string())
+                        }
+                        _ => (0, days as i64, format!("next {days} days")),
                     };
-
-                    let out = if self.backend.use_native(eventkit::AVAILABLE)? {
-                        eventkit::list_events(offset_days as i64, span_days as i64).await?
-                    } else {
-                        let script = format!(
-                            "set startDate to (current date)\n\
-                             set time of startDate to 0\n\
-                             set startDate to startDate + ({offset_days} * 86400)\n\
-                             set endDate to startDate + ({span_days} * 86400)\n\
-                             tell application \"Calendar\"\n\
-                             \tset outList to {{}}\n\
-                             \trepeat with c in calendars\n\
-                             \t\trepeat with e in (every event of c whose start date >= startDate and start date < endDate)\n\
-                             \t\t\tset end of outList to (summary of e) & \" (\" & (short date string of (start date of e)) & \" \" & (time string of (start date of e)) & \")\"\n\
-                             \t\tend repeat\n\
-                             \tend repeat\n\
-                             \tset AppleScript's text item delimiters to \"; \"\n\
-                             \treturn outList as text\n\
-                             end tell"
-                        );
-                        run_osascript(&script).await?
-                    };
+                    let out = self.list(offset_days, span_days).await?;
                     if out.is_empty() {
                         Ok(self.wrap_output(format!("no calendar events for {label}")))
                     } else {
@@ -470,10 +611,9 @@ impl Tool for CalendarTool {
                     }
                     let start_raw = start.ok_or("calendar create requires 'start' date/time")?;
                     let start_dt = parse_datetime_input(&start_raw)?;
-                    let end_dt = start_dt + chrono::Duration::minutes(duration_minutes);
 
                     if self.backend.use_native(eventkit::AVAILABLE)? {
-                        eventkit::create_event(NewEvent {
+                        let saved = eventkit::create_event(NewEvent {
                             title: title.clone(),
                             start: start_dt,
                             duration_minutes,
@@ -482,69 +622,101 @@ impl Tool for CalendarTool {
                             notes: notes.clone(),
                         })
                         .await?;
-                    } else {
-                        let mut props = vec![
-                            format!("summary:\"{}\"", escape_applescript(&title)),
-                            "start date:startDate".to_owned(),
-                            "end date:endDate".to_owned(),
-                        ];
-                        if let Some(loc) = &location {
-                            props.push(format!("location:\"{}\"", escape_applescript(loc)));
-                        }
-                        if let Some(desc) = &notes {
-                            props.push(format!("description:\"{}\"", escape_applescript(desc)));
-                        }
-
-                        let cal_lookup = match &calendar_name {
-                            Some(name) => format!("calendar \"{}\"", escape_applescript(name)),
-                            None => "first calendar whose writable is true".to_owned(),
-                        };
-
-                        let script = format!(
-                            "{}\n{}\n\
-                             tell application \"Calendar\"\n\
-                             \tset targetCal to ({cal_lookup})\n\
-                             \tmake new event at end of events of targetCal with properties {{{}}}\n\
-                             end tell",
-                            applescript_date_block("startDate", start_dt),
-                            applescript_date_block("endDate", end_dt),
-                            props.join(", "),
+                        self.undo.set(
+                            format!("removed {}", saved.describe()),
+                            "calendar",
+                            json!({ "action": "delete", "id": saved.id }),
                         );
-                        run_osascript(&script).await?;
+                        return Ok(self.wrap_output(format!("added {}", saved.describe())));
                     }
+
+                    let end_dt = start_dt + chrono::Duration::minutes(duration_minutes);
+                    let mut props = vec![
+                        format!("summary:\"{}\"", escape_applescript(&title)),
+                        "start date:startDate".to_owned(),
+                        "end date:endDate".to_owned(),
+                    ];
+                    if let Some(loc) = &location {
+                        props.push(format!("location:\"{}\"", escape_applescript(loc)));
+                    }
+                    if let Some(desc) = &notes {
+                        props.push(format!("description:\"{}\"", escape_applescript(desc)));
+                    }
+                    let cal_lookup = match &calendar_name {
+                        Some(name) => format!("calendar \"{}\"", escape_applescript(name)),
+                        None => "first calendar whose writable is true".to_owned(),
+                    };
+                    // Return the calendar it landed in, as confirmation it exists.
+                    let script = format!(
+                        "{}\n{}\n\
+                         tell application \"Calendar\"\n\
+                         \tset targetCal to ({cal_lookup})\n\
+                         \tset newEvent to make new event at end of events of targetCal with properties {{{}}}\n\
+                         \treturn name of targetCal\n\
+                         end tell",
+                        applescript_date_block("startDate", start_dt),
+                        applescript_date_block("endDate", end_dt),
+                        props.join(", "),
+                    );
+                    let cal = run_osascript(&script).await?;
                     Ok(self.wrap_output(format!(
-                        "created calendar event '{title}' starting {start_raw} ({duration_minutes}m)"
+                        "added '{title}' on {cal}, {}",
+                        eventkit::format_span(start_dt, end_dt)
                     )))
                 }
-                "delete" => {
-                    if title.is_empty() {
-                        return Err("calendar delete requires 'title'".to_owned());
+                "move" => {
+                    if !self.backend.use_native(eventkit::AVAILABLE)? {
+                        return Err(NEEDS_EVENTKIT.to_owned());
                     }
-                    let out = if self.backend.use_native(eventkit::AVAILABLE)? {
-                        eventkit::delete_event(title.clone())
-                            .await?
-                            .unwrap_or_else(|| "not_found".to_owned())
-                    } else {
-                        let safe = escape_applescript(&title);
-                        let script = format!(
-                            "tell application \"Calendar\"\n\
-                                 \trepeat with c in calendars\n\
-                                 \t\tset matches to (every event of c whose summary contains \"{safe}\")\n\
-                                 \t\tif (count of matches) > 0 then\n\
-                                 \t\t\tset matchedName to summary of (item 1 of matches)\n\
-                                 \t\t\tdelete (item 1 of matches)\n\
-                                 \t\t\treturn matchedName\n\
-                                 \t\tend if\n\
-                                 \tend repeat\n\
-                                 \treturn \"not_found\"\n\
-                                 end tell"
+                    let to = new_start
+                        .as_deref()
+                        .ok_or("move needs 'new_start' (when it should start now)")?;
+                    let to = parse_datetime_input(to)?;
+                    let at = start.as_deref().map(parse_datetime_input).transpose()?;
+                    let target = self.target(id, &title, at).await?;
+                    let (before, after) = eventkit::move_event(target.id.clone(), to).await?;
+                    self.undo.set(
+                        format!("moved '{}' back to {}", before.title, eventkit::format_span(before.start, before.end)),
+                        "calendar",
+                        json!({ "action": "move", "id": before.id, "new_start": exact_time(before.start) }),
+                    );
+                    Ok(self.wrap_output(format!("moved {}", after.describe())))
+                }
+                "delete" => {
+                    if self.backend.use_native(eventkit::AVAILABLE)? {
+                        let at = start.as_deref().map(parse_datetime_input).transpose()?;
+                        let target = self.target(id, &title, at).await?;
+                        let deleted = eventkit::delete_event_by_id(target.id.clone()).await?;
+                        self.undo.set(
+                            format!("restored {}", deleted.describe()),
+                            "calendar",
+                            Self::recreate_args(&deleted),
                         );
-                        run_osascript(&script).await?
-                    };
-                    if out == "not_found" {
-                        Ok(self.wrap_output(format!("no calendar event matching '{title}'")))
-                    } else {
-                        Ok(self.wrap_output(format!("deleted calendar event: {out}")))
+                        return Ok(self.wrap_output(format!("deleted {}", deleted.describe())));
+                    }
+                    if title.is_empty() {
+                        return Err("calendar delete requires 'title' here".to_owned());
+                    }
+                    let safe = escape_applescript(&title);
+                    let script = format!(
+                        "tell application \"Calendar\"\n\
+                         \tset found to {{}}\n\
+                         \trepeat with c in calendars\n\
+                         \t\tset found to found & (every event of c whose summary contains \"{safe}\")\n\
+                         \tend repeat\n\
+                         \tif (count of found) is 0 then return \"not_found\"\n\
+                         \tif (count of found) > 1 then return \"several\"\n\
+                         \tset matchedName to summary of (item 1 of found)\n\
+                         \tdelete (item 1 of found)\n\
+                         \treturn matchedName\n\
+                         end tell"
+                    );
+                    match run_osascript(&script).await?.as_str() {
+                        "not_found" => Err(format!("no calendar event matching '{title}'")),
+                        "several" => Err(format!(
+                            "several calendar events match '{title}'. ask the user which one"
+                        )),
+                        name => Ok(self.wrap_output(format!("deleted '{name}'"))),
                     }
                 }
                 other => Err(format!("unknown calendar action '{other}'")),
@@ -553,7 +725,7 @@ impl Tool for CalendarTool {
     }
 }
 
-/// Quick-capture note creation in Apple Notes via AppleScript.
+/// Apple Notes via AppleScript: create a note, find notes, read one, or add to one.
 pub struct NotesTool {
     schema: ToolSchema,
 }
@@ -563,20 +735,29 @@ impl NotesTool {
         Self {
             schema: ToolSchema::new(
                 "notes",
-                "Create a quick note in Apple Notes.",
+                "Create a note in Apple Notes, search notes by title or text, read a note, or append to one.",
                 json!({
                     "type": "object",
                     "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["create", "search", "read", "append"],
+                            "description": "Notes action (default create)"
+                        },
                         "title": {
                             "type": "string",
-                            "description": "Short title for the note"
+                            "description": "Title for a new note"
                         },
                         "body": {
                             "type": "string",
-                            "description": "Body content of the note"
+                            "description": "Text of a new note, or the text to append"
+                        },
+                        "query": {
+                            "type": "string",
+                            "description": "Words to find the note by (search/read/append)"
                         }
                     },
-                    "required": ["title", "body"]
+                    "required": []
                 }),
             ),
         }
@@ -589,6 +770,15 @@ impl Default for NotesTool {
     }
 }
 
+/// AppleScript that collects notes whose name (or, failing that, text) contains `query`.
+fn find_notes_script(query: &str) -> String {
+    let safe = escape_applescript(query);
+    format!(
+        "\tset found to (every note whose name contains \"{safe}\")\n\
+         \tif (count of found) is 0 then set found to (every note whose plaintext contains \"{safe}\")\n"
+    )
+}
+
 impl Tool for NotesTool {
     fn id(&self) -> &str {
         "notes"
@@ -599,30 +789,108 @@ impl Tool for NotesTool {
     }
 
     fn execute(&self, args: Value) -> BoxFuture<'_, Result<ToolOutput, String>> {
-        let title = args
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_owned();
-        let body = args
-            .get("body")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_owned();
+        let action = str_arg(&args, "action")
+            .unwrap_or_else(|| "create".to_owned())
+            .to_ascii_lowercase();
+        let title = str_arg(&args, "title").unwrap_or_default();
+        let body = str_arg(&args, "body").unwrap_or_default();
+        let query = str_arg(&args, "query").unwrap_or_default();
 
         Box::pin(async move {
-            if title.is_empty() || body.is_empty() {
-                return Err("notes requires both 'title' and 'body'".to_owned());
+            match action.as_str() {
+                "create" => {
+                    if title.is_empty() && body.is_empty() {
+                        return Err("a note needs a 'title' or 'body'".to_owned());
+                    }
+                    let title = if title.is_empty() {
+                        body.chars().take(40).collect()
+                    } else {
+                        title
+                    };
+                    let safe_title = escape_applescript(&title);
+                    let safe_body = escape_applescript(&body);
+                    let script = format!(
+                        "tell application \"Notes\"\n\
+                         \tset newNote to make new note with properties {{name:\"{safe_title}\", body:\"<h1>{safe_title}</h1><p>{safe_body}</p>\"}}\n\
+                         \treturn name of container of newNote\n\
+                         end tell"
+                    );
+                    let folder = run_osascript(&script).await?;
+                    Ok(ToolOutput::Direct(format!(
+                        "added note '{title}' in {folder}"
+                    )))
+                }
+                "search" => {
+                    if query.is_empty() {
+                        return Err("search needs a 'query'".to_owned());
+                    }
+                    let script = format!(
+                        "tell application \"Notes\"\n{}\
+                         \tset names to {{}}\n\
+                         \trepeat with n in found\n\
+                         \t\tset end of names to name of n\n\
+                         \tend repeat\n\
+                         \tset AppleScript's text item delimiters to \"; \"\n\
+                         \treturn names as text\n\
+                         end tell",
+                        find_notes_script(&query)
+                    );
+                    let out = run_osascript(&script).await?;
+                    Ok(ToolOutput::Context(if out.is_empty() {
+                        format!("no notes matching '{query}'")
+                    } else {
+                        format!("notes matching '{query}': {out}")
+                    }))
+                }
+                "read" | "append" => {
+                    if query.is_empty() {
+                        return Err(format!("{action} needs a 'query' naming the note"));
+                    }
+                    if action == "append" && body.is_empty() {
+                        return Err("append needs the 'body' text to add".to_owned());
+                    }
+                    let act = if action == "read" {
+                        "\treturn (name of n) & linefeed & (plaintext of n)\n".to_owned()
+                    } else {
+                        format!(
+                            "\tset body of n to (body of n) & \"<p>{}</p>\"\n\
+                             \treturn name of n\n",
+                            escape_applescript(&body)
+                        )
+                    };
+                    let script = format!(
+                        "tell application \"Notes\"\n{}\
+                         \tif (count of found) is 0 then return \"not_found\"\n\
+                         \tif (count of found) > 1 then\n\
+                         \t\tset names to {{}}\n\
+                         \t\trepeat with m in found\n\
+                         \t\t\tset end of names to name of m\n\
+                         \t\tend repeat\n\
+                         \t\tset AppleScript's text item delimiters to \"; \"\n\
+                         \t\treturn \"several:\" & (names as text)\n\
+                         \tend if\n\
+                         \tset n to item 1 of found\n{act}\
+                         end tell",
+                        find_notes_script(&query)
+                    );
+                    let out = run_osascript(&script).await?;
+                    if out == "not_found" {
+                        return Err(format!("no note matching '{query}'"));
+                    }
+                    if let Some(names) = out.strip_prefix("several:") {
+                        return Err(format!(
+                            "several notes match '{query}': {names}. ask the user which one"
+                        ));
+                    }
+                    if action == "read" {
+                        let text: String = out.chars().take(3000).collect();
+                        Ok(ToolOutput::Context(format!("note: {text}")))
+                    } else {
+                        Ok(ToolOutput::Direct(format!("added to note '{out}'")))
+                    }
+                }
+                other => Err(format!("unknown notes action '{other}'")),
             }
-            let safe_title = escape_applescript(&title);
-            let safe_body = escape_applescript(&body);
-            let script = format!(
-                "tell application \"Notes\" to make new note with properties {{name:\"{safe_title}\", body:\"<h1>{safe_title}</h1><p>{safe_body}</p>\"}}"
-            );
-            run_osascript(&script).await?;
-            Ok(ToolOutput::Direct(format!("created note '{title}'")))
         })
     }
 }
