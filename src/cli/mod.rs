@@ -1,6 +1,7 @@
 pub mod doctor;
 pub mod repl;
 pub mod server;
+pub mod theme;
 #[cfg(feature = "tui")]
 pub mod tui;
 
