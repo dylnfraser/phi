@@ -1,5 +1,6 @@
 use std::{
-    borrow::Cow, collections::BTreeMap, fmt::Write as _, path::Path, sync::Arc, time::Instant,
+    borrow::Cow, collections::BTreeMap, fmt::Write as _, future::Future, path::Path, sync::Arc,
+    time::Instant,
 };
 
 use tokio::task::JoinSet;
@@ -8,7 +9,7 @@ use crate::{
     context::{Ambient, ContextProvider, MemoryStore},
     error::FernError,
     model::backend::{BackendConfig, LlmBackend, Message, MessageRef, OpenAiCompatBackend, Role},
-    tools::{Needle, Tool, ToolExecution},
+    tools::{Needle, Tool, ToolExecution, follow_up_route, try_fast_route},
 };
 
 const DEFAULT_MAX_HISTORY_MESSAGES: usize = 40;
@@ -29,6 +30,8 @@ pub struct TurnMetrics {
     pub llm_total_ms: Option<u64>,
     pub used_llm: bool,
     pub tools_invoked: Vec<String>,
+    /// Tokens reported by the LLM server for this turn (prompt + completion).
+    pub usage: Option<crate::model::backend::TokenUsage>,
 }
 
 /// Cumulative session latency and zero-LLM battery-savings telemetry.
@@ -96,6 +99,9 @@ pub struct Model {
     memory_store: Option<MemoryStore>,
     needle: Needle,
     stats: SessionStats,
+    /// Have the LLM phrase instant (direct) tool answers conversationally.
+    conversational_direct: bool,
+    emoji_policy: crate::model::style::EmojiPolicy,
 }
 
 impl Model {
@@ -137,6 +143,8 @@ impl Model {
             memory_store: None,
             needle,
             stats: SessionStats::default(),
+            conversational_direct: false,
+            emoji_policy: crate::model::style::EmojiPolicy::default(),
         }
     }
 
@@ -221,6 +229,78 @@ impl Model {
     }
 
     /// Returns cumulative session latency & zero-LLM telemetry.
+    /// When enabled, instant tool answers (calendar, timers, math, ...) are handed
+    /// to the LLM to phrase as a natural reply instead of being returned verbatim.
+    /// Falls back to the raw answer if the LLM is unreachable.
+    pub fn with_conversational_replies(mut self, enabled: bool) -> Self {
+        self.conversational_direct = enabled;
+        self
+    }
+
+    /// Toggles conversational replies at runtime (see [`Model::with_conversational_replies`]).
+    pub fn set_conversational_replies(&mut self, enabled: bool) {
+        self.conversational_direct = enabled;
+    }
+
+    /// Sets when LLM replies may contain emoji (default: only if the user used one).
+    pub fn with_emoji_policy(mut self, policy: crate::model::style::EmojiPolicy) -> Self {
+        self.emoji_policy = policy;
+        self
+    }
+
+    pub fn set_emoji_policy(&mut self, policy: crate::model::style::EmojiPolicy) {
+        self.emoji_policy = policy;
+    }
+
+    pub fn conversational_replies(&self) -> bool {
+        self.conversational_direct
+    }
+
+    /// Records an instant (no-LLM) turn and returns its answer.
+    fn finish_direct(
+        &mut self,
+        req: &str,
+        answer: String,
+        turn_start: Instant,
+        tool_ms: u64,
+        tools_invoked: Vec<String>,
+    ) -> String {
+        self.record_turn(req, &answer);
+        self.stats.record(TurnMetrics {
+            total_ms: turn_start.elapsed().as_millis() as u64,
+            tool_ms,
+            llm_ttft_ms: None,
+            llm_total_ms: None,
+            used_llm: false,
+            tools_invoked,
+            usage: None,
+        });
+        answer
+    }
+
+    /// The LLM backend (model name, health, context window, token usage).
+    pub fn backend(&self) -> &Arc<dyn LlmBackend> {
+        &self.backend
+    }
+
+    /// Loaded Needle engine (`"v3"` or `"v2"`).
+    pub fn needle_version(&self) -> &'static str {
+        self.needle.engine_version()
+    }
+
+    /// Number of registered tools.
+    pub fn tool_count(&self) -> usize {
+        self.needle.tool_count()
+    }
+
+    /// Rough token estimate of the conversation history (system prompt excluded).
+    pub fn estimated_history_tokens(&self) -> usize {
+        self.history
+            .iter()
+            .map(|m| estimate_tokens(&m.content))
+            .sum()
+    }
+
     pub fn stats(&self) -> &SessionStats {
         &self.stats
     }
@@ -228,35 +308,57 @@ impl Model {
     /// Pre-warms the LLM backend's KV cache with the current `system + ambient`
     /// prompt prefix so the first user query achieves low Time-To-First-Token.
     pub async fn warmup(&self) -> Result<(), FernError> {
+        self.warmup_task().await
+    }
+
+    /// Like [`Model::warmup`], but returns an owned future so callers can run it
+    /// in the background (`tokio::spawn`) instead of delaying startup.
+    pub fn warmup_task(&self) -> impl Future<Output = Result<(), FernError>> + Send + 'static {
+        let backend = Arc::clone(&self.backend);
         let system_prompt = self.build_system_prompt();
-        self.backend.warmup_prefix(&system_prompt).await
+        async move { backend.warmup_prefix(&system_prompt).await }
+    }
+
+    /// Runs tool routing and, when the query is headed for Needle (likely ending at
+    /// the LLM), fetches live context at the same time. Fast-routed queries skip
+    /// the prefetch so instant answers never spawn context subprocesses.
+    async fn tools_and_context(
+        &self,
+        req: &str,
+    ) -> Result<(Vec<ToolExecution>, Option<Vec<(String, String)>>), FernError> {
+        let prefetch = !self.dynamic.is_empty() && try_fast_route(req).is_none();
+        if prefetch {
+            let (tools, context) =
+                tokio::join!(self.evaluate_tools_chained(req), self.collect_dynamic(req));
+            Ok((tools?, Some(context)))
+        } else {
+            Ok((self.evaluate_tools_chained(req).await?, None))
+        }
     }
 
     /// Sends `req` through zero-LLM fast routing, conversation-aware Needle routing
     /// (with bounded multi-step chaining), and—only when needed—the LLM backend.
     pub async fn prompt(&mut self, req: &str) -> Result<String, FernError> {
         let turn_start = Instant::now();
-        let tool_executions = self.evaluate_tools_chained(req).await?;
+        let (tool_executions, prefetched_context) = self.tools_and_context(req).await?;
         let tool_ms = turn_start.elapsed().as_millis() as u64;
         let tools_invoked: Vec<String> = tool_executions.iter().map(|e| e.tool.clone()).collect();
 
         // Tier-0 fast path: if tools ran and every tool returned Direct, skip
         // dynamic context subprocesses AND the LLM round-trip for max battery life.
+        let mut direct_fallback = None;
         if !tool_executions.is_empty() && tool_executions.iter().all(|e| e.output.is_direct()) {
             let answer = format_direct_outputs(&tool_executions);
-            self.record_turn(req, &answer);
-            self.stats.record(TurnMetrics {
-                total_ms: turn_start.elapsed().as_millis() as u64,
-                tool_ms,
-                llm_ttft_ms: None,
-                llm_total_ms: None,
-                used_llm: false,
-                tools_invoked,
-            });
-            return Ok(answer);
+            if !self.conversational_direct {
+                return Ok(self.finish_direct(req, answer, turn_start, tool_ms, tools_invoked));
+            }
+            direct_fallback = Some(answer);
         }
 
-        let dynamic_values = self.collect_dynamic().await;
+        let dynamic_values = match prefetched_context {
+            Some(values) => values,
+            None => self.collect_dynamic(req).await,
+        };
         let relevant_memories = self.retrieve_memories(req);
         let system_prompt = self.build_system_prompt();
         let user_payload =
@@ -264,7 +366,21 @@ impl Model {
         let messages = self.assemble_messages(&system_prompt, user_payload);
 
         let llm_start = Instant::now();
-        let answer = self.backend.complete(&messages).await?;
+        let result = self.backend.complete(&messages).await;
+        drop(messages);
+        let answer = match (result, direct_fallback) {
+            (Ok(answer), _) => answer,
+            // Conversational phrasing failed: the instant answer is still correct.
+            (Err(_), Some(raw)) => {
+                return Ok(self.finish_direct(req, raw, turn_start, tool_ms, tools_invoked));
+            }
+            (Err(err), None) => return Err(err),
+        };
+        let answer = if self.emoji_policy.strips_for(req) {
+            crate::model::style::strip_emoji(&answer)
+        } else {
+            answer
+        };
         let llm_ms = llm_start.elapsed().as_millis() as u64;
         self.record_turn(req, &answer);
         self.stats.record(TurnMetrics {
@@ -274,6 +390,7 @@ impl Model {
             llm_total_ms: Some(llm_ms),
             used_llm: true,
             tools_invoked,
+            usage: self.backend.last_usage(),
         });
         Ok(answer)
     }
@@ -290,26 +407,24 @@ impl Model {
         F: FnMut(&str) + Send,
     {
         let turn_start = Instant::now();
-        let tool_executions = self.evaluate_tools_chained(req).await?;
+        let (tool_executions, prefetched_context) = self.tools_and_context(req).await?;
         let tool_ms = turn_start.elapsed().as_millis() as u64;
         let tools_invoked: Vec<String> = tool_executions.iter().map(|e| e.tool.clone()).collect();
 
+        let mut direct_fallback = None;
         if !tool_executions.is_empty() && tool_executions.iter().all(|e| e.output.is_direct()) {
             let answer = format_direct_outputs(&tool_executions);
-            on_token(&answer);
-            self.record_turn(req, &answer);
-            self.stats.record(TurnMetrics {
-                total_ms: turn_start.elapsed().as_millis() as u64,
-                tool_ms,
-                llm_ttft_ms: None,
-                llm_total_ms: None,
-                used_llm: false,
-                tools_invoked,
-            });
-            return Ok(answer);
+            if !self.conversational_direct {
+                on_token(&answer);
+                return Ok(self.finish_direct(req, answer, turn_start, tool_ms, tools_invoked));
+            }
+            direct_fallback = Some(answer);
         }
 
-        let dynamic_values = self.collect_dynamic().await;
+        let dynamic_values = match prefetched_context {
+            Some(values) => values,
+            None => self.collect_dynamic(req).await,
+        };
         let relevant_memories = self.retrieve_memories(req);
         let system_prompt = self.build_system_prompt();
         let user_payload =
@@ -318,17 +433,41 @@ impl Model {
 
         let llm_start = Instant::now();
         let mut ttft_ms: Option<u64> = None;
+        let strip = self.emoji_policy.strips_for(req);
+        let mut stripper = crate::model::style::EmojiStripper::new();
         let mut wrapped_cb = |delta: &str| {
             if ttft_ms.is_none() && !delta.is_empty() {
                 ttft_ms = Some(llm_start.elapsed().as_millis() as u64);
             }
-            on_token(delta);
+            if strip {
+                let clean = stripper.push(delta);
+                if !clean.is_empty() {
+                    on_token(&clean);
+                }
+            } else {
+                on_token(delta);
+            }
         };
 
-        let answer = self
+        let result = self
             .backend
             .complete_stream(&messages, &mut wrapped_cb)
-            .await?;
+            .await;
+        drop(messages);
+        let answer = match (result, direct_fallback) {
+            (Ok(answer), _) => answer,
+            // Conversational phrasing failed before any text: show the instant answer.
+            (Err(_), Some(raw)) if ttft_ms.is_none() => {
+                on_token(&raw);
+                return Ok(self.finish_direct(req, raw, turn_start, tool_ms, tools_invoked));
+            }
+            (Err(err), _) => return Err(err),
+        };
+        let answer = if strip {
+            crate::model::style::strip_emoji(&answer)
+        } else {
+            answer
+        };
         let llm_total = llm_start.elapsed().as_millis() as u64;
         self.record_turn(req, &answer);
         self.stats.record(TurnMetrics {
@@ -338,6 +477,7 @@ impl Model {
             llm_total_ms: Some(llm_total),
             used_llm: true,
             tools_invoked,
+            usage: self.backend.last_usage(),
         });
         Ok(answer)
     }
@@ -350,6 +490,12 @@ impl Model {
         // Check for explicit sequential multi-step chaining ("... and then ..." / "... then ...").
         let steps = split_chained_steps(req, self.max_tool_hops);
         if steps.len() <= 1 {
+            if let Some(call) = self.follow_up_call(req) {
+                let executions = self.needle.execute_calls(vec![call]).await?;
+                if !executions.is_empty() {
+                    return Ok(executions);
+                }
+            }
             return self
                 .needle
                 .evaluate_query_with_context(req, base_hint.as_deref())
@@ -375,6 +521,20 @@ impl Model {
         }
 
         Ok(all_executions)
+    }
+
+    /// A short follow-up ("anything else this week?") to the tool the previous
+    /// turn used, when the fast router doesn't already handle the query.
+    fn follow_up_call(&self, req: &str) -> Option<crate::tools::ToolCall> {
+        if self.history.is_empty() || try_fast_route(req).is_some() {
+            return None;
+        }
+        let last = self.stats.last_turn.as_ref()?;
+        last.tools_invoked
+            .iter()
+            .rev()
+            .filter(|tool| tool.as_str() != "instant")
+            .find_map(|tool| follow_up_route(req, tool))
     }
 
     fn retrieve_memories(&self, req: &str) -> Vec<(String, String)> {
@@ -435,18 +595,25 @@ impl Model {
         out
     }
 
-    async fn collect_dynamic(&self) -> Vec<(String, String)> {
-        if self.dynamic.is_empty() {
+    /// Fetches the context providers relevant to `req` concurrently.
+    async fn collect_dynamic(&self, req: &str) -> Vec<(String, String)> {
+        let relevant: Vec<_> = self
+            .dynamic
+            .iter()
+            .filter(|p| p.is_relevant(req))
+            .cloned()
+            .collect();
+        if relevant.is_empty() {
             return Vec::new();
         }
 
-        if self.dynamic.len() == 1 {
-            let p = &self.dynamic[0];
+        if relevant.len() == 1 {
+            let p = &relevant[0];
             return vec![(p.alias().to_owned(), p.fetch().await)];
         }
 
         let mut join_set = JoinSet::new();
-        for (idx, provider) in self.dynamic.iter().cloned().enumerate() {
+        for (idx, provider) in relevant.into_iter().enumerate() {
             join_set.spawn(async move {
                 let alias = provider.alias().to_owned();
                 let value = provider.fetch().await;
@@ -454,7 +621,7 @@ impl Model {
             });
         }
 
-        let mut results = Vec::with_capacity(self.dynamic.len());
+        let mut results = Vec::new();
         while let Some(Ok(item)) = join_set.join_next().await {
             results.push(item);
         }
@@ -556,7 +723,7 @@ fn build_user_payload<'a>(
     let mut out = String::with_capacity(req.len() + 160);
 
     if !dynamic_values.is_empty() {
-        out.push_str("[live context]");
+        out.push_str("[background: use only if it answers the question; never bring it up]");
         for (alias, val) in dynamic_values {
             let _ = write!(out, "\n{alias}: {val}");
         }

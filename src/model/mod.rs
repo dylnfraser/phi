@@ -1,5 +1,10 @@
 pub mod backend;
 pub mod engine;
+pub mod style;
 
-pub use backend::{BackendConfig, LlmBackend, Message, MessageRef, OpenAiCompatBackend, Role};
+pub use backend::{
+    BackendConfig, BackendHealth, LlmBackend, Message, MessageRef, OpenAiCompatBackend, Role,
+    TokenUsage,
+};
 pub use engine::{Model, SessionStats, TurnMetrics};
+pub use style::{EmojiPolicy, strip_emoji};
