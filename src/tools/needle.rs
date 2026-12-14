@@ -627,6 +627,9 @@ impl Needle {
             .cache_tool_results
             .then(|| Arc::clone(&self.results));
 
+        for call in &calls {
+            report_activity(call);
+        }
         if calls.len() == 1 {
             let call = calls.into_iter().next().unwrap();
             let Some(tool) = self.tools.get(&call.name).cloned() else {
@@ -650,6 +653,32 @@ impl Needle {
         }
         indexed.sort_by_key(|(idx, _)| *idx);
         Ok(indexed.into_iter().map(|(_, exec)| exec).collect())
+    }
+}
+
+/// Called with each tool call just before it runs, so a UI can say what's
+/// happening ("checking your calendar…") while the turn is in progress.
+pub type ActivityFn = Arc<dyn Fn(&ToolCall) + Send + Sync>;
+
+fn activity_handler() -> &'static RwLock<Option<ActivityFn>> {
+    static HANDLER: std::sync::OnceLock<RwLock<Option<ActivityFn>>> = std::sync::OnceLock::new();
+    HANDLER.get_or_init(|| RwLock::new(None))
+}
+
+/// Installs (or with `None`, removes) the app-wide tool activity callback.
+pub fn set_activity_handler(handler: Option<ActivityFn>) {
+    *activity_handler()
+        .write()
+        .unwrap_or_else(|p| p.into_inner()) = handler;
+}
+
+fn report_activity(call: &ToolCall) {
+    let handler = activity_handler()
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    if let Some(handler) = handler {
+        handler(call);
     }
 }
 
