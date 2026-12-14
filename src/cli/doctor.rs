@@ -109,6 +109,8 @@ pub fn doctor_report(config: &FernConfig, llm_reachable: Option<bool>) -> String
         );
     }
 
+    capabilities(config, &mut out);
+
     let _ = writeln!(out, "\nsystem backend: {}", default_backend().name());
     let _ = writeln!(
         out,
@@ -157,6 +159,67 @@ pub fn doctor_report(config: &FernConfig, llm_reachable: Option<bool>) -> String
         }
     );
     out
+}
+
+/// "what fern can do here": every registered tool and its actions, with notes
+/// on which calendar/reminders backend is in use and what it supports.
+fn capabilities(config: &FernConfig, out: &mut String) {
+    let _ = writeln!(out, "\nwhat fern can do here");
+    let memory = match crate::MemoryStore::load(&config.memory_path) {
+        Ok(memory) => memory,
+        Err(err) => {
+            let _ = writeln!(out, "  -- can't read memory file: {err}");
+            return;
+        }
+    };
+    let (tools, _) = crate::toolsets::build_tools(config, &memory, ".".into());
+    let native = |backend: crate::apple::AppleBackend| {
+        backend.use_native(eventkit::AVAILABLE).unwrap_or(false)
+    };
+    for tool in &tools {
+        let actions = tool
+            .schema()
+            .parameters()
+            .pointer("/properties/action/enum")
+            .and_then(serde_json::Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let apple = tool.schema().description().contains("Apple");
+        let note = match tool.id() {
+            "calendar" | "reminders" if !apple => " [CalDAV: confirmed by read-back]",
+            "calendar" if native(config.calendar_backend) => {
+                " [EventKit: confirmed by read-back, undo]"
+            }
+            "reminders" if native(config.reminders_backend) => {
+                " [EventKit: confirmed by read-back, undo]"
+            }
+            "calendar" => " [AppleScript: no move or undo]",
+            "reminders" => " [AppleScript: no reschedule or undo]",
+            "memory" => " [confirmed by read-back, undo]",
+            "volume" => " [confirmed by read-back, undo]",
+            "timer" => " [undo]",
+            "app_control" if cfg!(target_os = "macos") => " [confirmed by read-back]",
+            "app_control" => " [dark mode confirmed where readable]",
+            "media_control" if !cfg!(target_os = "windows") => " [reports the player's state]",
+            _ => "",
+        };
+        let sep = if actions.is_empty() { "" } else { ": " };
+        let _ = writeln!(out, "  ok {}{sep}{actions}{note}", tool.id());
+    }
+    for (id, how) in [
+        ("calendar", "macOS, or set caldav_calendar_url"),
+        ("reminders", "macOS, or set caldav_tasks_url"),
+        ("notes", "macOS only"),
+    ] {
+        if !tools.iter().any(|t| t.id() == id) {
+            let _ = writeln!(out, "  -- {id}: not available ({how})");
+        }
+    }
 }
 
 /// Probes whether the endpoint's host:port accepts TCP connections.
