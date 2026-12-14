@@ -206,6 +206,20 @@ pub fn nearest_256((r, g, b): Rgb) -> u8 {
         let d = |a: u8, b: u8| (i32::from(a) - i32::from(b)).pow(2);
         d(x, r) + d(y, g) + d(z, b)
     };
+    // Near-grays (a slight tint, like most UI grays) go to the gray ramp: the
+    // cube's nearest match can be a visibly colored step (a bluish gray
+    // turning purple).
+    let spread = r.max(g).max(b) - r.min(g).min(b);
+    if spread <= 32 {
+        // The ramp, or one of the cube's pure grays (exact black and white).
+        let li = cube(avg as u8);
+        let level = LEVELS[li];
+        return if dist((level, level, level)) < dist((gray_v, gray_v, gray_v)) {
+            16 + 43 * li as u8
+        } else {
+            232 + gray_i
+        };
+    }
     if dist((gray_v, gray_v, gray_v)) < dist(cube_rgb) {
         232 + gray_i
     } else {
@@ -280,6 +294,10 @@ mod tests {
         assert_eq!(nearest_256((255, 0, 0)), 196);
         // A mid gray lands on the gray ramp, not the cube.
         assert!((232..=255).contains(&nearest_256((128, 128, 128))));
+        // So does a bluish UI gray (the cube would make it purple).
+        assert!((232..=255).contains(&nearest_256((104, 112, 128))));
+        // Saturated colors stay colors.
+        assert_eq!(nearest_256((126, 231, 170)), 115);
     }
 
     #[test]
