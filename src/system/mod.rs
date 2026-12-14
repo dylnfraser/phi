@@ -67,6 +67,21 @@ pub trait SystemBackend: Send + Sync {
         unsupported("muting audio")
     }
 
+    /// Whether the output is muted (used to confirm volume changes).
+    fn get_muted(&self) -> BoxFuture<'_, SysResult<bool>> {
+        unsupported("reading the mute state")
+    }
+
+    /// Whether dark mode is on (used to confirm dark mode changes).
+    fn get_dark_mode(&self) -> BoxFuture<'_, SysResult<bool>> {
+        unsupported("reading dark mode")
+    }
+
+    /// Whether an app is running (used to confirm open/quit). Must not launch it.
+    fn is_app_running(&self, _app: String) -> BoxFuture<'_, SysResult<bool>> {
+        unsupported("checking running apps")
+    }
+
     /// Controls playback. `player` names a specific app or MPRIS player; `None`
     /// uses the backend's default. Returns a short user-facing message.
     fn media(

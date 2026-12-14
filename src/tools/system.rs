@@ -11,7 +11,7 @@ use crate::{
         MediaAction, PowerAction, SystemBackend, default_backend,
         ocr::{self, OcrBackend},
     },
-    tools::{Tool, ToolOutput, ToolSchema},
+    tools::{Tool, ToolOutput, ToolSchema, Undo, UndoSlot},
 };
 
 fn wrap(direct: bool, text: String) -> ToolOutput {
@@ -59,6 +59,7 @@ pub struct VolumeTool {
     schema: ToolSchema,
     backend: Arc<dyn SystemBackend>,
     direct: bool,
+    undo: UndoSlot,
 }
 
 impl VolumeTool {
@@ -87,7 +88,27 @@ impl VolumeTool {
             ),
             backend: default_backend(),
             direct: true,
+            undo: UndoSlot::default(),
         }
+    }
+
+    /// Reads the volume back and reports what it really is now. Fails when it
+    /// isn't what was asked for, so Fern never reports a change that didn't happen.
+    async fn confirm(&self, wanted: u8, verb: &str) -> Result<String, String> {
+        let Ok(actual) = self.backend.get_volume().await else {
+            return Ok(format!("volume {verb} {wanted}%"));
+        };
+        if actual.abs_diff(wanted) > 2 {
+            return Err(format!(
+                "tried to set the volume to {wanted}%, but it's at {actual}%"
+            ));
+        }
+        let muted = self.backend.get_muted().await.unwrap_or(false);
+        Ok(if muted && actual > 0 {
+            format!("volume {verb} {actual}% (but output is muted)")
+        } else {
+            format!("volume {verb} {actual}%")
+        })
     }
 }
 
@@ -102,22 +123,53 @@ impl Tool for VolumeTool {
         &self.schema
     }
 
+    fn take_undo(&self) -> Option<Undo> {
+        self.undo.take()
+    }
+
     fn execute(&self, args: Value) -> BoxFuture<'_, Result<ToolOutput, String>> {
         let action = str_arg(&args, "action")
             .unwrap_or_else(|| "get".to_owned())
             .to_ascii_lowercase();
         let level = args.get("level").and_then(Value::as_u64);
+        // Undo calls restore the mute state too (not part of the public schema).
+        let restore_muted = args.get("muted").and_then(Value::as_bool);
 
         Box::pin(async move {
+            self.undo.clear();
+            if action == "get" {
+                let level = self.backend.get_volume().await?;
+                let muted = self.backend.get_muted().await.unwrap_or(false);
+                let note = if muted { " (muted)" } else { "" };
+                return Ok(wrap(self.direct, format!("volume is {level}%{note}")));
+            }
+            // Remember how it was, for "change it back".
+            let before = self.backend.get_volume().await.ok();
+            let was_muted = self.backend.get_muted().await.ok();
             let msg = match action.as_str() {
-                "get" => format!("volume is {}%", self.backend.get_volume().await?),
-                "set" => {
+                "set" | "restore" => {
                     let lvl = level.ok_or("missing 'level' (0-100)")?.min(100) as u8;
                     self.backend.set_volume(lvl).await?;
-                    format!("volume set to {lvl}%")
+                    match restore_muted {
+                        Some(muted) => {
+                            let _ = self.backend.set_muted(muted).await;
+                        }
+                        // Turning it up from 0 should be audible: setting 0
+                        // mutes the output on some systems (macOS).
+                        None if lvl > 0 && was_muted != Some(false) => {
+                            let _ = self.backend.set_muted(false).await;
+                        }
+                        None => {}
+                    }
+                    let verb = if action == "restore" {
+                        "back to"
+                    } else {
+                        "set to"
+                    };
+                    self.confirm(lvl, verb).await?
                 }
                 "up" | "down" => {
-                    let current = i16::from(self.backend.get_volume().await?);
+                    let current = i16::from(before.ok_or("can't read the current volume")?);
                     let step = level.map_or(10, |l| l.min(100) as i16);
                     let target = if action == "up" {
                         current + step
@@ -126,18 +178,39 @@ impl Tool for VolumeTool {
                     }
                     .clamp(0, 100) as u8;
                     self.backend.set_volume(target).await?;
-                    format!("volume {action} to {target}%")
+                    if action == "up" && was_muted != Some(false) {
+                        let _ = self.backend.set_muted(false).await;
+                    }
+                    self.confirm(target, &format!("{action} to")).await?
                 }
-                "mute" => {
-                    self.backend.set_muted(true).await?;
-                    "muted".to_owned()
-                }
-                "unmute" => {
-                    self.backend.set_muted(false).await?;
-                    "unmuted".to_owned()
+                "mute" | "unmute" => {
+                    let mute = action == "mute";
+                    self.backend.set_muted(mute).await?;
+                    match self.backend.get_muted().await {
+                        Ok(now) if now != mute => {
+                            return Err(format!("tried to {action}, but it didn't take"));
+                        }
+                        _ => if mute { "muted" } else { "unmuted" }.to_owned(),
+                    }
                 }
                 other => return Err(format!("unknown volume action '{other}'")),
             };
+            if let Some(prev) = before {
+                let muted_note = if was_muted == Some(true) {
+                    ", muted"
+                } else {
+                    ""
+                };
+                let mut undo = json!({ "action": "restore", "level": prev });
+                if let Some(m) = was_muted {
+                    undo["muted"] = json!(m);
+                }
+                self.undo.set(
+                    format!("put the volume back to {prev}%{muted_note}"),
+                    "volume",
+                    undo,
+                );
+            }
             Ok(wrap(self.direct, msg))
         })
     }
@@ -338,15 +411,36 @@ impl Tool for AppLauncherTool {
 
         Box::pin(async move {
             let msg = match action.as_str() {
-                "open" => {
-                    let app = app.ok_or("app_control open requires 'app'")?;
-                    self.backend.open_app(app.clone()).await?;
-                    format!("opened {app}")
-                }
-                "quit" => {
-                    let app = app.ok_or("app_control quit requires 'app'")?;
-                    self.backend.quit_app(app.clone()).await?;
-                    format!("quit {app}")
+                "open" | "quit" => {
+                    let app = app.ok_or_else(|| format!("app_control {action} requires 'app'"))?;
+                    let open = action == "open";
+                    if open {
+                        self.backend.open_app(app.clone()).await?;
+                    } else {
+                        self.backend.quit_app(app.clone()).await?;
+                    }
+                    // Confirm it really happened (apps can take a moment, or
+                    // refuse to quit while asking to save).
+                    let mut state = self.backend.is_app_running(app.clone()).await;
+                    for _ in 0..12 {
+                        if !matches!(state, Ok(running) if running != open) {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        state = self.backend.is_app_running(app.clone()).await;
+                    }
+                    match (open, state) {
+                        (true, Ok(false)) => {
+                            return Err(format!("asked to open {app}, but it isn't running"));
+                        }
+                        (false, Ok(true)) => {
+                            return Err(format!(
+                                "asked {app} to quit, but it's still running (it may be asking to save)"
+                            ));
+                        }
+                        _ if open => format!("opened {app}"),
+                        _ => format!("quit {app}"),
+                    }
                 }
                 "dark_mode" => {
                     let dark = match mode.as_str() {
@@ -354,8 +448,24 @@ impl Tool for AppLauncherTool {
                         "off" => Some(false),
                         _ => None,
                     };
+                    let before = self.backend.get_dark_mode().await.ok();
                     self.backend.set_dark_mode(dark).await?;
-                    format!("dark mode: {mode}")
+                    match (self.backend.get_dark_mode().await, dark, before) {
+                        (Ok(now), Some(want), _) if now != want => {
+                            return Err(
+                                "tried to switch dark mode, but it didn't change".to_owned()
+                            );
+                        }
+                        (Ok(now), None, Some(was)) if now == was => {
+                            return Err(
+                                "tried to toggle dark mode, but it didn't change".to_owned()
+                            );
+                        }
+                        (Ok(now), _, _) => {
+                            format!("dark mode is {}", if now { "on" } else { "off" })
+                        }
+                        (Err(_), _, _) => format!("dark mode: {mode}"),
+                    }
                 }
                 other => return Err(format!("unknown app_control action '{other}'")),
             };

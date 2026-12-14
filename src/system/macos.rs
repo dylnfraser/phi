@@ -44,6 +44,35 @@ impl SystemBackend for MacOsSystem {
         })
     }
 
+    fn get_muted(&self) -> BoxFuture<'_, SysResult<bool>> {
+        Box::pin(async {
+            let out = osascript("output muted of (get volume settings)").await?;
+            match out.trim() {
+                "true" => Ok(true),
+                "false" => Ok(false),
+                other => Err(format!("unexpected mute state: {other}")),
+            }
+        })
+    }
+
+    fn get_dark_mode(&self) -> BoxFuture<'_, SysResult<bool>> {
+        Box::pin(async {
+            let out = osascript(
+                "tell application \"System Events\" to tell appearance preferences to get dark mode",
+            )
+            .await?;
+            Ok(out.trim() == "true")
+        })
+    }
+
+    fn is_app_running(&self, app: String) -> BoxFuture<'_, SysResult<bool>> {
+        Box::pin(async move {
+            // `application "X" is running` checks without launching the app.
+            let out = osascript(&format!("application \"{}\" is running", escape(&app))).await?;
+            Ok(out.trim() == "true")
+        })
+    }
+
     fn media(
         &self,
         action: MediaAction,
@@ -52,17 +81,40 @@ impl SystemBackend for MacOsSystem {
         Box::pin(async move {
             let app = escape(player.as_deref().unwrap_or("Music"));
             Ok(match action {
+                // Each action reports the player's state afterwards, not just
+                // what was asked for.
                 MediaAction::PlayPause => {
                     osascript(&format!("tell application \"{app}\" to playpause")).await?;
-                    format!("toggled playback in {app}")
+                    let state = osascript(&format!(
+                        "tell application \"{app}\" to return player state as string"
+                    ))
+                    .await
+                    .unwrap_or_default();
+                    match state.trim() {
+                        "playing" => format!("playing in {app}"),
+                        "paused" => format!("paused {app}"),
+                        "stopped" => format!("{app} is stopped (nothing queued)"),
+                        _ => format!("toggled playback in {app}"),
+                    }
                 }
-                MediaAction::Next => {
-                    osascript(&format!("tell application \"{app}\" to next track")).await?;
-                    format!("skipped to next track in {app}")
-                }
-                MediaAction::Previous => {
-                    osascript(&format!("tell application \"{app}\" to previous track")).await?;
-                    format!("went to previous track in {app}")
+                MediaAction::Next | MediaAction::Previous => {
+                    let verb = if action == MediaAction::Next {
+                        "next track"
+                    } else {
+                        "previous track"
+                    };
+                    osascript(&format!("tell application \"{app}\" to {verb}")).await?;
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    let track = osascript(&format!(
+                        "tell application \"{app}\" to return (name of current track) & \" by \" & (artist of current track)"
+                    ))
+                    .await
+                    .unwrap_or_default();
+                    if track.trim().is_empty() {
+                        format!("skipped to the {verb} in {app}")
+                    } else {
+                        format!("now playing {} in {app}", track.trim())
+                    }
                 }
                 MediaAction::Current => {
                     let track = osascript(&format!(

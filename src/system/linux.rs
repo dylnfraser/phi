@@ -113,6 +113,24 @@ impl SystemBackend for LinuxSystem {
         })
     }
 
+    fn get_muted(&self) -> BoxFuture<'_, SysResult<bool>> {
+        Box::pin(async {
+            if has("wpctl") {
+                let out = run_cmd("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"]).await?;
+                return Ok(out.contains("[MUTED]"));
+            }
+            if has("pactl") {
+                let out = run_cmd("pactl", &["get-sink-mute", "@DEFAULT_SINK@"]).await?;
+                return Ok(out.contains("yes"));
+            }
+            if has("amixer") {
+                let out = run_cmd("amixer", &["get", "Master"]).await?;
+                return Ok(out.contains("[off]"));
+            }
+            Err(missing("reading the mute state", "wpctl, pactl, amixer"))
+        })
+    }
+
     fn set_muted(&self, muted: bool) -> BoxFuture<'_, SysResult<()>> {
         Box::pin(async move {
             let flag = if muted { "1" } else { "0" };
@@ -146,20 +164,39 @@ impl SystemBackend for LinuxSystem {
             }
             let target = player.as_deref().unwrap_or("the active player");
             Ok(match action {
+                // Each action reports the player's state afterwards.
                 MediaAction::PlayPause => {
-                    args.push("play-pause");
-                    run_cmd("playerctl", &args).await?;
-                    format!("toggled playback in {target}")
+                    let mut cmd = args.clone();
+                    cmd.push("play-pause");
+                    run_cmd("playerctl", &cmd).await?;
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    let mut query = args.clone();
+                    query.push("status");
+                    match run_cmd("playerctl", &query).await.as_deref().map(str::trim) {
+                        Ok("Playing") => format!("playing in {target}"),
+                        Ok("Paused") => format!("paused {target}"),
+                        Ok("Stopped") => format!("{target} is stopped"),
+                        _ => format!("toggled playback in {target}"),
+                    }
                 }
-                MediaAction::Next => {
-                    args.push("next");
-                    run_cmd("playerctl", &args).await?;
-                    format!("skipped to next track in {target}")
-                }
-                MediaAction::Previous => {
-                    args.push("previous");
-                    run_cmd("playerctl", &args).await?;
-                    format!("went to previous track in {target}")
+                MediaAction::Next | MediaAction::Previous => {
+                    let (verb, label) = if action == MediaAction::Next {
+                        ("next", "next track")
+                    } else {
+                        ("previous", "previous track")
+                    };
+                    let mut cmd = args.clone();
+                    cmd.push(verb);
+                    run_cmd("playerctl", &cmd).await?;
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    let mut query = args.clone();
+                    query.extend(["metadata", "--format", "{{ title }} by {{ artist }}"]);
+                    match run_cmd("playerctl", &query).await {
+                        Ok(track) if !track.trim().is_empty() && track.trim() != "by" => {
+                            format!("now playing {} in {target}", track.trim())
+                        }
+                        _ => format!("skipped to the {label} in {target}"),
+                    }
                 }
                 MediaAction::Current => {
                     args.extend(["metadata", "--format", "{{ title }} by {{ artist }}"]);

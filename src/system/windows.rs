@@ -140,6 +140,13 @@ impl SystemBackend for WindowsSystem {
         })
     }
 
+    fn get_muted(&self) -> BoxFuture<'_, SysResult<bool>> {
+        Box::pin(async {
+            let out = ps(&format!("{AUDIO_TYPE}[FernAudio]::Mute")).await?;
+            Ok(out.trim().eq_ignore_ascii_case("true"))
+        })
+    }
+
     fn set_muted(&self, muted: bool) -> BoxFuture<'_, SysResult<()>> {
         Box::pin(async move {
             let value = if muted { "$true" } else { "$false" };
