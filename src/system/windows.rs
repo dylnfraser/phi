@@ -1,12 +1,13 @@
 //! Windows backend, built on PowerShell and inline C# so no extra installs are needed:
 //!
 //! - volume: Core Audio `IAudioEndpointVolume`
-//! - media: virtual media keys (works with any app that honors them)
+//! - media: virtual media keys; current track via the system media session (GSMTC)
 //! - lock: `LockWorkStation`; display sleep: `SC_MONITORPOWER`
 //! - apps: `Start-Process` / `Stop-Process`
 //! - dark mode: `HKCU\...\Themes\Personalize` registry values
 //! - file search: Windows Search index, else a bounded home-directory walk
 //! - screenshot: .NET `Graphics.CopyFromScreen`
+//! - OCR: built-in `Windows.Media.Ocr` (see [`windows_ocr`])
 
 use std::path::PathBuf;
 
@@ -73,6 +74,43 @@ public class FernUser32 {
 '@
 "#;
 
+/// WinRT bridge for Windows PowerShell 5.1: `Await $op ([ResultType])` blocks on
+/// an `IAsyncOperation<T>`. (PowerShell 7 dropped WinRT projection, so Fern always
+/// launches `powershell.exe`.)
+const WINRT_AWAIT: &str = r#"
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$fernAsTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+  $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
+  $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+function Await($op, [Type]$type) {
+  $task = $fernAsTask.MakeGenericMethod($type).Invoke($null, @($op))
+  $task.Wait(-1) | Out-Null
+  $task.Result
+}
+"#;
+
+/// Recognizes text in an image with the built-in `Windows.Media.Ocr` engine
+/// (uses the user's profile languages; no install needed).
+pub async fn windows_ocr(path: &std::path::Path) -> SysResult<String> {
+    let target = escape_powershell(&path.to_string_lossy());
+    ps(&format!(
+        "{WINRT_AWAIT}
+[Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime] | Out-Null
+[Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime] | Out-Null
+[Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics, ContentType = WindowsRuntime] | Out-Null
+$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync('{target}')) ([Windows.Storage.StorageFile])
+$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+$decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+$bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+if (-not $engine) {{ throw 'no OCR language pack installed (Settings > Time & language > Language)' }}
+$result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+$stream.Dispose()
+$result.Lines | ForEach-Object {{ $_.Text }}"
+    ))
+    .await
+}
+
 async fn ps(script: &str) -> SysResult<String> {
     run(powershell(script)).await
 }
@@ -121,7 +159,24 @@ impl SystemBackend for WindowsSystem {
                 MediaAction::Next => (0xB0, "skipped to next track"),
                 MediaAction::Previous => (0xB1, "went to previous track"),
                 MediaAction::Current => {
-                    return Err("reading the current track isn't supported on windows".to_owned());
+                    // Global System Media Transport Controls: whatever app owns
+                    // the current media session (Spotify, browsers, Media Player).
+                    let track = ps(&format!(
+                        "{WINRT_AWAIT}
+[Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType = WindowsRuntime] | Out-Null
+$mgr = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
+$s = $mgr.GetCurrentSession()
+if ($s) {{
+  $p = Await ($s.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
+  if ($p.Artist) {{ \"$($p.Title) by $($p.Artist)\" }} else {{ $p.Title }}
+}}"
+                    ))
+                    .await?;
+                    return Ok(if track.trim().is_empty() {
+                        "nothing playing".to_owned()
+                    } else {
+                        track.trim().to_owned()
+                    });
                 }
             };
             ps(&format!("{USER32_TYPE}[FernUser32]::Key({vk})")).await?;

@@ -22,7 +22,7 @@ mod macos;
 pub mod ocr;
 pub mod search;
 #[cfg(target_os = "windows")]
-mod windows;
+pub mod windows;
 
 use std::{path::PathBuf, sync::Arc};
 
