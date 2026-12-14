@@ -37,8 +37,13 @@ pub struct NeedleConfig {
     /// Inject current local date/time into Needle's system prompt so relative dates
     /// ("tomorrow at 3pm", "next Friday") resolve accurately.
     pub inject_datetime: bool,
-    /// For v2 models with a contrastive head: prune schemas down to top-`k` tools.
+    /// Prune the tool list shown to Needle down to the top-`k` most relevant tools.
+    /// v2 ranks with its contrastive head; v3 (which has none) ranks by keyword
+    /// overlap. Prompt length dominates Needle latency, so this matters a lot.
     pub top_k_tools: Option<usize>,
+    /// v3: skip Needle entirely when no tool shares any keyword with the query
+    /// (chit-chat like "tell me a joke"), handing straight to the LLM.
+    pub skip_unmatched_queries: bool,
     /// Skip Needle inference entirely for trivial greetings/acknowledgements (Tier -1).
     pub skip_trivial_queries: bool,
     /// Run zero-LLM deterministic pattern router before Needle for unambiguous commands
@@ -55,6 +60,7 @@ impl Default for NeedleConfig {
             confidence_threshold: Some(0.55),
             inject_datetime: true,
             top_k_tools: Some(5),
+            skip_unmatched_queries: true,
             skip_trivial_queries: true,
             enable_fast_router: true,
         }
@@ -287,6 +293,33 @@ impl Needle {
             _ => Vec::new(),
         };
 
+        // v3 has no retrieval head: rank tools by keyword overlap and show Needle
+        // only the top-k. Prompt length dominates v3 latency (about 3s for 5
+        // tools vs 15s for 18 on an 8-core laptop), and fewer tools also make
+        // its confidence head less hesitant.
+        let fallback_schema = match backend.as_ref() {
+            NeedleBackend::V3(_) => {
+                let ranked = rank_tools_lexical(&owned_query, self.tools.values());
+                if ranked.is_empty() && config.skip_unmatched_queries {
+                    return Ok(Vec::new());
+                }
+                match config.top_k_tools {
+                    Some(k) if k > 0 && self.tools.len() > k && !ranked.is_empty() => {
+                        let subset: Vec<&ToolSchema> = ranked
+                            .iter()
+                            .take(k)
+                            .filter_map(|(id, _)| self.tools.get(id).map(|t| t.schema()))
+                            .collect();
+                        Arc::from(
+                            serde_json::to_string(&subset).unwrap_or_else(|_| "[]".to_owned()),
+                        )
+                    }
+                    _ => fallback_schema,
+                }
+            }
+            NeedleBackend::V2 { .. } => fallback_schema,
+        };
+
         let raw_tool_call = tokio::task::spawn_blocking(move || match backend.as_ref() {
             NeedleBackend::V3(v3) => {
                 let opts = V3Options {
@@ -358,10 +391,14 @@ impl Needle {
                     &mut guard,
                     |_, _| {},
                 );
-                // No confidence gate here: v2 weights lack a trained confidence
-                // head, and their scores rank correct calls below wrong ones, so
-                // any threshold drops nearly every valid call. Gating is v3-only.
-                out.tool_call
+                // v2 weights lack a trained confidence head (their scores rank
+                // correct calls below wrong ones), so instead of a threshold we
+                // drop calls whose tool has no matching intent word in the query.
+                out.tool_call.filter(|raw| {
+                    parse_tool_calls(raw)
+                        .iter()
+                        .all(|call| v2_intent_plausible(&call.name, &owned_query))
+                })
             }
         })
         .await?;
@@ -531,6 +568,135 @@ fn rank_tools_by_query(
 
 /// Returns `true` for short conversational greetings/acknowledgements that never
 /// require waking the Needle neural router (Tier -1 pre-filter).
+const RANK_STOPWORDS: &[&str] = &[
+    "the", "and", "for", "you", "your", "with", "what", "whats", "what's", "how", "can", "could",
+    "would", "please", "this", "that", "are", "was", "is", "it", "its", "to", "of", "in", "on",
+    "a", "an", "me", "my", "i", "do", "does", "get", "set", "tell", "from", "at", "be", "or", "by",
+    "about", "some", "any", "there", "here",
+];
+
+fn rank_tokens(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3 && !RANK_STOPWORDS.contains(w))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Two words match when equal or when they share a 4+ character prefix
+/// ("reminders"/"remind", "meetings"/"meeting").
+fn words_match(a: &str, b: &str) -> bool {
+    a == b || {
+        let n = a.len().min(b.len());
+        n >= 4 && a.as_bytes()[..n.min(5)] == b.as_bytes()[..n.min(5)]
+    }
+}
+
+/// Ranks tools by keyword overlap between `query` and each tool's id,
+/// description, parameter names/descriptions, and intent keywords. Returns
+/// `(tool id, score)` for tools with a positive score, best first.
+pub fn rank_tools_lexical<'a>(
+    query: &str,
+    tools: impl IntoIterator<Item = &'a Arc<dyn Tool>>,
+) -> Vec<(String, u32)> {
+    let query_words = rank_tokens(query);
+    let query_lower = query.to_lowercase();
+    let mut ranked: Vec<(String, u32)> = tools
+        .into_iter()
+        .filter_map(|tool| {
+            let schema = tool.schema();
+            let id = tool.id();
+            let haystack = format!(
+                "{} {} {}",
+                id.replace('_', " "),
+                schema.description(),
+                schema.parameters()
+            );
+            let tool_words = rank_tokens(&haystack);
+            let mut score: u32 = query_words
+                .iter()
+                .filter(|q| tool_words.iter().any(|t| words_match(q, t)))
+                .count() as u32;
+            if let Some(keywords) = intent_keywords(id)
+                && keywords.iter().any(|k| query_lower.contains(k))
+            {
+                score += 3;
+            }
+            (score > 0).then(|| (id.to_owned(), score))
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked
+}
+
+/// Words that must appear in a query before a v2 Needle call to that tool is
+/// trusted. Tools without an entry (search, Wikipedia, calculator, unknown or
+/// custom tools) are informational or user-defined and always allowed.
+fn intent_keywords(tool: &str) -> Option<&'static [&'static str]> {
+    Some(match tool {
+        "reminders" => &["remind", "todo", "to-do", "to do", "task"],
+        "calendar" => &[
+            "calendar",
+            "event",
+            "meeting",
+            "schedule",
+            "appointment",
+            "agenda",
+            "busy",
+            "free",
+        ],
+        "notes" => &["note"],
+        "timer" => &["timer", "countdown", "minute", "second", "hour"],
+        "memory" => &["remember", "forget", "memory", "recall", "know about me"],
+        "volume" => &["volume", "mute", "louder", "quieter", "sound", "audio"],
+        "media_control" => &[
+            "play", "pause", "song", "track", "music", "skip", "spotify", "playing",
+        ],
+        "system_state" => &["lock", "sleep", "display", "screen off"],
+        "app_control" => &[
+            "open",
+            "quit",
+            "close",
+            "launch",
+            "start",
+            "dark mode",
+            "light mode",
+            "app",
+        ],
+        "file_search" => &[
+            "file",
+            "folder",
+            "document",
+            "find my",
+            "pdf",
+            "where is my",
+        ],
+        "screen_ocr" => &["screen", "looking at", "on my display"],
+        "shortcuts" => &["shortcut"],
+        "shell" => &["run ", "command", "shell", "terminal"],
+        "git_status" => &["git", "repo", "branch", "commit"],
+        "weather" => &[
+            "weather",
+            "forecast",
+            "rain",
+            "snow",
+            "temperature",
+            "sunny",
+            "umbrella",
+            "cold",
+            "hot",
+            "wind",
+        ],
+        _ => return None,
+    })
+}
+
+/// Whether a v2 Needle call to `tool` is plausible for `query` (see [`intent_keywords`]).
+pub fn v2_intent_plausible(tool: &str, query: &str) -> bool {
+    let query = query.to_lowercase();
+    intent_keywords(tool).is_none_or(|words| words.iter().any(|w| query.contains(w)))
+}
+
 pub fn is_trivial_query(query: &str) -> bool {
     let normalized = query
         .trim()
@@ -548,6 +714,15 @@ pub fn is_trivial_query(query: &str) -> bool {
             | "good afternoon"
             | "good evening"
             | "good night"
+            | "how are you"
+            | "how are you doing"
+            | "how are you doing today"
+            | "how are you today"
+            | "how's it going"
+            | "hows it going"
+            | "how have you been"
+            | "what's up"
+            | "whats up"
             | "thanks"
             | "thank you"
             | "thx"
