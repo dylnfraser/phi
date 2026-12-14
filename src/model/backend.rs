@@ -149,6 +149,16 @@ pub trait LlmBackend: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Processes `messages` into the server's KV cache without generating a
+    /// reply, so a following request that starts with the same messages only has
+    /// to process what's new. Default: no-op.
+    fn prefill<'a>(
+        &'a self,
+        _messages: &'a [MessageRef<'a>],
+    ) -> BoxFuture<'a, Result<(), FernError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Token usage reported for the most recent completion, if the server sent it.
     fn last_usage(&self) -> Option<TokenUsage> {
         None
@@ -556,6 +566,27 @@ impl LlmBackend for OpenAiCompatBackend {
 
     fn last_usage(&self) -> Option<TokenUsage> {
         *self.last_usage.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn prefill<'a>(
+        &'a self,
+        messages: &'a [MessageRef<'a>],
+    ) -> BoxFuture<'a, Result<(), FernError>> {
+        Box::pin(async move {
+            let payload = ChatRequest {
+                model: &self.config.model,
+                messages,
+                max_tokens: Some(1),
+                stream: false,
+                cache_prompt: true,
+                stream_options: None,
+                extra: &self.config.extra_body,
+            };
+            // Best-effort: never wait for a loading server.
+            let response = self.send(&payload, false).await?;
+            let _ = response.bytes().await?;
+            Ok(())
+        })
     }
 
     fn context_window(&self) -> BoxFuture<'_, Option<u32>> {

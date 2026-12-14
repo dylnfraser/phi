@@ -13,6 +13,14 @@ use crate::{
 };
 
 const DEFAULT_MAX_HISTORY_MESSAGES: usize = 40;
+
+/// Tools whose instant answers are phrased conversationally by default: the
+/// data-heavy ones. Math, timers, volume, media, and app control stay verbatim.
+pub fn default_conversational_tools() -> Vec<String> {
+    ["calendar", "reminders", "file_search", "memory", "notes"]
+        .map(String::from)
+        .to_vec()
+}
 /// Default approximate token budget for history so low-end devices running
 /// `-c 2048` never trigger expensive context shifts.
 const DEFAULT_MAX_HISTORY_TOKENS: usize = 1200;
@@ -101,6 +109,8 @@ pub struct Model {
     stats: SessionStats,
     /// Have the LLM phrase instant (direct) tool answers conversationally.
     conversational_direct: bool,
+    /// Tools whose instant answers get phrased (`"all"` for every tool).
+    conversational_tools: Vec<String>,
     emoji_policy: crate::model::style::EmojiPolicy,
 }
 
@@ -144,6 +154,7 @@ impl Model {
             needle,
             stats: SessionStats::default(),
             conversational_direct: false,
+            conversational_tools: default_conversational_tools(),
             emoji_policy: crate::model::style::EmojiPolicy::default(),
         }
     }
@@ -237,6 +248,28 @@ impl Model {
         self
     }
 
+    /// Limits conversational phrasing to these tools' instant answers (`"all"`
+    /// for every tool). Exact results like math or timer confirmations are
+    /// better returned verbatim: faster, and the LLM can't alter them.
+    pub fn with_conversational_tools(mut self, tools: Vec<String>) -> Self {
+        self.conversational_tools = tools;
+        self
+    }
+
+    pub fn set_conversational_tools(&mut self, tools: Vec<String>) {
+        self.conversational_tools = tools;
+    }
+
+    /// Whether these instant answers should be phrased by the LLM.
+    fn phrase_direct(&self, executions: &[ToolExecution]) -> bool {
+        self.conversational_direct
+            && executions.iter().any(|e| {
+                self.conversational_tools
+                    .iter()
+                    .any(|t| t == "all" || *t == e.tool)
+            })
+    }
+
     /// Toggles conversational replies at runtime (see [`Model::with_conversational_replies`]).
     pub fn set_conversational_replies(&mut self, enabled: bool) {
         self.conversational_direct = enabled;
@@ -320,20 +353,26 @@ impl Model {
     }
 
     /// Runs tool routing and, when the query is headed for Needle (likely ending at
-    /// the LLM), fetches live context at the same time. Fast-routed queries skip
-    /// the prefetch so instant answers never spawn context subprocesses.
+    /// the LLM), fetches live context and prefills the LLM's KV cache at the same
+    /// time. Fast-routed queries skip both so instant answers stay zero-LLM.
     async fn tools_and_context(
         &self,
         req: &str,
     ) -> Result<(Vec<ToolExecution>, Option<Vec<(String, String)>>), FernError> {
-        let prefetch = !self.dynamic.is_empty() && try_fast_route(req).is_none();
-        if prefetch {
-            let (tools, context) =
-                tokio::join!(self.evaluate_tools_chained(req), self.collect_dynamic(req));
-            Ok((tools?, Some(context)))
-        } else {
-            Ok((self.evaluate_tools_chained(req).await?, None))
+        if try_fast_route(req).is_some() {
+            return Ok((self.evaluate_tools_chained(req).await?, None));
         }
+        // Headed for Needle (1-2 s): meanwhile fetch context and have the LLM
+        // server process system + history + the user's words, so the final
+        // request only needs to process tool results and context.
+        let system_prompt = self.build_system_prompt();
+        let prefill_messages = self.assemble_messages(&system_prompt, Cow::Borrowed(req));
+        let (tools, context, _) = tokio::join!(
+            self.evaluate_tools_chained(req),
+            self.collect_dynamic(req),
+            self.backend.prefill(&prefill_messages),
+        );
+        Ok((tools?, Some(context)))
     }
 
     /// Sends `req` through zero-LLM fast routing, conversation-aware Needle routing
@@ -349,7 +388,7 @@ impl Model {
         let mut direct_fallback = None;
         if !tool_executions.is_empty() && tool_executions.iter().all(|e| e.output.is_direct()) {
             let answer = format_direct_outputs(&tool_executions);
-            if !self.conversational_direct {
+            if !self.phrase_direct(&tool_executions) {
                 return Ok(self.finish_direct(req, answer, turn_start, tool_ms, tools_invoked));
             }
             direct_fallback = Some(answer);
@@ -414,7 +453,7 @@ impl Model {
         let mut direct_fallback = None;
         if !tool_executions.is_empty() && tool_executions.iter().all(|e| e.output.is_direct()) {
             let answer = format_direct_outputs(&tool_executions);
-            if !self.conversational_direct {
+            if !self.phrase_direct(&tool_executions) {
                 on_token(&answer);
                 return Ok(self.finish_direct(req, answer, turn_start, tool_ms, tools_invoked));
             }
@@ -710,6 +749,10 @@ fn format_direct_outputs(executions: &[ToolExecution]) -> String {
     out
 }
 
+/// The user turn sent to the LLM: the user's words first, then background,
+/// memories, and tool results. Keeping the words first means a turn's prompt
+/// starts the same whether or not tools ran, so the server can reuse the KV
+/// cache from [`Model`]'s speculative prefill.
 fn build_user_payload<'a>(
     req: &'a str,
     dynamic_values: &[(String, String)],
@@ -721,31 +764,28 @@ fn build_user_payload<'a>(
     }
 
     let mut out = String::with_capacity(req.len() + 160);
-
-    if !dynamic_values.is_empty() {
-        out.push_str("[background: use only if it answers the question; never bring it up]");
-        for (alias, val) in dynamic_values {
-            let _ = write!(out, "\n{alias}: {val}");
-        }
-        out.push_str("\n\n");
-    }
-
-    if !relevant_memories.is_empty() {
-        out.push_str("[relevant memory]");
-        for (alias, val) in relevant_memories {
-            let _ = write!(out, "\n{alias}: {val}");
-        }
-        out.push_str("\n\n");
-    }
+    out.push_str(req);
 
     if !tool_executions.is_empty() {
-        out.push_str("[tool results] (answer the user from these; cite specifics)");
+        out.push_str("\n\n[tool results] (answer the user from these; cite specifics)");
         for exec in tool_executions {
             let _ = write!(out, "\n{}: {}", exec.tool, exec.output.as_str());
         }
-        out.push_str("\n\n");
     }
 
-    out.push_str(req);
+    if !relevant_memories.is_empty() {
+        out.push_str("\n\n[relevant memory]");
+        for (alias, val) in relevant_memories {
+            let _ = write!(out, "\n{alias}: {val}");
+        }
+    }
+
+    if !dynamic_values.is_empty() {
+        out.push_str("\n\n[background: use only if it answers the question; never bring it up]");
+        for (alias, val) in dynamic_values {
+            let _ = write!(out, "\n{alias}: {val}");
+        }
+    }
+
     Cow::Owned(out)
 }
