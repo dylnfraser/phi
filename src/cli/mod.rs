@@ -1,7 +1,12 @@
 pub mod doctor;
 pub mod repl;
 pub mod server;
+#[cfg(feature = "tui")]
+pub mod tui;
 
 pub use doctor::{doctor_report, probe_endpoint};
-pub use repl::{SlashCommand, parse_slash_command, run_repl};
+pub use repl::{
+    COMMANDS, CommandSpec, SlashCommand, SubcommandSpec, apply_command, help_lines,
+    parse_slash_command, run_repl,
+};
 pub use server::{dispatch_http_request, run_http_server};

@@ -1,7 +1,7 @@
 use std::io::{self, BufRead, Write};
 
 use crate::{
-    Ambient, DEFAULT_STALE_DAYS, FernError, MemoryTier, Model,
+    Ambient, DEFAULT_STALE_DAYS, FernConfig, FernError, MemoryTier, Model,
     context::MemoryStore,
     voice::{SentenceChunker, SttProvider, TtsEngine},
 };
@@ -14,8 +14,12 @@ pub enum SlashCommand {
     Tools,
     Remember { key: String, value: String },
     Forget { key: String },
+    MemoryList,
+    MemorySet { key: String, value: String },
     MemoryStale,
     MemoryPrune,
+    Config,
+    ConfigSet { key: String, value: String },
     Stats,
     Speak,
     Listen,
@@ -47,8 +51,33 @@ pub fn parse_slash_command(input: &str) -> Option<SlashCommand> {
         "/forget" if !arg1.is_empty() => SlashCommand::Forget {
             key: arg1.to_owned(),
         },
-        "/memory" if arg1.eq_ignore_ascii_case("stale") => SlashCommand::MemoryStale,
-        "/memory" if arg1.eq_ignore_ascii_case("prune") => SlashCommand::MemoryPrune,
+        "/memory" | "/memories" => match arg1.to_ascii_lowercase().as_str() {
+            "" | "list" | "ls" => SlashCommand::MemoryList,
+            "stale" => SlashCommand::MemoryStale,
+            "prune" => SlashCommand::MemoryPrune,
+            "set" | "edit" | "add" => match arg2.split_once(char::is_whitespace) {
+                Some((key, value)) if !value.trim().is_empty() => SlashCommand::MemorySet {
+                    key: key.to_owned(),
+                    value: value.trim().to_owned(),
+                },
+                _ => SlashCommand::Unknown(trimmed.to_owned()),
+            },
+            "delete" | "forget" | "rm" | "remove" if !arg2.is_empty() => SlashCommand::Forget {
+                key: arg2.to_owned(),
+            },
+            _ => SlashCommand::Unknown(trimmed.to_owned()),
+        },
+        "/config" | "/settings" => match arg1.to_ascii_lowercase().as_str() {
+            "" | "show" | "list" => SlashCommand::Config,
+            "set" => match arg2.split_once(char::is_whitespace) {
+                Some((key, value)) if !value.trim().is_empty() => SlashCommand::ConfigSet {
+                    key: key.to_owned(),
+                    value: value.trim().to_owned(),
+                },
+                _ => SlashCommand::Unknown(trimmed.to_owned()),
+            },
+            _ => SlashCommand::Unknown(trimmed.to_owned()),
+        },
         "/stats" | "/metrics" => SlashCommand::Stats,
         "/speak" | "/tts" => SlashCommand::Speak,
         "/listen" | "/mic" => SlashCommand::Listen,
@@ -58,11 +87,344 @@ pub fn parse_slash_command(input: &str) -> Option<SlashCommand> {
     })
 }
 
+fn human_duration(secs: i64) -> String {
+    match secs {
+        s if s <= 0 => "now".to_owned(),
+        s if s < 3600 => format!("{}m", s / 60),
+        s if s < 86_400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86_400),
+    }
+}
+
+/// A `/command` with its argument hint, category, alias, and subcommands; drives
+/// `/help` and the command menu.
+#[derive(Clone, Copy, Debug)]
+pub struct CommandSpec {
+    pub name: &'static str,
+    pub args: &'static str,
+    pub category: &'static str,
+    pub alias: Option<&'static str>,
+    pub description: &'static str,
+    pub subcommands: &'static [SubcommandSpec],
+}
+
+/// An inline subcommand such as `/memory set <key> <value>`.
+#[derive(Clone, Copy, Debug)]
+pub struct SubcommandSpec {
+    pub name: &'static str,
+    pub args: &'static str,
+    pub description: &'static str,
+}
+
+const fn cmd(
+    name: &'static str,
+    args: &'static str,
+    category: &'static str,
+    alias: Option<&'static str>,
+    description: &'static str,
+    subcommands: &'static [SubcommandSpec],
+) -> CommandSpec {
+    CommandSpec {
+        name,
+        args,
+        category,
+        alias,
+        description,
+        subcommands,
+    }
+}
+
+const fn sub(name: &'static str, args: &'static str, description: &'static str) -> SubcommandSpec {
+    SubcommandSpec {
+        name,
+        args,
+        description,
+    }
+}
+
+/// Every slash command, in menu order.
+pub const COMMANDS: &[CommandSpec] = &[
+    cmd(
+        "/config",
+        "[set <key> <value>]",
+        "settings",
+        Some("/settings"),
+        "view and change settings",
+        &[sub("set", "<key> <value>", "change a setting and save it")],
+    ),
+    cmd(
+        "/memory",
+        "[list|set|delete|stale|prune]",
+        "memory",
+        Some("/memories"),
+        "list saved memories",
+        &[
+            sub("list", "", "list saved memories"),
+            sub("set", "<key> <value>", "add or edit a memory"),
+            sub("delete", "<key>", "delete a memory"),
+            sub("stale", "", "show memories unused for 90 days"),
+            sub("prune", "", "delete expired and stale memories"),
+        ],
+    ),
+    cmd(
+        "/remember",
+        "<key> <fact>",
+        "memory",
+        None,
+        "save a core fact, always in context",
+        &[],
+    ),
+    cmd("/forget", "<key>", "memory", None, "delete a memory", &[]),
+    cmd(
+        "/reset",
+        "",
+        "conversation",
+        Some("/clear"),
+        "start a fresh conversation",
+        &[],
+    ),
+    cmd(
+        "/context",
+        "",
+        "conversation",
+        None,
+        "show pinned facts and history size",
+        &[],
+    ),
+    cmd(
+        "/stats",
+        "",
+        "conversation",
+        Some("/metrics"),
+        "latency and zero-llm stats",
+        &[],
+    ),
+    cmd("/tools", "", "tools", None, "list loaded tools", &[]),
+    cmd(
+        "/speak",
+        "",
+        "voice",
+        Some("/tts"),
+        "toggle spoken replies",
+        &[],
+    ),
+    cmd(
+        "/listen",
+        "",
+        "voice",
+        Some("/mic"),
+        "talk instead of typing",
+        &[],
+    ),
+    cmd(
+        "/help",
+        "",
+        "session",
+        Some("/?"),
+        "show commands and keys",
+        &[],
+    ),
+    cmd("/exit", "", "session", Some("/quit"), "quit fern", &[]),
+];
+
+/// `/help` output: one line per command and subcommand.
+pub fn help_lines() -> Vec<String> {
+    let mut lines = Vec::new();
+    for c in COMMANDS {
+        let head = if c.args.is_empty() {
+            c.name.to_owned()
+        } else {
+            format!("{} {}", c.name, c.args)
+        };
+        lines.push(format!("{head:<34}{}", c.description));
+        for s in c.subcommands {
+            let sub = format!("  {} {} {}", c.name, s.name, s.args);
+            lines.push(format!("{:<34}{}", sub.trim_end(), s.description));
+        }
+    }
+    lines
+}
+
+/// Runs the commands that only touch the model and memory store, returning
+/// the output lines. `/speak`, `/listen`, `/help`, and `/exit` are front-end
+/// specific and return `None`.
+pub fn apply_command(
+    model: &mut Model,
+    memory: &MemoryStore,
+    config: &mut FernConfig,
+    cmd: &SlashCommand,
+) -> Option<Result<Vec<String>, FernError>> {
+    let lines = match cmd {
+        SlashCommand::Reset => {
+            model.clear_history();
+            vec!["conversation history cleared".to_owned()]
+        }
+        SlashCommand::Context => {
+            let ambient = model.ambient_snapshot();
+            let mut lines: Vec<String> = if ambient.is_empty() {
+                vec!["no ambient context loaded".to_owned()]
+            } else {
+                ambient
+                    .into_iter()
+                    .map(|(k, v)| format!("  {k}: {v}"))
+                    .collect()
+            };
+            lines.push(format!("  history messages: {}", model.history().len()));
+            lines
+        }
+        SlashCommand::Tools => {
+            let names = model.tool_names();
+            if names.is_empty() {
+                vec!["no tools registered".to_owned()]
+            } else {
+                vec![format!("{} tools: {}", names.len(), names.join(", "))]
+            }
+        }
+        SlashCommand::Remember { key, value } => {
+            if let Err(err) = memory.set_with_options(key, value, MemoryTier::Core, None) {
+                return Some(Err(err));
+            }
+            model.add_ambient(Ambient::new(key, value));
+            vec![format!("remembered (core) {key}: {value}")]
+        }
+        SlashCommand::Forget { key } => {
+            if let Err(err) = memory.remove(key) {
+                return Some(Err(err));
+            }
+            model.remove_ambient(key);
+            vec![format!("forgot {key}")]
+        }
+        SlashCommand::MemoryList => {
+            let entries = memory.entries_snapshot();
+            if entries.is_empty() {
+                vec!["no memories saved (add one with /memory set <key> <value>)".to_owned()]
+            } else {
+                let now = chrono::Utc::now().timestamp();
+                let width = entries.keys().map(String::len).max().unwrap_or(0);
+                entries
+                    .iter()
+                    .map(|(key, e)| {
+                        let tier = format!("{:?}", e.tier).to_lowercase();
+                        let expiry = e
+                            .expires_at
+                            .map(|t| format!(" (expires in {})", human_duration(t - now)))
+                            .unwrap_or_default();
+                        format!("  {key:<width$}  {tier:<9}  {}{expiry}", e.value)
+                    })
+                    .collect()
+            }
+        }
+        SlashCommand::MemorySet { key, value } => {
+            let existing = memory.entries_snapshot().remove(key);
+            let tier = existing.as_ref().map_or(MemoryTier::Normal, |e| e.tier);
+            let expires = existing.and_then(|e| e.expires_at);
+            if let Err(err) = memory.set_with_options(key, value, tier, expires) {
+                return Some(Err(err));
+            }
+            if tier == MemoryTier::Core {
+                model.add_ambient(Ambient::new(key, value));
+            }
+            vec![format!("saved {key}: {value}")]
+        }
+        SlashCommand::Config => {
+            let width = crate::settings::SETTINGS
+                .iter()
+                .map(|s| s.key.len())
+                .max()
+                .unwrap_or(0);
+            let mut lines = vec![format!("saving to {}", FernConfig::file_path().display())];
+            let mut category = "";
+            for spec in crate::settings::SETTINGS {
+                if spec.category != category {
+                    category = spec.category;
+                    lines.push(category.to_lowercase());
+                }
+                lines.push(format!(
+                    "  {:<width$}  {}",
+                    spec.key,
+                    config.display_value(spec.key)
+                ));
+            }
+            lines.push("change one with /config set <key> <value>".to_owned());
+            lines
+        }
+        SlashCommand::ConfigSet { key, value } => {
+            let path = FernConfig::file_path();
+            if let Err(err) = config.set_and_save(&path, key, value) {
+                return Some(Err(err));
+            }
+            let live = crate::settings::find(key).is_some_and(|s| s.live);
+            match key.as_str() {
+                "conversational_replies" => {
+                    model.set_conversational_replies(config.conversational_replies);
+                }
+                "emoji" => model.set_emoji_policy(config.emoji),
+                _ => {}
+            }
+            let shown = config.display_value(key);
+            let when = if live {
+                "applied now"
+            } else {
+                "restart fern to apply"
+            };
+            vec![format!("{key} = {shown} ({when})")]
+        }
+        SlashCommand::MemoryStale => {
+            let stale = memory.stale_entries(DEFAULT_STALE_DAYS);
+            if stale.is_empty() {
+                vec![format!(
+                    "no stale memories (older than {DEFAULT_STALE_DAYS}d)"
+                )]
+            } else {
+                stale
+                    .into_iter()
+                    .map(|(k, e)| format!("  {k}: {}", e.value))
+                    .collect()
+            }
+        }
+        SlashCommand::MemoryPrune => match memory.prune_stale(DEFAULT_STALE_DAYS) {
+            Ok(n) => vec![format!("pruned {n} expired/stale memories")],
+            Err(err) => return Some(Err(err)),
+        },
+        SlashCommand::Stats => {
+            let s = model.stats();
+            let mut lines = vec![format!(
+                "turns: {} | zero-LLM: {} ({:.1}%) | avg: {}ms",
+                s.total_turns,
+                s.zero_llm_turns,
+                s.zero_llm_pct(),
+                s.avg_turn_ms()
+            )];
+            if let Some(last) = &s.last_turn {
+                lines.push(format!(
+                    "last turn: {}ms (tools={}ms, llm={:?}ms, ttft={:?}ms, tools={:?}, tokens={:?})",
+                    last.total_ms,
+                    last.tool_ms,
+                    last.llm_total_ms,
+                    last.llm_ttft_ms,
+                    last.tools_invoked,
+                    last.usage.map(|u| u.total())
+                ));
+            }
+            lines
+        }
+        SlashCommand::Unknown(raw) => {
+            vec![format!("unknown or incomplete command: {raw} (try /help)")]
+        }
+        SlashCommand::Speak | SlashCommand::Listen | SlashCommand::Help | SlashCommand::Exit => {
+            return None;
+        }
+    };
+    Some(Ok(lines))
+}
+
 /// Runs the interactive Fern terminal REPL with streaming output, slash commands,
-/// persistent memory controls, optional voice input (`/listen`), and macOS TTS playback.
+/// persistent memory controls, optional voice input (`/listen`), and TTS playback.
+/// Used when stdin isn't a terminal, with `--plain`, or without the `tui` feature.
 pub async fn run_repl(
     model: &mut Model,
     memory: &MemoryStore,
+    config: &mut FernConfig,
     tts: &TtsEngine,
     stt: Option<&dyn SttProvider>,
     mut speak_enabled: bool,
@@ -90,74 +452,13 @@ pub async fn run_repl(
         }
 
         if let Some(cmd) = parse_slash_command(trimmed) {
+            if let Some(result) = apply_command(model, memory, config, &cmd) {
+                for line in result? {
+                    println!("{line}");
+                }
+                continue;
+            }
             match cmd {
-                SlashCommand::Reset => {
-                    model.clear_history();
-                    println!("conversation history cleared");
-                }
-                SlashCommand::Context => {
-                    let ambient = model.ambient_snapshot();
-                    if ambient.is_empty() {
-                        println!("no ambient context loaded");
-                    } else {
-                        for (k, v) in ambient {
-                            println!("  {k}: {v}");
-                        }
-                    }
-                    println!("  history messages: {}", model.history().len());
-                }
-                SlashCommand::Tools => {
-                    let names = model.tool_names();
-                    if names.is_empty() {
-                        println!("no tools registered");
-                    } else {
-                        println!("registered tools: {}", names.join(", "));
-                    }
-                }
-                SlashCommand::Remember { key, value } => {
-                    memory.set_with_options(&key, &value, MemoryTier::Core, None)?;
-                    model.add_ambient(Ambient::new(&key, &value));
-                    println!("remembered (core) {key}: {value}");
-                }
-                SlashCommand::Forget { key } => {
-                    memory.remove(&key)?;
-                    model.remove_ambient(&key);
-                    println!("forgot {key}");
-                }
-                SlashCommand::MemoryStale => {
-                    let stale = memory.stale_entries(DEFAULT_STALE_DAYS);
-                    if stale.is_empty() {
-                        println!("no stale memories (older than {DEFAULT_STALE_DAYS}d)");
-                    } else {
-                        for (k, e) in stale {
-                            println!("  {k}: {}", e.value);
-                        }
-                    }
-                }
-                SlashCommand::MemoryPrune => {
-                    let n = memory.prune_stale(DEFAULT_STALE_DAYS)?;
-                    println!("pruned {n} expired/stale memories");
-                }
-                SlashCommand::Stats => {
-                    let s = model.stats();
-                    println!(
-                        "turns: {} | zero-LLM: {} ({:.1}%) | avg: {}ms",
-                        s.total_turns,
-                        s.zero_llm_turns,
-                        s.zero_llm_pct(),
-                        s.avg_turn_ms()
-                    );
-                    if let Some(last) = &s.last_turn {
-                        println!(
-                            "last turn: {}ms (tools={}ms, llm={:?}ms, ttft={:?}ms, tools={:?})",
-                            last.total_ms,
-                            last.tool_ms,
-                            last.llm_total_ms,
-                            last.llm_ttft_ms,
-                            last.tools_invoked
-                        );
-                    }
-                }
                 SlashCommand::Speak => {
                     speak_enabled = !speak_enabled;
                     if !speak_enabled {
@@ -210,25 +511,15 @@ pub async fn run_repl(
                 }
                 SlashCommand::Help => {
                     println!("commands:");
-                    println!("  /reset                  clear conversation history");
-                    println!("  /context                show ambient facts & history size");
-                    println!("  /tools                  list registered tools");
-                    println!("  /remember <key> <fact>  persist a core ambient fact");
-                    println!("  /forget <key>           delete a persisted fact");
-                    println!("  /memory stale           list stale non-core memories");
-                    println!("  /memory prune           delete expired & stale memories");
-                    println!("  /stats                  show latency & zero-LLM telemetry");
-                    println!("  /speak                  toggle macOS speech synthesis");
-                    println!("  /listen                 record & transcribe a voice prompt");
-                    println!("  /exit                   quit fern");
+                    for line in help_lines() {
+                        println!("  {line}");
+                    }
                 }
                 SlashCommand::Exit => {
                     tts.stop();
                     break;
                 }
-                SlashCommand::Unknown(raw) => {
-                    println!("unknown or incomplete command: {raw} (try /help)");
-                }
+                _ => {}
             }
             continue;
         }
