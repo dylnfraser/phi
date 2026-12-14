@@ -24,6 +24,8 @@ something required is missing, reply with one short question instead of calling.
 const UNDO_DEPTH: usize = 20;
 /// Tools offered to the LLM per tool-calling request.
 const LLM_TOOL_COUNT: usize = 4;
+/// Conversation messages sent with a tool-picking request (3 exchanges).
+const TOOL_HISTORY: usize = 6;
 /// Tools offered to Needle for a self-contained request to do something.
 const NEEDLE_ACTION_TOOLS: usize = 3;
 
@@ -172,6 +174,8 @@ pub struct Model {
     tool_log: Option<std::path::PathBuf>,
     /// Who picks tools for requests to do something.
     action_router: ActionRouter,
+    /// Optional separate (small, fast) server for picking tools.
+    tool_backend: Option<Arc<dyn LlmBackend>>,
     /// Which router produced this turn's calls (for the tool log).
     router: std::sync::Mutex<&'static str>,
 }
@@ -225,6 +229,7 @@ impl Model {
             last_item: None,
             tool_log: None,
             action_router: ActionRouter::Auto,
+            tool_backend: None,
             router: std::sync::Mutex::new(""),
         }
     }
@@ -277,6 +282,14 @@ impl Model {
     /// Chooses who picks tools for requests to do something (see [`ActionRouter`]).
     pub fn with_action_router(mut self, router: ActionRouter) -> Self {
         self.action_router = router;
+        self
+    }
+
+    /// Picks tools with a separate (typically smaller, faster) server, while
+    /// the main backend writes replies. Meanwhile the main server pre-reads
+    /// the conversation, so the reply starts sooner.
+    pub fn with_tool_backend(mut self, backend: Option<Arc<dyn LlmBackend>>) -> Self {
+        self.tool_backend = backend;
         self
     }
 
@@ -521,8 +534,20 @@ impl Model {
             && self.action_router != ActionRouter::Needle
             && (self.wants_action(req) || self.needle.has_relevant_tools(req))
         {
-            let (calls, context) =
-                tokio::join!(self.pick_action_calls(req), self.collect_dynamic(req));
+            // With a separate tool server, the main server reads the
+            // conversation at the same time, so the reply starts sooner.
+            let system_prompt = self.build_system_prompt();
+            let prefill_messages = self.assemble_messages(&system_prompt, Cow::Borrowed(req));
+            let prefill = async {
+                if self.tool_backend.is_some() {
+                    let _ = self.backend.prefill(&prefill_messages).await;
+                }
+            };
+            let (calls, context, ()) = tokio::join!(
+                self.pick_action_calls(req),
+                self.collect_dynamic(req),
+                prefill
+            );
             if let Some(calls) = calls? {
                 return Ok((self.run_in_order(calls).await?, Some(context)));
             }
@@ -609,8 +634,11 @@ impl Model {
         let tools = serde_json::Value::Array(specs);
         // A short, focused prompt: the chatty persona makes small models reply
         // in text instead of calling the tool.
-        let messages = self.assemble_messages(TOOL_ROUTER_PROMPT, Cow::Borrowed(req));
-        let calls = match self.backend.complete_with_tools(&messages, &tools).await {
+        // The last few turns are enough to pick a tool and resolve references,
+        // and keep the request small for a small, fast tool model.
+        let messages = self.assemble_recent(TOOL_ROUTER_PROMPT, Cow::Borrowed(req), TOOL_HISTORY);
+        let picker = self.tool_backend.as_ref().unwrap_or(&self.backend);
+        let calls = match picker.complete_with_tools(&messages, &tools).await {
             Ok(Some(turn)) => turn.calls,
             _ => return Ok(None),
         };
@@ -1159,13 +1187,26 @@ impl Model {
         system_prompt: &'a str,
         user_payload: Cow<'a, str>,
     ) -> Vec<MessageRef<'a>> {
-        let mut messages = Vec::with_capacity(self.history.len() + 2);
+        self.assemble_recent(system_prompt, user_payload, usize::MAX)
+    }
+
+    /// Like `assemble_messages`, keeping only the last `max_history` messages
+    /// (whole user/assistant pairs).
+    fn assemble_recent<'a>(
+        &'a self,
+        system_prompt: &'a str,
+        user_payload: Cow<'a, str>,
+        max_history: usize,
+    ) -> Vec<MessageRef<'a>> {
+        let keep = max_history.min(self.history.len()) & !1;
+        let recent = &self.history[self.history.len() - keep..];
+        let mut messages = Vec::with_capacity(recent.len() + 2);
         messages.push(MessageRef {
             role: Role::System,
             content: Cow::Borrowed(system_prompt),
         });
 
-        for msg in &self.history {
+        for msg in recent {
             messages.push(MessageRef {
                 role: msg.role,
                 content: Cow::Borrowed(&msg.content),

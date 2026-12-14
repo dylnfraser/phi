@@ -564,6 +564,9 @@ impl Needle {
                 ids.push(id.clone());
             }
         }
+        // A stable order: the same tools give the same prompt prefix, so the
+        // server can reuse its cache instead of reprocessing the conversation.
+        ids.sort();
         ids.iter()
             .filter_map(|id| self.tools.get(id))
             .map(|tool| {
