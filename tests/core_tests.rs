@@ -3696,3 +3696,174 @@ async fn add_it_back_restores_a_deleted_event() {
     assert!(!is_undo_request("keep it"));
     assert!(!is_undo_request("add it to my calendar"));
 }
+
+#[test]
+fn days_keep_times_and_unsaid_days_are_dropped() {
+    use fern::tools::productivity::{drop_unsaid_day, has_clock_time, resolve_time_near, upcoming};
+    // A model's "tomorrow" the user never said is dropped (only when a time remains).
+    assert_eq!(
+        drop_unsaid_day(
+            "tomorrow at 6:30pm",
+            "add piano practice at 6:30 pm to work"
+        ),
+        "6:30pm"
+    );
+    assert_eq!(
+        drop_unsaid_day("tomorrow at 6pm", "piano tmr at 6 pm"),
+        "tomorrow at 6pm"
+    );
+    assert_eq!(
+        drop_unsaid_day("friday at 2pm", "dentist on fri at 2"),
+        "friday at 2pm"
+    );
+    assert_eq!(
+        drop_unsaid_day("tomorrow", "move it"),
+        "tomorrow",
+        "never empties a date"
+    );
+
+    assert!(has_clock_time("friday at 7pm"));
+    assert!(has_clock_time("6:30"));
+    assert!(!has_clock_time("friday"));
+    assert!(!has_clock_time("dec 20"));
+
+    // A new day keeps the event's time of day.
+    let event = chrono::Local::now()
+        .date_naive()
+        .and_hms_opt(18, 30, 0)
+        .unwrap()
+        + chrono::Duration::days(1);
+    let moved = resolve_time_near("today", event).unwrap();
+    assert_eq!(moved.date(), chrono::Local::now().date_naive());
+    assert_eq!(moved.time(), event.time());
+
+    // A time with no day is the next one coming up.
+    let past = chrono::Local::now().naive_local() - chrono::Duration::hours(1);
+    assert_eq!(upcoming(past, "6:30pm"), past + chrono::Duration::days(1));
+    assert_eq!(
+        upcoming(past, "today at 6:30pm"),
+        past,
+        "a said day is kept"
+    );
+
+    let now = chrono_now();
+    assert_eq!(
+        parse_datetime_from("tmr at 6pm", now).unwrap().to_string(),
+        "2026-12-14 18:00:00"
+    );
+}
+
+#[tokio::test]
+async fn it_understands_days_times_and_wrapped_moves() {
+    let backend = Arc::new(MockBackend::new("ok"));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    );
+    let calendar = Arc::new(ItemCalendar::new());
+    model.register_tool_arc(Arc::clone(&calendar) as Arc<dyn Tool>);
+    model
+        .prompt("add piano practice at 6 pm tomorrow to my work calendar")
+        .await
+        .unwrap();
+    for (said, want) in [
+        (
+            "add it to today",
+            json!({ "action": "move", "id": "e1", "new_start": "today" }),
+        ),
+        (
+            "6:30, move it",
+            json!({ "action": "move", "id": "e1", "new_start": "6:30" }),
+        ),
+        (
+            "friday instead",
+            json!({ "action": "move", "id": "e1", "new_start": "friday" }),
+        ),
+        (
+            "at 7pm",
+            json!({ "action": "move", "id": "e1", "new_start": "7pm" }),
+        ),
+        (
+            "put it on tuesday",
+            json!({ "action": "move", "id": "e1", "new_start": "tuesday" }),
+        ),
+    ] {
+        model.prompt(said).await.unwrap();
+        let last = calendar.calls.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last["action"], want["action"], "{said}");
+        assert_eq!(last["id"], want["id"], "{said}");
+        assert_eq!(last["new_start"], want["new_start"], "{said}");
+    }
+    // Ordinary chat in between doesn't get read as a time.
+    let before = calendar.calls.lock().unwrap().len();
+    model.prompt("thanks, that's great").await.unwrap();
+    assert_eq!(calendar.calls.lock().unwrap().len(), before);
+
+    // "from tomorrow to today": "from tomorrow" isn't part of the title.
+    let route = match try_fast_route("move the piano practice from tomorrow to today") {
+        Some(FastRoute::ToolCalls(c)) => c[0].arguments.clone(),
+        _ => panic!("no route"),
+    };
+    assert_eq!(route["title"], "piano practice");
+    assert_eq!(route["new_start"], "today");
+}
+
+#[tokio::test]
+async fn schedule_questions_always_look_at_the_calendar() {
+    use fern::tools::fast_router::{expand_shorthand, schedule_lookup};
+    assert_eq!(
+        expand_shorthand("what do i have tn?"),
+        "what do i have tonight?"
+    );
+    assert_eq!(
+        expand_shorthand("mtg w/ sam tmr"),
+        "meeting with sam tomorrow"
+    );
+    assert_eq!(expand_shorthand("turn it up"), "turn it up");
+    let route = |q: &str| match try_fast_route(q) {
+        Some(FastRoute::ToolCalls(c)) => Some((c[0].name.clone(), c[0].arguments.clone())),
+        _ => None,
+    };
+    assert_eq!(
+        route("what do i have tn").unwrap().1,
+        json!({ "action": "today" })
+    );
+    assert_eq!(
+        route("anything tmr?").unwrap().1,
+        json!({ "action": "tomorrow" })
+    );
+    assert_eq!(
+        schedule_lookup("so is there anything on my calendar for friday or am i free")
+            .unwrap()
+            .arguments,
+        json!({ "action": "day", "date": "friday" })
+    );
+    assert!(schedule_lookup("add dentist to my calendar friday").is_none());
+    assert!(schedule_lookup("whats a potato").is_none());
+
+    // A schedule question the routes don't recognize still reads the calendar.
+    let backend = Arc::new(MockBackend::new("you have pilates at 9:30."));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    )
+    .with_llm_tool_calls(false)
+    .with_conversational_replies(true);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    model.register_tool(recording_calendar(Arc::clone(&seen)));
+    model
+        .prompt("hmm so like, what's my schedule looking like tomorrow afternoon")
+        .await
+        .unwrap();
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["action"], "tomorrow");
+    // And the LLM is told not to state calendar facts without a result.
+    let system = &backend.captured_calls()[0][0].content;
+    assert!(
+        system.contains("never state facts about the user's calendar"),
+        "{system}"
+    );
+}

@@ -195,14 +195,36 @@ impl StandInCalendar {
                     Self::describe(&self.events.lock().unwrap()[i])
                 ))
             }
-            "today" | "tomorrow" | "day" | "upcoming" => Ok(self
-                .events
-                .lock()
-                .unwrap()
-                .iter()
-                .map(Self::describe)
-                .collect::<Vec<_>>()
-                .join("; ")),
+            "today" | "tomorrow" | "day" | "upcoming" => {
+                // Only the requested days, like the real tool.
+                let today = Local::now().date_naive();
+                let (from, days) = match action {
+                    "today" => (today, 1),
+                    "tomorrow" => (today + Duration::days(1), 1),
+                    "day" => {
+                        let raw = args["date"]
+                            .as_str()
+                            .or(args["start"].as_str())
+                            .unwrap_or("");
+                        (parse_datetime_input(raw)?.date(), 1)
+                    }
+                    _ => (today, args["days"].as_i64().unwrap_or(7)),
+                };
+                let to = from + Duration::days(days);
+                let listed: Vec<String> = self
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e.start.date() >= from && e.start.date() < to)
+                    .map(Self::describe)
+                    .collect();
+                Ok(if listed.is_empty() {
+                    "no calendar events".to_owned()
+                } else {
+                    format!("events: {}", listed.join("; "))
+                })
+            }
             other => Err(format!("unknown calendar action '{other}'")),
         }
     }
@@ -263,6 +285,8 @@ struct Session {
     model: Model,
     calendar: Arc<StandInCalendar>,
     system: Arc<StandInSystem>,
+    /// Fern's latest reply, for checks on what it said.
+    reply: Mutex<String>,
 }
 
 fn session() -> Session {
@@ -286,6 +310,7 @@ fn session() -> Session {
         model,
         calendar,
         system,
+        reply: Mutex::new(String::new()),
     }
 }
 
@@ -322,6 +347,62 @@ fn event_is(
     })
 }
 
+/// The only event is `title` on `calendar`, on `day` from `start` to `end`.
+fn event_on(
+    title: &'static str,
+    calendar: &'static str,
+    day: fn() -> chrono::NaiveDate,
+    start: (u32, u32),
+    end: (u32, u32),
+) -> Check {
+    Box::new(move |s| {
+        let events = s.calendar.events.lock().unwrap();
+        let d = day();
+        let want = (
+            d.and_hms_opt(start.0, start.1, 0).unwrap(),
+            d.and_hms_opt(end.0, end.1, 0).unwrap(),
+        );
+        match events.as_slice() {
+            [e] if e.title.eq_ignore_ascii_case(title)
+                && e.calendar.eq_ignore_ascii_case(calendar)
+                && (e.start, e.end) == want =>
+            {
+                Ok(())
+            }
+            other => Err(format!(
+                "want '{title}' on {calendar} {} - {}, have {other:?}",
+                want.0, want.1
+            )),
+        }
+    })
+}
+
+fn today() -> chrono::NaiveDate {
+    Local::now().date_naive()
+}
+
+fn tomorrow() -> chrono::NaiveDate {
+    today() + Duration::days(1)
+}
+
+/// The day "6:30 pm" with no day means: today if it's still ahead, else tomorrow.
+fn next_630pm_day() -> chrono::NaiveDate {
+    if Local::now().naive_local() <= today().and_hms_opt(18, 30, 0).unwrap() {
+        today()
+    } else {
+        tomorrow()
+    }
+}
+
+fn next_friday() -> chrono::NaiveDate {
+    use chrono::Datelike;
+    let mut d = today() + Duration::days(1);
+    while d.weekday() != chrono::Weekday::Fri {
+        d += Duration::days(1);
+    }
+    d
+}
+
 fn no_events() -> Check {
     Box::new(|s| {
         let events = s.calendar.events.lock().unwrap();
@@ -347,6 +428,39 @@ fn volume_is(level: u8, muted: bool) -> Check {
     })
 }
 
+/// The reply mentions all of `has` and none of `not` (ignoring case).
+fn reply_says(has: &'static [&'static str], not: &'static [&'static str]) -> Check {
+    Box::new(move |s| {
+        let reply = s.reply.lock().unwrap().to_lowercase();
+        let missing: Vec<&str> = has.iter().copied().filter(|w| !reply.contains(w)).collect();
+        let invented: Vec<&str> = not.iter().copied().filter(|w| reply.contains(w)).collect();
+        if missing.is_empty() && invented.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("missing {missing:?}, made up {invented:?}"))
+        }
+    })
+}
+
+/// Puts two known events on the stand-in calendar: dinner tonight, pilates tomorrow.
+fn seed_events(s: &Session) {
+    let mut events = s.calendar.events.lock().unwrap();
+    let today = Local::now().date_naive();
+    for (id, title, day, h, m) in [
+        ("seed1", "Dinner with Sam", today, 19, 0),
+        ("seed2", "Pilates", today + Duration::days(1), 9, 30),
+    ] {
+        let start = day.and_hms_opt(h, m, 0).unwrap();
+        events.push(Event {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            start,
+            end: start + Duration::hours(1),
+            calendar: "Home".to_owned(),
+        });
+    }
+}
+
 fn any() -> Check {
     Box::new(|_| Ok(()))
 }
@@ -355,6 +469,25 @@ fn any() -> Check {
 #[ignore = "needs the LLM server and Needle weights"]
 async fn real_sessions_end_in_the_right_state() {
     let conversations: Vec<(&str, Vec<(&str, Check)>)> = vec![
+        (
+            "schedule questions don't invent events",
+            vec![
+                ("hi", any()),
+                ("whats a potato", any()),
+                (
+                    "what do i have tn",
+                    reply_says(&["dinner"], &["meeting", "pilates"]),
+                ),
+                (
+                    "what about tmr",
+                    reply_says(&["pilates"], &["meeting", "dinner"]),
+                ),
+                (
+                    "whats on my calendar this week",
+                    reply_says(&["dinner", "pilates"], &["meeting"]),
+                ),
+            ],
+        ),
         (
             "ranges and add it back",
             vec![
@@ -421,6 +554,40 @@ async fn real_sessions_end_in_the_right_state() {
             ],
         ),
         (
+            "days without times, and times without days",
+            vec![
+                ("whats on my calendar", any()),
+                (
+                    "add piano practice at 6:30 pm to work",
+                    event_on("piano practice", "work", next_630pm_day, (18, 30), (19, 30)),
+                ),
+                (
+                    "add it to today",
+                    event_on("piano practice", "work", today, (18, 30), (19, 30)),
+                ),
+                (
+                    "move it to tomorrow",
+                    event_on("piano practice", "work", tomorrow, (18, 30), (19, 30)),
+                ),
+                (
+                    "7, move it",
+                    event_on("piano practice", "work", tomorrow, (19, 0), (20, 0)),
+                ),
+                (
+                    "move the piano practice from tomorrow to today",
+                    event_on("piano practice", "work", today, (19, 0), (20, 0)),
+                ),
+                (
+                    "friday instead",
+                    event_on("piano practice", "work", next_friday, (19, 0), (20, 0)),
+                ),
+                (
+                    "at 6:30",
+                    event_on("piano practice", "work", next_friday, (18, 30), (19, 30)),
+                ),
+            ],
+        ),
+        (
             "volume and change it back",
             vec![
                 ("set my volume to 0", volume_is(0, true)),
@@ -434,6 +601,9 @@ async fn real_sessions_end_in_the_right_state() {
     for (name, steps) in conversations {
         println!("\n## {name}");
         let mut s = session();
+        if name.starts_with("schedule questions") {
+            seed_events(&s);
+        }
         for (said, check) in steps {
             turns += 1;
             let started = std::time::Instant::now();
@@ -442,6 +612,7 @@ async fn real_sessions_end_in_the_right_state() {
                 .prompt(said)
                 .await
                 .unwrap_or_else(|e| format!("ERROR {e}"));
+            *s.reply.lock().unwrap() = reply.clone();
             let verdict = check(&s);
             println!(
                 "{} {:>5}ms  you: {said}\n         fern: {reply}",
