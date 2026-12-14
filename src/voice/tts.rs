@@ -1,4 +1,10 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use tokio::{process::Child, sync::mpsc};
 
@@ -15,6 +21,10 @@ pub struct TtsEngine {
     rate_wpm: Option<u32>,
     active: Arc<Mutex<Option<Child>>>,
     queue_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    /// Sentences queued or playing (for [`TtsEngine::wait_idle`]).
+    pending: Arc<AtomicUsize>,
+    /// Bumped by [`TtsEngine::stop`] so workers skip sentences queued before it.
+    generation: Arc<AtomicU64>,
 }
 
 impl TtsEngine {
@@ -24,6 +34,8 @@ impl TtsEngine {
             rate_wpm: None,
             active: Arc::new(Mutex::new(None)),
             queue_tx: Mutex::new(None),
+            pending: Arc::new(AtomicUsize::new(0)),
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -55,6 +67,7 @@ impl TtsEngine {
         }
 
         let mut guard = self.queue_tx.lock().unwrap_or_else(|p| p.into_inner());
+        self.pending.fetch_add(1, Ordering::SeqCst);
         if let Some(tx) = guard.as_ref()
             && tx.send(cleaned.clone()).is_ok()
         {
@@ -66,15 +79,21 @@ impl TtsEngine {
         let voice = self.voice.clone();
         let rate_wpm = self.rate_wpm;
         let active = Arc::clone(&self.active);
+        let pending = Arc::clone(&self.pending);
+        let generation = Arc::clone(&self.generation);
+        let my_generation = generation.load(Ordering::SeqCst);
 
         tokio::spawn(async move {
             while let Some(sentence) = rx.recv().await {
-                if let Ok(mut child) = spawn_say(voice.as_deref(), rate_wpm, &sentence) {
+                if generation.load(Ordering::SeqCst) == my_generation
+                    && let Ok(mut child) = spawn_say(voice.as_deref(), rate_wpm, &sentence)
+                {
                     let _ = child.wait().await;
                     let _ = active.lock().map(|mut g| {
                         let _ = g.take();
                     });
                 }
+                pending.fetch_sub(1, Ordering::SeqCst);
             }
         });
 
@@ -82,8 +101,17 @@ impl TtsEngine {
         *guard = Some(tx);
     }
 
+    /// Waits until every queued sentence has finished playing (call before exiting
+    /// so short-lived modes like `fern --listen` don't cut speech off).
+    pub async fn wait_idle(&self) {
+        while self.pending.load(Ordering::SeqCst) > 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// Stops any in-progress speech and clears pending queued sentences immediately.
     pub fn stop(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         *self.queue_tx.lock().unwrap_or_else(|p| p.into_inner()) = None;
         if let Some(mut child) = self.active.lock().unwrap_or_else(|p| p.into_inner()).take() {
             let _ = child.start_kill();

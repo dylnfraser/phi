@@ -4,11 +4,10 @@ use std::{
     sync::Arc,
 };
 
-use chrono::Local;
 use fern::{
-    Dynamic, FernConfig, FernError, MemoryStore, Model, Needle, OpenAiCompatBackend,
-    SentenceChunker, SttProvider, TtsEngine, WakeWordDetector, WhisperCliStt, WhisperServerStt,
-    build_tools, doctor_report, probe_endpoint, run_http_server, run_repl, start_trigger,
+    FernConfig, FernError, MemoryStore, Model, Needle, OpenAiCompatBackend, SentenceChunker,
+    SttProvider, TtsEngine, WakeWordDetector, WhisperCliStt, WhisperServerStt, build_tools,
+    doctor_report, probe_endpoint, run_http_server, run_repl, start_trigger,
 };
 
 // Usage descriptions macOS requires before prompting for Calendar/Reminders access.
@@ -38,19 +37,14 @@ async fn main() -> Result<(), FernError> {
         .with_max_history_tokens(config.max_history_tokens)
         .with_memory_store(memory.clone());
 
-    // Dynamic system context (all TTL-cached where appropriate).
-    model.add_dynamic(Dynamic::new("time", || {
-        Local::now().format("%Y-%m-%d][%H:%M:%S").to_string()
-    }));
-    #[cfg(fern_macos)]
-    {
-        use fern::apple::context as macos;
-        model.add_dynamic(macos::battery_provider());
-        model.add_dynamic(macos::network_provider());
-        if config.clipboard_context {
-            let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
-            model.add_dynamic(macos::clipboard_provider(flag));
-        }
+    // Live context providers (TTL-cached; see `fern::context::system`).
+    let (providers, unknown) =
+        fern::context::system::build_providers(&config.effective_context_providers());
+    for name in unknown {
+        eprintln!("fern: skipping unknown context provider '{name}'");
+    }
+    for provider in providers {
+        model.add_dynamic(provider);
     }
 
     // Register the configured toolsets (see `fern::toolsets`).
@@ -80,6 +74,35 @@ async fn main() -> Result<(), FernError> {
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(9932);
         return run_http_server(&mut model, port).await;
+    }
+
+    // One voice turn, then exit: bind `fern --listen` to a desktop shortcut where
+    // global hotkeys aren't available (e.g. Wayland).
+    if args.first().map(String::as_str) == Some("--listen") {
+        let raw = stt.listen_once().await?;
+        let query = WakeWordDetector::default_fern()
+            .strip_wake_word(&raw)
+            .unwrap_or(raw);
+        if query.trim().is_empty() {
+            return Ok(());
+        }
+        println!("\x1b[90mheard:\x1b[0m {query}");
+        let mut chunker = SentenceChunker::new();
+        model
+            .prompt_stream(&query, |delta| {
+                print!("{delta}");
+                let _ = io::stdout().flush();
+                for sentence in chunker.push(delta) {
+                    tts.enqueue(&sentence);
+                }
+            })
+            .await?;
+        println!();
+        if let Some(tail) = chunker.finish() {
+            tts.enqueue(&tail);
+        }
+        tts.wait_idle().await;
+        return Ok(());
     }
 
     // Voice daemon: global hotkey on macOS/Linux (X11)/Windows, or Enter as a fallback.
@@ -138,10 +161,11 @@ async fn main() -> Result<(), FernError> {
             })
             .await?;
         println!();
-        if config.tts_enabled
-            && let Some(tail) = chunker.finish()
-        {
-            tts.enqueue(&tail);
+        if config.tts_enabled {
+            if let Some(tail) = chunker.finish() {
+                tts.enqueue(&tail);
+            }
+            tts.wait_idle().await;
         }
         return Ok(());
     }

@@ -1008,8 +1008,15 @@ async fn enter_trigger_selected_explicitly() {
 fn example_config_parses_to_documented_defaults() {
     let cfg = FernConfig::from_toml_str(include_str!("../fern.example.toml"));
     let defaults = FernConfig::default();
-    assert_eq!(cfg.toolsets, vec!["core", "web", "dev", "system", "apple"]);
+    assert_eq!(
+        cfg.toolsets,
+        vec!["core", "web", "dev", "system", "apple", "caldav"]
+    );
     assert!(cfg.disabled_tools.is_empty());
+    assert_eq!(cfg.loading_wait_secs, defaults.loading_wait_secs);
+    assert_eq!(cfg.search_backend, defaults.search_backend);
+    assert_eq!(cfg.context_providers, defaults.context_providers);
+    assert!(cfg.caldav_config().is_none());
     assert_eq!(cfg.endpoint, defaults.endpoint);
     assert_eq!(cfg.model, defaults.model);
     assert_eq!(cfg.max_tokens, defaults.max_tokens);
@@ -1038,4 +1045,386 @@ fn weather_fast_routes_extract_location() {
         Some("New York")
     );
     assert_eq!(location("weatherproof jackets"), None);
+}
+
+/// Serves canned HTTP responses in order, one per connection.
+async fn serve_canned(responses: Vec<(u16, &'static str)>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for (status, body) in responses {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16 * 1024];
+            let _ = sock.read(&mut buf).await;
+            let reason = if status == 200 {
+                "OK"
+            } else {
+                "Service Unavailable"
+            };
+            let resp = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    format!("http://127.0.0.1:{}/v1/chat/completions", addr.port())
+}
+
+#[tokio::test]
+async fn backend_waits_while_model_loads() {
+    use fern::{MessageRef, OpenAiCompatBackend, Role};
+    use std::borrow::Cow;
+
+    let loading = r#"{"error":{"message":"Loading model","code":503}}"#;
+    let ok = r#"{"choices":[{"message":{"role":"assistant","content":"hey"}}]}"#;
+    let endpoint = serve_canned(vec![(503, loading), (503, loading), (200, ok)]).await;
+    let backend = OpenAiCompatBackend::new(
+        BackendConfig::local("m")
+            .with_endpoint(&endpoint)
+            .with_loading_wait(Duration::from_secs(10)),
+    )
+    .unwrap();
+    let msgs = [MessageRef {
+        role: Role::User,
+        content: Cow::Borrowed("hi"),
+    }];
+    assert_eq!(backend.complete(&msgs).await.unwrap(), "hey");
+
+    // With waiting disabled, the 503 surfaces immediately.
+    let endpoint = serve_canned(vec![(503, loading)]).await;
+    let backend = OpenAiCompatBackend::new(
+        BackendConfig::local("m")
+            .with_endpoint(&endpoint)
+            .with_loading_wait(Duration::ZERO),
+    )
+    .unwrap();
+    assert!(matches!(
+        backend.complete(&msgs).await,
+        Err(FernError::ApiStatus { status: 503, .. })
+    ));
+}
+
+#[test]
+fn ddg_html_parser_skips_ads_and_decodes_links() {
+    use fern::tools::web::{
+        SearchBackend, decode_html_entities, format_search_results, parse_ddg_html,
+    };
+
+    let html = r##"
+      <div class="result results_links result--ad"><a class="result__a" href="https://duckduckgo.com/y.js?ad_provider=x">Buy Stuff</a>
+        <a class="result__snippet" href="#">An ad</a></div>
+      <div class="result"><a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fthis-week-in-rust.org%2F&amp;rut=abc">This Week in <b>Rust</b></a>
+        <a class="result__snippet" href="x">Get the latest <b>news</b> &amp; updates &#x27;weekly&#x27;</a></div>
+      <div class="result"><a class="result__a" href="https://blog.rust-lang.org/">Rust Blog</a></div>
+    "##;
+    let results = parse_ddg_html(html, 5);
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].title, "This Week in Rust");
+    assert_eq!(results[0].url, "https://this-week-in-rust.org/");
+    assert_eq!(results[0].snippet, "Get the latest news & updates 'weekly'");
+    assert_eq!(results[1].url, "https://blog.rust-lang.org/");
+    assert_eq!(results[1].snippet, "");
+    assert_eq!(parse_ddg_html(html, 1).len(), 1);
+
+    assert_eq!(
+        decode_html_entities("a &lt;b&gt; &#39;c&#39; &bogus; &"),
+        "a <b> 'c' &bogus; &"
+    );
+    let text = format_search_results("rust", Some("Rust: a language"), &results);
+    assert!(text.starts_with("instant answer: Rust: a language\n1. This Week in Rust"));
+    assert_eq!(
+        format_search_results("zzz", None, &[]),
+        "no web results found for 'zzz'"
+    );
+
+    assert_eq!(
+        SearchBackend::parse("ddg", None),
+        Some(SearchBackend::DuckDuckGo)
+    );
+    assert_eq!(
+        SearchBackend::parse("searxng", Some("http://localhost:8888/")),
+        Some(SearchBackend::SearXng {
+            base_url: "http://localhost:8888".to_owned()
+        })
+    );
+    assert_eq!(SearchBackend::parse("searxng", None), None);
+    let cfg = FernConfig::from_toml_str("search_backend = \"searxng\"");
+    assert_eq!(cfg.search_backend(), SearchBackend::DuckDuckGo);
+}
+
+#[test]
+fn v2_intent_gate_blocks_unrelated_side_effects() {
+    use fern::tools::needle::v2_intent_plausible;
+
+    assert!(!v2_intent_plausible(
+        "reminders",
+        "who won the world series"
+    ));
+    assert!(!v2_intent_plausible(
+        "file_search",
+        "look up the population of canada"
+    ));
+    assert!(v2_intent_plausible("reminders", "remind me to call mom"));
+    assert!(v2_intent_plausible("calendar", "what meetings do I have"));
+    assert!(v2_intent_plausible("weather", "will it rain tomorrow"));
+    assert!(v2_intent_plausible(
+        "web_search",
+        "who won the world series"
+    ));
+    assert!(v2_intent_plausible("my_custom_tool", "anything"));
+}
+
+#[test]
+fn lookup_and_relative_volume_fast_routes() {
+    let route = |q: &str| match try_fast_route(q) {
+        Some(FastRoute::ToolCalls(c)) => Some((c[0].name.clone(), c[0].arguments.clone())),
+        _ => None,
+    };
+    assert_eq!(
+        route("search the web for Rust news"),
+        Some(("web_search".to_owned(), json!({ "query": "Rust news" })))
+    );
+    assert_eq!(
+        route("google best pizza in NYC"),
+        Some((
+            "web_search".to_owned(),
+            json!({ "query": "best pizza in NYC" })
+        ))
+    );
+    assert_eq!(
+        route("look up Ada Lovelace on Wikipedia"),
+        Some(("wikipedia".to_owned(), json!({ "topic": "Ada Lovelace" })))
+    );
+    assert_eq!(
+        route("what's in the news today?"),
+        Some((
+            "web_search".to_owned(),
+            json!({ "query": "top news today" })
+        ))
+    );
+    assert_eq!(
+        route("turn it up"),
+        Some(("volume".to_owned(), json!({ "action": "up" })))
+    );
+    assert_eq!(
+        route("quieter"),
+        Some(("volume".to_owned(), json!({ "action": "down" })))
+    );
+    // "find file" still goes to file search, not web search.
+    assert_eq!(
+        route("find file lease.pdf").map(|r| r.0).as_deref(),
+        Some("file_search")
+    );
+}
+
+#[test]
+fn caldav_toolset_loads_when_configured_and_overrides_apple() {
+    let tmp = std::env::temp_dir().join("fern_caldav_toolset_mem.json");
+    let memory = MemoryStore::load(&tmp).unwrap();
+
+    let unconfigured = FernConfig::from_toml_str("toolsets = [\"caldav\"]");
+    let (tools, skipped) = fern::build_tools(&unconfigured, &memory, ".".into());
+    assert!(tools.is_empty() && skipped.is_empty());
+
+    let cfg = FernConfig::from_toml_str(
+        r#"
+        toolsets = ["apple", "caldav"]
+        caldav_calendar_url = "https://dav.example.com/cal/personal/"
+        caldav_username = "me"
+        "#,
+    );
+    let (tools, _) = fern::build_tools(&cfg, &memory, ".".into());
+    let calendars: Vec<_> = tools.iter().filter(|t| t.id() == "calendar").collect();
+    assert_eq!(
+        calendars.len(),
+        1,
+        "duplicate tool ids must be deduplicated"
+    );
+    assert!(
+        calendars[0]
+            .schema()
+            .description()
+            .to_lowercase()
+            .contains("calendar")
+            && !calendars[0]
+                .schema()
+                .description()
+                .contains("Apple Calendar")
+    );
+    // No tasks URL: the Apple reminders tool (macOS) is kept, no CalDAV one added.
+    assert_eq!(
+        tools.iter().filter(|t| t.id() == "reminders").count(),
+        usize::from(cfg!(fern_macos))
+    );
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn context_provider_parsers_and_selection() {
+    use fern::context::system::{
+        build_providers, linux_battery, parse_netsh_ssid, parse_nmcli_ssid, parse_windows_battery,
+    };
+
+    assert_eq!(
+        parse_nmcli_ssid("no:Other\nyes:Home\\:5G\n"),
+        Some("Home:5G".to_owned())
+    );
+    assert_eq!(parse_nmcli_ssid("no:Other\n"), None);
+    let netsh = "    Name                   : Wi-Fi\n    SSID                   : CoffeeShop\n    BSSID                  : aa:bb:cc:dd:ee:ff\n";
+    assert_eq!(parse_netsh_ssid(netsh), Some("CoffeeShop".to_owned()));
+    assert_eq!(parse_windows_battery("84 1"), "84%, discharging");
+    assert_eq!(parse_windows_battery("100 2"), "100%, on ac power");
+    assert_eq!(parse_windows_battery(""), "no battery (ac power)");
+
+    let root = std::env::temp_dir().join(format!("fern_psu_{}", std::process::id()));
+    std::fs::create_dir_all(root.join("AC")).unwrap();
+    assert_eq!(linux_battery(&root), "no battery (ac power)");
+    std::fs::create_dir_all(root.join("BAT0")).unwrap();
+    std::fs::write(root.join("BAT0/capacity"), "73\n").unwrap();
+    std::fs::write(root.join("BAT0/status"), "Charging\n").unwrap();
+    assert_eq!(linux_battery(&root), "73%, charging");
+    std::fs::remove_dir_all(&root).unwrap();
+
+    let (providers, unknown) = build_providers(&["time".into(), "battery".into(), "bogus".into()]);
+    assert_eq!(providers.len(), 2);
+    assert_eq!(unknown, vec!["bogus".to_owned()]);
+
+    let cfg = FernConfig::from_toml_str("context_providers = [\"time\"]\nclipboard_context = true");
+    assert_eq!(cfg.effective_context_providers(), vec!["time", "clipboard"]);
+    assert_eq!(
+        FernConfig::default().effective_context_providers(),
+        vec!["time", "battery", "network"]
+    );
+}
+
+#[test]
+fn timer_routes_understand_number_words() {
+    let secs = |q: &str| match try_fast_route(q) {
+        Some(FastRoute::ToolCalls(c)) if c[0].name == "timer" => c[0].arguments["seconds"].as_u64(),
+        _ => None,
+    };
+    assert_eq!(secs("set a timer for ten minutes"), Some(600));
+    assert_eq!(secs("set a timer for twenty-five minutes"), Some(1500));
+    assert_eq!(secs("timer for an hour and 5 minutes"), Some(3900));
+    assert_eq!(secs("set a timer for half an hour"), Some(1800));
+    assert_eq!(secs("set a 10 minute timer"), Some(600));
+    assert_eq!(secs("start a five minute timer for tea"), Some(300));
+    assert_eq!(secs("set a timer for 90 seconds"), Some(90));
+    assert_eq!(secs("set a timer"), None);
+}
+
+#[test]
+fn v3_lexical_tool_ranking() {
+    use fern::tools::needle::rank_tools_lexical;
+    use std::sync::Arc;
+
+    let tmp = std::env::temp_dir().join("fern_rank_mem.json");
+    let memory = MemoryStore::load(&tmp).unwrap();
+    let (tools, _) = fern::build_tools(&FernConfig::default(), &memory, ".".into());
+    let tools: Vec<Arc<dyn Tool>> = tools;
+    let top = |q: &str| {
+        rank_tools_lexical(q, tools.iter())
+            .first()
+            .map(|(id, _)| id.clone())
+    };
+    assert_eq!(top("set a timer for ten minutes").as_deref(), Some("timer"));
+    assert_eq!(top("will it rain tomorrow").as_deref(), Some("weather"));
+    assert_eq!(top("turn the volume down a bit").as_deref(), Some("volume"));
+    assert!(rank_tools_lexical("tell me a joke", tools.iter()).is_empty());
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn calendar_notes_weather_and_smalltalk_routes() {
+    use fern::tools::needle::is_trivial_query;
+    let route = |q: &str| match try_fast_route(q) {
+        Some(FastRoute::ToolCalls(c)) => Some((c[0].name.clone(), c[0].arguments.clone())),
+        _ => None,
+    };
+    assert_eq!(
+        route("what meetings do I have tomorrow"),
+        Some(("calendar".to_owned(), json!({ "action": "tomorrow" })))
+    );
+    assert_eq!(
+        route("do I have any meetings today?"),
+        Some(("calendar".to_owned(), json!({ "action": "today" })))
+    );
+    assert_eq!(
+        route("am I free tomorrow"),
+        Some(("calendar".to_owned(), json!({ "action": "tomorrow" })))
+    );
+    assert_eq!(
+        route("what's on my schedule this week"),
+        Some((
+            "calendar".to_owned(),
+            json!({ "action": "upcoming", "days": 7 })
+        ))
+    );
+    assert_eq!(
+        route("schedule a meeting with Sam tomorrow at 3pm"),
+        Some((
+            "calendar".to_owned(),
+            json!({ "action": "create", "title": "meeting with Sam", "start": "tomorrow at 3pm" })
+        ))
+    );
+    assert_eq!(
+        route("schedule for tomorrow"),
+        Some(("calendar".to_owned(), json!({ "action": "tomorrow" })))
+    );
+    assert_eq!(route("what's free software"), None);
+
+    assert_eq!(
+        route("make a note that the wifi password is hunter2"),
+        Some((
+            "notes".to_owned(),
+            json!({ "title": "the wifi password is hunter2", "body": "the wifi password is hunter2" })
+        ))
+    );
+    assert_eq!(
+        route("is it going to be cold this weekend")
+            .map(|r| r.0)
+            .as_deref(),
+        Some("weather")
+    );
+    assert_eq!(
+        route("do I need an umbrella today?")
+            .map(|r| r.0)
+            .as_deref(),
+        Some("weather")
+    );
+    assert!(is_trivial_query("How are you doing today?"));
+}
+
+#[test]
+fn create_routes_parse_dates_before_routing() {
+    let route = |q: &str| match try_fast_route(q) {
+        Some(FastRoute::ToolCalls(c)) => Some((c[0].name.clone(), c[0].arguments.clone())),
+        _ => None,
+    };
+    assert_eq!(
+        route("remind me tomorrow morning to water the plants"),
+        Some((
+            "reminders".to_owned(),
+            json!({ "action": "create", "title": "water the plants", "due": "tomorrow morning" })
+        ))
+    );
+    assert_eq!(
+        route("add Dentist appointment to my calendar friday at 2pm"),
+        Some((
+            "calendar".to_owned(),
+            json!({ "action": "create", "title": "Dentist appointment", "start": "friday at 2pm" })
+        ))
+    );
+    assert_eq!(
+        route("schedule standup with Priya on monday at 9am"),
+        Some((
+            "calendar".to_owned(),
+            json!({ "action": "create", "title": "standup with Priya", "start": "monday at 9am" })
+        ))
+    );
+    // Unparseable dates fall through to Needle/LLM instead of guessing.
+    assert_eq!(route("schedule a chat with the team sometime soon"), None);
+    assert_eq!(route("remind me about the thing to do"), None);
 }
