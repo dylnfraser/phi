@@ -37,6 +37,8 @@ struct MockBackend {
     tool_calls: Mutex<Vec<ToolCall>>,
     /// Tool names offered in each tool-calling request.
     tool_offers: Mutex<Vec<Vec<String>>>,
+    /// Messages sent with each tool-calling request.
+    tool_message_counts: Mutex<Vec<usize>>,
 }
 
 impl MockBackend {
@@ -49,6 +51,7 @@ impl MockBackend {
             reply: reply.into(),
             tool_calls: Mutex::new(Vec::new()),
             tool_offers: Mutex::new(Vec::new()),
+            tool_message_counts: Mutex::new(Vec::new()),
         }
     }
 
@@ -121,9 +124,13 @@ impl LlmBackend for MockBackend {
 
     fn complete_with_tools<'a>(
         &'a self,
-        _messages: &'a [MessageRef<'a>],
+        messages: &'a [MessageRef<'a>],
         tools: &'a Value,
     ) -> BoxFuture<'a, Result<Option<fern::model::ToolTurn>, FernError>> {
+        self.tool_message_counts
+            .lock()
+            .unwrap()
+            .push(messages.len());
         let names: Vec<String> = tools
             .as_array()
             .into_iter()
@@ -3170,4 +3177,93 @@ fn more_action_phrasings_route_instantly_and_timer_lengths_must_match() {
         validate_call(&timer(600), "set a timer for 10 minutes"),
         Some(true)
     );
+}
+
+#[test]
+fn streamed_tool_calls_are_assembled_and_text_answers_stop_early() {
+    use fern::model::backend::{ToolStream, ToolStreamParser};
+    let mut p = ToolStreamParser::default();
+    for line in [
+        r#"data: {"choices":[{"delta":{"role":"assistant","content":null}}]}"#,
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"timer","arguments":""}}]}}]}"#,
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"action\":\"set\","}}]}}]}"#,
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"seconds\":720}"}}]}}]}"#,
+    ] {
+        assert_eq!(p.feed(line), ToolStream::More);
+    }
+    assert_eq!(p.feed("data: [DONE]"), ToolStream::Done);
+    let turn = p.finish();
+    assert_eq!(turn.calls.len(), 1);
+    assert_eq!(turn.calls[0].name, "timer");
+    assert_eq!(
+        turn.calls[0].arguments,
+        json!({ "action": "set", "seconds": 720 })
+    );
+
+    // A text answer stops at its first word (whitespace alone doesn't count).
+    let mut p = ToolStreamParser::default();
+    assert_eq!(
+        p.feed(r#"data: {"choices":[{"delta":{"content":"\n"}}]}"#),
+        ToolStream::More
+    );
+    assert_eq!(
+        p.feed(r#"data: {"choices":[{"delta":{"content":"Here"}}]}"#),
+        ToolStream::Text
+    );
+    assert!(p.finish().calls.is_empty());
+
+    use fern::tools::productivity::with_day;
+    assert_eq!(with_day("2pm", Some("thursday")), "thursday at 2pm");
+    assert_eq!(
+        with_day("tomorrow at 2pm", Some("thursday")),
+        "tomorrow at 2pm"
+    );
+    assert_eq!(with_day("2pm", None), "2pm");
+}
+
+#[tokio::test]
+async fn a_separate_tool_server_picks_tools_while_the_main_one_prereads() {
+    let main = Arc::new(MockBackend::new("sure"));
+    let picker = Arc::new(MockBackend::new("unused"));
+    let mut model = Model::with_components(
+        Arc::clone(&main) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    )
+    .with_tool_backend(Some(Arc::clone(&picker) as Arc<dyn LlmBackend>));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    model.register_tool(recording_calendar(Arc::clone(&seen)));
+    *picker.tool_calls.lock().unwrap() = vec![ToolCall {
+        name: "calendar".to_owned(),
+        arguments: json!({ "action": "create", "title": "dentist", "start": "friday at 2pm" }),
+    }];
+    model
+        .prompt("i need to see the dentist friday at 2pm, put it on my calendar")
+        .await
+        .unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert_eq!(
+        picker.tool_offers.lock().unwrap().len(),
+        1,
+        "the tool server picked"
+    );
+    assert!(
+        main.tool_offers.lock().unwrap().is_empty(),
+        "the main server didn't"
+    );
+    assert_eq!(
+        main.prefills.lock().unwrap().len(),
+        1,
+        "the main server pre-read meanwhile"
+    );
+
+    // Tool requests carry only the last few messages, however long the chat.
+    for i in 0..6 {
+        model
+            .prompt(&format!("add note number {i} to my calendar list"))
+            .await
+            .unwrap();
+    }
+    let counts = picker.tool_message_counts.lock().unwrap().clone();
+    assert!(counts.iter().all(|&n| n <= 8), "{counts:?}");
 }
