@@ -43,6 +43,9 @@ pub struct BackendConfig {
     pub cache_prompt: bool,
     /// Optional backend-specific top-level fields (e.g. `reasoning_effort`, `chat_template_kwargs`).
     pub extra_body: Map<String, Value>,
+    /// How long to keep retrying while the server answers `503` (e.g. llama-server's
+    /// "Loading model") before giving up. Zero disables the retry.
+    pub loading_wait: Duration,
 }
 
 impl BackendConfig {
@@ -68,6 +71,7 @@ impl BackendConfig {
             max_tokens: Some(384),
             cache_prompt: true,
             extra_body,
+            loading_wait: Duration::from_secs(120),
         }
     }
 
@@ -89,6 +93,12 @@ impl BackendConfig {
 
     pub fn with_max_tokens(mut self, max_tokens: Option<u32>) -> Self {
         self.max_tokens = max_tokens;
+        self
+    }
+
+    /// Sets how long to wait for a server that is still loading its model.
+    pub fn with_loading_wait(mut self, wait: Duration) -> Self {
+        self.loading_wait = wait;
         self
     }
 
@@ -253,6 +263,103 @@ impl OpenAiCompatBackend {
         }
         request
     }
+
+    /// Sends `payload`, retrying `503 Service Unavailable` (model still loading)
+    /// for up to `loading_wait` when `wait_for_load` is set. Non-success statuses
+    /// become [`FernError::ApiStatus`].
+    async fn send<T: Serialize>(
+        &self,
+        payload: &T,
+        wait_for_load: bool,
+    ) -> Result<reqwest::Response, FernError> {
+        let deadline = tokio::time::Instant::now() + self.config.loading_wait;
+        loop {
+            let response = self.post_request(payload).send().await?;
+            let status = response.status();
+            if status.is_success() {
+                return Ok(response);
+            }
+            if wait_for_load
+                && status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(LOADING_RETRY_INTERVAL).await;
+                continue;
+            }
+            let body = response.text().await.unwrap_or_default();
+            return Err(FernError::ApiStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+    }
+
+    /// Streams one completion, returning the full text. Errors after the first
+    /// delta are reported as [`FernError::StreamInterrupted`].
+    async fn stream_once(
+        &self,
+        payload: &ChatRequest<'_>,
+        on_delta: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<String, StreamFailure> {
+        let mut response = self
+            .send(payload, true)
+            .await
+            .map_err(StreamFailure::Fatal)?;
+
+        let mut full = String::new();
+        let mut buffer = String::new();
+        let mut done = false;
+
+        while !done {
+            let chunk = match response.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(err) if full.is_empty() => return Err(StreamFailure::BeforeOutput(err)),
+                Err(err) => {
+                    return Err(StreamFailure::Fatal(FernError::StreamInterrupted(
+                        err.to_string(),
+                    )));
+                }
+            };
+            buffer.push_str(&String::from_utf8_lossy(&chunk));
+
+            while let Some(newline_pos) = buffer.find('\n') {
+                let line = buffer[..newline_pos].to_owned();
+                buffer.drain(..=newline_pos);
+
+                match parse_sse_data_line(&line) {
+                    Some(SseEvent::Delta(delta)) => {
+                        on_delta(&delta);
+                        full.push_str(&delta);
+                    }
+                    Some(SseEvent::Done) => {
+                        done = true;
+                        break;
+                    }
+                    None => {}
+                }
+            }
+        }
+
+        if !done
+            && !buffer.is_empty()
+            && let Some(SseEvent::Delta(delta)) = parse_sse_data_line(&buffer)
+        {
+            on_delta(&delta);
+            full.push_str(&delta);
+        }
+
+        Ok(full)
+    }
+}
+
+/// Polling interval while waiting for a server that is still loading its model.
+const LOADING_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+
+enum StreamFailure {
+    /// The stream broke before any text arrived, so the request can be retried.
+    BeforeOutput(reqwest::Error),
+    Fatal(FernError),
 }
 
 impl LlmBackend for OpenAiCompatBackend {
@@ -270,16 +377,7 @@ impl LlmBackend for OpenAiCompatBackend {
                 extra: &self.config.extra_body,
             };
 
-            let response = self.post_request(&payload).send().await?;
-            let status = response.status();
-            if !status.is_success() {
-                let body = response.text().await.unwrap_or_default();
-                return Err(FernError::ApiStatus {
-                    status: status.as_u16(),
-                    body,
-                });
-            }
-
+            let response = self.send(&payload, true).await?;
             let parsed: ChatResponse = response.json().await?;
             parsed
                 .choices
@@ -305,53 +403,21 @@ impl LlmBackend for OpenAiCompatBackend {
                 extra: &self.config.extra_body,
             };
 
-            let mut response = self.post_request(&payload).send().await?;
-            let status = response.status();
-            if !status.is_success() {
-                let body = response.text().await.unwrap_or_default();
-                return Err(FernError::ApiStatus {
-                    status: status.as_u16(),
-                    body,
-                });
-            }
-
-            let mut full = String::new();
-            let mut buffer = String::new();
-            let mut done = false;
-
-            while !done {
-                let Some(chunk) = response.chunk().await? else {
-                    break;
-                };
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
-
-                while let Some(newline_pos) = buffer.find('\n') {
-                    let line = buffer[..newline_pos].to_owned();
-                    buffer.drain(..=newline_pos);
-
-                    match parse_sse_data_line(&line) {
-                        Some(SseEvent::Delta(delta)) => {
-                            on_delta(&delta);
-                            full.push_str(&delta);
+            // One retry if the stream drops before any text (e.g. a server
+            // that just finished loading resets the first connection).
+            match self.stream_once(&payload, on_delta).await {
+                Ok(full) => Ok(full),
+                Err(StreamFailure::BeforeOutput(_)) => {
+                    match self.stream_once(&payload, on_delta).await {
+                        Ok(full) => Ok(full),
+                        Err(StreamFailure::BeforeOutput(err)) => {
+                            Err(FernError::StreamInterrupted(err.to_string()))
                         }
-                        Some(SseEvent::Done) => {
-                            done = true;
-                            break;
-                        }
-                        None => {}
+                        Err(StreamFailure::Fatal(err)) => Err(err),
                     }
                 }
+                Err(StreamFailure::Fatal(err)) => Err(err),
             }
-
-            if !done
-                && !buffer.is_empty()
-                && let Some(SseEvent::Delta(delta)) = parse_sse_data_line(&buffer)
-            {
-                on_delta(&delta);
-                full.push_str(&delta);
-            }
-
-            Ok(full)
         })
     }
 
@@ -377,15 +443,8 @@ impl LlmBackend for OpenAiCompatBackend {
                 extra: &self.config.extra_body,
             };
 
-            let response = self.post_request(&payload).send().await?;
-            let status = response.status();
-            if !status.is_success() {
-                let body = response.text().await.unwrap_or_default();
-                return Err(FernError::ApiStatus {
-                    status: status.as_u16(),
-                    body,
-                });
-            }
+            // Warmup is best-effort: don't block startup on a loading server.
+            let response = self.send(&payload, false).await?;
 
             // Drain response body to keep connection reusable in the HTTP pool.
             let _ = response.bytes().await?;

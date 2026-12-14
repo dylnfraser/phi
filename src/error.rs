@@ -9,6 +9,8 @@ pub enum FernError {
     ApiStatus { status: u16, body: String },
     /// The LLM backend returned a valid JSON payload with no assistant content.
     EmptyResponse,
+    /// The streamed reply was cut off (server restarted, connection reset, timeout).
+    StreamInterrupted(String),
     /// Failed to load Needle model weights from disk.
     NeedleLoad {
         path: PathBuf,
@@ -32,6 +34,9 @@ impl fmt::Display for FernError {
                 write!(f, "llm backend returned status {status}: {body}")
             }
             Self::EmptyResponse => write!(f, "llm backend returned an empty response"),
+            Self::StreamInterrupted(reason) => {
+                write!(f, "llm reply was cut off ({reason}); try again")
+            }
             Self::NeedleLoad { path, source } => {
                 write!(
                     f,
@@ -57,7 +62,10 @@ impl std::error::Error for FernError {
             Self::TaskJoin(err) => Some(err),
             Self::Serialization(err) => Some(err),
             Self::Io(err) => Some(err),
-            Self::ApiStatus { .. } | Self::EmptyResponse | Self::ToolExecution { .. } => None,
+            Self::ApiStatus { .. }
+            | Self::EmptyResponse
+            | Self::StreamInterrupted(_)
+            | Self::ToolExecution { .. } => None,
         }
     }
 }
