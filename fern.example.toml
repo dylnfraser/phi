@@ -18,6 +18,8 @@ loading_wait_secs = 120
 # weights_path = "weights/needle3.cact"
 needle_confidence_threshold = 0.55
 needle_top_k_tools = 5
+# Let the LLM call tools for requests to do something that instant routing misses.
+llm_tool_calls = true
 # Validate Needle's calls by their arguments instead of its confidence score.
 needle_validate_calls = true
 # Shorter tool descriptions for Needle (faster routing).
@@ -27,6 +29,8 @@ tool_result_cache = true
 
 # Emoji in replies: "mirror" (only if you used one), "never", or "allow".
 emoji = "mirror"
+# Just the chat: hide the model/status bar and per-reply timings.
+chat_only = false
 
 # Have the LLM phrase instant answers (calendar, timers, math) conversationally.
 # false = raw zero-LLM answers.

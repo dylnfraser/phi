@@ -327,10 +327,10 @@ async fn tools_validate_arguments_and_missing_urls() {
         "set caldav_tasks_url in fern.toml"
     );
 
-    // Schemas mirror the Apple tools so routing is identical.
+    // Same ids and actions as the Apple tools (moving events needs EventKit).
     let actions = &calendar.schema().parameters()["properties"]["action"]["enum"];
     assert_eq!(
         actions,
-        &json!(["today", "tomorrow", "upcoming", "create", "delete"])
+        &json!(["today", "tomorrow", "day", "upcoming", "create", "delete"])
     );
 }

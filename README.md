@@ -23,11 +23,11 @@ Fern routes every query through a cascading, KV-cache-friendly pipeline:
                                 │ (if not handled deterministically)
                                 ▼
 ┌────────────────────────────────────────────────────────────────────┐
-│ Needle 3 Intent Router (V3Engine, Int8 KV, spawn_blocking)         │
-│ • Skips trivial greetings ("hi", "thanks")                         │
-│ • Injects local date/time + 1-turn follow-up context               │
-│ • Constrained JSON decoding + confidence_for gating                │
+│ Requests to do something: LLM tool calling (~1 s, sees the convo)  │
+│ Everything else, or no tool-calling server: Needle 3 (V3Engine)    │
+│ • Every call's arguments are checked against the user's words      │
 │ • Concurrent multi-tool execution (JoinSet)                        │
+│ • Changes are read back from the store before they're reported     │
 └───────────────────────────────┬────────────────────────────────────┘
                                 │
              ┌──────────────────┴──────────────────┐
@@ -55,7 +55,11 @@ Fern routes every query through a cascading, KV-cache-friendly pipeline:
 ### Key Architectural Highlights
 
 - **Zero-LLM-First Battery Efficiency**: High-frequency commands (time, math, timers, volume, media, apps, dark mode, file search, shortcuts, calendar, reminders, memory) execute via `ToolOutput::Direct`, skipping dynamic context subprocesses and the LLM entirely.
-- **Needle 3 (`V3Engine`) with V2 Fallback**: Int8 KV cache, constrained JSON decoding, confidence gating (`confidence_threshold: 0.55`), local date/time injection, and 1-turn follow-up context. Falls back to `V2Engine` if only `weights/needle2.cact` is present.
+- **Fern only says it did what it did**: calendar and reminder changes are read back from the store before Fern reports them ("added 'piano practice' on Work, Mon Dec 14, 6:00-7:00 PM"). If nothing changed, the LLM is told so, and a reply that still claims a change gets a correction appended. Every tool call, whether from the fast router, Needle, or the LLM, has its arguments checked first: required fields, parseable dates, and titles taken from the user's words.
+- **Every change is checked after it's made**: volume (level and mute) is read back, apps are confirmed running or quit (macOS), dark mode is read back, playback reports the player's state or the new track, and memories are read back after saving. A change that didn't take is reported as a failure, never as done.
+- **Undo**: "undo that" or "change it back" reverses the latest change (calendar adds, moves, and deletes; reminders; memories; timers; volume, including mute), up to 20 steps back. If the latest change can't be undone (say, opening an app), Fern says so instead of reversing an older one.
+- **LLM tool calling** (`llm_tool_calls`, on by default): requests to do something that the instant router doesn't recognize go to the LLM with the most relevant tools. It sees the conversation, so "can you add an event?" → "what and when?" → "piano practice at 6 tomorrow, work calendar" works. Needle is the fallback for servers without tool calling.
+- **Needle 3 (`V3Engine`) with V2 Fallback**: Int8 KV cache, constrained JSON decoding, argument checks (confidence gating at `0.55` only for tools without them), local date/time injection, and 1-turn follow-up context. Falls back to `V2Engine` if only `weights/needle2.cact` is present.
 - **Tiered, TTL-Decaying Memory (`MemoryStore`)**:
   - `Core` memories (≤15) stay pinned in the static leading `system` prompt (100% KV-cache reuse).
   - `Normal` & `Ephemeral` memories support natural-language expiration (`"tomorrow at 6pm"`, `"in 2 hours"`), automatic expiry pruning, 30-day recency-decay retrieval, and `/memory stale` + `/memory prune`.
@@ -135,10 +139,12 @@ On macOS, the first Calendar/Reminders request shows the system permission promp
 |---|---|---|---|
 | `core` | `calculator` (`abacus`), `memory` (tiers & TTL), `timer` (async timers + desktop notifications), instant clock/date | all | Direct |
 | `web` | `weather` (`wttr.in`), `wikipedia`, `web_search` (DuckDuckGo or SearXNG) | all | LLM context |
-| `dev` | `git_status`, `shell` (destructive blocklist + `[y/N]` confirmation) | all | LLM context |
+| `dev` | `git_status`, `shell` (destructive blocklist + approval: a y/n prompt in the terminal UI) | all | LLM context |
 | `system` | `volume`, `media_control`, `system_state`, `app_control`, `file_search`, `screen_ocr` | macOS, Linux, Windows | Direct (`screen_ocr`: LLM context) |
-| `apple` | `shortcuts`, `calendar`, `reminders`, `notes` | macOS (`macos` feature) | Direct |
-| `caldav` | `calendar`, `reminders` on any CalDAV server (Fastmail, Nextcloud, iCloud, ...) | all (needs `caldav_*` config) | Direct |
+| `apple` | `shortcuts`, `calendar` (view a day or range; add, move, delete; find events by title or time), `reminders` (add, list, complete, reschedule, delete), `notes` (create, search, read, append) | macOS (`macos` feature) | Direct |
+| `caldav` | `calendar` (view, add, delete), `reminders` on any CalDAV server (Fastmail, Nextcloud, iCloud, ...) | all (needs `caldav_*` config) | Direct |
+
+Timers are saved next to the memory file and re-armed when Fern starts again. Run `fern --doctor` to see exactly which tools and actions work on your machine, and which calendar backend is in use (moving events and undo need EventKit on macOS).
 
 Every toolset available on the current platform loads by default (`caldav` adds tools only once a CalDAV URL is configured). `macos` is accepted as an alias for `apple`. If two loaded toolsets provide the same tool id, the one listed later wins, so a configured CalDAV account replaces the Apple calendar and reminders tools.
 
@@ -260,6 +266,7 @@ system
 | `/config` | Open the settings editor (lists settings in the plain REPL) |
 | `/config set <key> <value>` | Change a setting and save it to that file (`conversational_replies` applies immediately; others on restart) |
 | `/stats` | Turns, zero-LLM %, average latency, and last turn breakdown |
+| `undo` (just type it) | Reverse the latest change: "undo", "undo that", "never mind, undo it" |
 | `/speak` | Toggle spoken replies |
 | `/listen` | Capture and transcribe a voice prompt |
 | `/exit` | Quit Fern |

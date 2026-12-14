@@ -7,11 +7,11 @@ use std::{
 };
 
 use fern::{
-    Ambient, BackendConfig, BoxFuture, CalculatorTool, ContextProvider, Dynamic, FastRoute,
-    FernConfig, FernError, FnTool, HotkeyCombo, LlmBackend, MemoryEntry, MemoryStore, MemoryTier,
-    MemoryTool, Message, MessageRef, Model, ModifierFlags, Needle, NeedleConfig, Role,
+    Ambient, AppLauncherTool, BackendConfig, BoxFuture, CalculatorTool, ContextProvider, Dynamic,
+    FastRoute, FernConfig, FernError, FnTool, HotkeyCombo, LlmBackend, MemoryEntry, MemoryStore,
+    MemoryTier, MemoryTool, Message, MessageRef, Model, ModifierFlags, Needle, NeedleConfig, Role,
     SentenceChunker, ShellTool, SlashCommand, TimerTool, Tool, ToolCall, ToolOutput, ToolSchema,
-    VadConfig, VadDetector, VadEvent, WakeWordDetector, build_whisper_multipart_body,
+    VadConfig, VadDetector, VadEvent, VolumeTool, WakeWordDetector, build_whisper_multipart_body,
     clean_whisper_transcript, dispatch_http_request, fuzzy_match_title,
     model::backend::{SseEvent, parse_sse_data_line},
     parse_slash_command, sanitize_for_speech,
@@ -33,6 +33,10 @@ struct MockBackend {
     warmups: Mutex<Vec<String>>,
     fail_next: Mutex<bool>,
     reply: String,
+    /// Calls to return from the next tool-calling request.
+    tool_calls: Mutex<Vec<ToolCall>>,
+    /// Tool names offered in each tool-calling request.
+    tool_offers: Mutex<Vec<Vec<String>>>,
 }
 
 impl MockBackend {
@@ -43,6 +47,8 @@ impl MockBackend {
             warmups: Mutex::new(Vec::new()),
             fail_next: Mutex::new(false),
             reply: reply.into(),
+            tool_calls: Mutex::new(Vec::new()),
+            tool_offers: Mutex::new(Vec::new()),
         }
     }
 
@@ -111,6 +117,28 @@ impl LlmBackend for MockBackend {
     fn warmup_prefix<'a>(&'a self, system_prompt: &'a str) -> BoxFuture<'a, Result<(), FernError>> {
         self.warmups.lock().unwrap().push(system_prompt.to_owned());
         Box::pin(async { Ok(()) })
+    }
+
+    fn complete_with_tools<'a>(
+        &'a self,
+        _messages: &'a [MessageRef<'a>],
+        tools: &'a Value,
+    ) -> BoxFuture<'a, Result<Option<fern::model::ToolTurn>, FernError>> {
+        let names: Vec<String> = tools
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.pointer("/function/name").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect();
+        self.tool_offers.lock().unwrap().push(names);
+        let calls = std::mem::take(&mut *self.tool_calls.lock().unwrap());
+        Box::pin(async move {
+            Ok(Some(fern::model::ToolTurn {
+                content: String::new(),
+                calls,
+            }))
+        })
     }
 }
 
@@ -2324,4 +2352,570 @@ fn paraphrases_route_instantly() {
     ] {
         assert_eq!(tool(q).as_deref(), Some(want), "{q}");
     }
+}
+
+#[test]
+fn calendar_adds_route_with_a_named_calendar_in_any_order() {
+    let route = |q: &str| match try_fast_route(q) {
+        Some(FastRoute::ToolCalls(c)) => Some((c[0].name.clone(), c[0].arguments.clone())),
+        _ => None,
+    };
+    for q in [
+        "add piano practice at 8 pm tomorrow to my work cal",
+        "add piano practice tomorrow at 8pm to my work calendar",
+        "put piano practice on my work calendar tomorrow at 8pm",
+    ] {
+        let (tool, args) = route(q).unwrap_or_else(|| panic!("no route for {q:?}"));
+        assert_eq!(tool, "calendar", "{q}");
+        assert_eq!(args["action"], "create", "{q}");
+        assert_eq!(args["title"], "piano practice", "{q}");
+        assert_eq!(args["calendar"], "work", "{q}");
+        assert!(
+            fern::tools::productivity::parse_datetime_input(args["start"].as_str().unwrap())
+                .is_ok(),
+            "{q}: {args}"
+        );
+    }
+    let (_, args) = route("add dentist to my calendar friday at 2pm").unwrap();
+    assert!(args.get("calendar").is_none(), "{args}");
+}
+
+#[tokio::test]
+async fn retries_reroute_the_last_request_and_unrun_actions_are_flagged() {
+    use fern::model::engine::is_retry_request;
+    for q in [
+        "try again",
+        "it isn't added",
+        "It’s not added.",
+        "nope, it didn't work",
+    ] {
+        assert!(is_retry_request(q), "{q}");
+    }
+    assert!(!is_retry_request("try again tomorrow to call mom"));
+
+    let backend = Arc::new(MockBackend::new("i couldn't add that."));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    );
+    // An action request that no tool handled: the LLM is told nothing ran.
+    model
+        .prompt("add piano practice to my band thing")
+        .await
+        .unwrap();
+    let calls = backend.captured_calls();
+    let user = &calls.last().unwrap().last().unwrap().content;
+    assert!(user.contains("[nothing was added"), "{user}");
+
+    // Small talk isn't flagged.
+    model.prompt("how's it going").await.unwrap();
+    let calls = backend.captured_calls();
+    assert!(
+        !calls
+            .last()
+            .unwrap()
+            .last()
+            .unwrap()
+            .content
+            .contains("[nothing was added")
+    );
+
+    // "try again" after a turn where nothing ran re-routes the earlier request.
+    model.prompt("12 * 3").await.unwrap(); // no calculator yet: nothing runs
+    model.register_tool(CalculatorTool::new().with_direct_response(true));
+    assert_eq!(model.prompt("try again").await.unwrap(), "36");
+    // A turn where a tool ran is never repeated.
+    let before = backend.captured_calls().len();
+    model.prompt("it didn't work").await.unwrap();
+    let calls = backend.captured_calls();
+    assert_eq!(calls.len(), before + 1, "went to the LLM, not the tool");
+}
+
+/// A stand-in calendar that records the calls it gets (no real calendar touched).
+fn recording_calendar(seen: Arc<Mutex<Vec<Value>>>) -> impl Tool {
+    FnTool::new(
+        "calendar",
+        ToolSchema::new(
+            "calendar",
+            "Check the schedule or create, move, or delete calendar events.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["today", "day", "create", "move", "delete"] },
+                    "title": { "type": "string" },
+                    "start": { "type": "string" },
+                    "calendar": { "type": "string" }
+                },
+                "required": ["action"]
+            }),
+        ),
+        move |args| {
+            seen.lock().unwrap().push(args.clone());
+            Ok(ToolOutput::Direct(format!(
+                "added '{}' on Work, Mon Dec 14, 6:00-7:00 PM",
+                args["title"].as_str().unwrap_or("")
+            )))
+        },
+    )
+}
+
+#[tokio::test]
+async fn the_llm_can_call_tools_across_turns_with_checked_arguments() {
+    let backend = Arc::new(MockBackend::new("what time, and what should it be called?"));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    );
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    model.register_tool(recording_calendar(Arc::clone(&seen)));
+
+    // Turn 1: nothing to call yet; the LLM asks for details.
+    model
+        .prompt("can you add a calendar event for me")
+        .await
+        .unwrap();
+    assert!(seen.lock().unwrap().is_empty());
+
+    // Turn 2: the answer to its question; the LLM calls the calendar.
+    *backend.tool_calls.lock().unwrap() = vec![ToolCall {
+        name: "calendar".to_owned(),
+        arguments: json!({ "action": "create", "title": "piano practice", "start": "tomorrow at 6pm" }),
+    }];
+    let reply = model
+        .prompt("piano practice at 6 pm tomorrow. add it to my work calendar")
+        .await
+        .unwrap();
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    // The calendar the user named is filled in even though the LLM left it out.
+    assert_eq!(calls[0]["calendar"], "work");
+    assert!(reply.starts_with("added 'piano practice'"), "{reply}");
+    let offers = backend.tool_offers.lock().unwrap().clone();
+    assert!(
+        offers.iter().all(|o| o.contains(&"calendar".to_owned())),
+        "{offers:?}"
+    );
+}
+
+#[tokio::test]
+async fn invented_calls_are_rejected_and_false_claims_are_corrected() {
+    let backend = Arc::new(MockBackend::new("done! i've added it to your calendar."));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    );
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    model.register_tool(recording_calendar(Arc::clone(&seen)));
+    // The LLM invents a title the user never said: the call is dropped...
+    *backend.tool_calls.lock().unwrap() = vec![ToolCall {
+        name: "calendar".to_owned(),
+        arguments: json!({ "action": "create", "title": "dinner with sam", "start": "friday at 7pm" }),
+    }];
+    let reply = model
+        .prompt("can you add something to my calendar")
+        .await
+        .unwrap();
+    assert!(seen.lock().unwrap().is_empty());
+    // ...and its claim that it worked is corrected.
+    assert!(
+        reply.ends_with("(that didn't go through: nothing was actually changed.)"),
+        "{reply}"
+    );
+
+    use fern::model::engine::{claims_change, is_undo_request};
+    assert!(claims_change("Added piano practice for tomorrow at 6 pm."));
+    assert!(claims_change("it is added now. check your calendar."));
+    assert!(!claims_change("what time should i add it?"));
+    assert!(!claims_change("you have pilates tomorrow at 8:30 am."));
+    for q in [
+        "undo",
+        "undo that",
+        "never mind, undo that",
+        "Undo it please",
+    ] {
+        assert!(is_undo_request(q), "{q}");
+    }
+    assert!(!is_undo_request("how do i undo a git commit"));
+}
+
+#[tokio::test]
+async fn undo_reverses_the_latest_changes() {
+    let backend = Arc::new(MockBackend::new("ok"));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    );
+    let path = std::env::temp_dir().join(format!("fern_undo_{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let store = MemoryStore::load(&path).unwrap();
+    model.register_tool(MemoryTool::new(store.clone()));
+    let timers = Arc::new(TimerTool::new().with_os_notifications(false));
+    model.register_tool_arc(Arc::clone(&timers) as Arc<dyn Tool>);
+
+    model
+        .prompt("remember that my locker code is 4512")
+        .await
+        .unwrap();
+    assert_eq!(store.get("locker_code").as_deref(), Some("4512"));
+    model.prompt("set a timer for 10 minutes").await.unwrap();
+    assert_eq!(timers.active_count(), 1);
+
+    // Newest first: the timer, then the memory.
+    let reply = model.prompt("undo that").await.unwrap();
+    assert!(reply.starts_with("undone: cancelled timer"), "{reply}");
+    assert_eq!(timers.active_count(), 0);
+    let reply = model.prompt("undo").await.unwrap();
+    assert_eq!(reply, "undone: forgot locker code");
+    assert_eq!(store.get("locker_code"), None);
+    assert_eq!(
+        model.prompt("undo").await.unwrap(),
+        "there's nothing to undo"
+    );
+
+    // Overwriting a memory undoes back to the old value.
+    model
+        .prompt("remember that my locker code is 4512")
+        .await
+        .unwrap();
+    model
+        .prompt("remember that my locker code is 9000")
+        .await
+        .unwrap();
+    model.prompt("undo").await.unwrap();
+    assert_eq!(store.get("locker_code").as_deref(), Some("4512"));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn timers_survive_a_restart() {
+    let path = std::env::temp_dir().join(format!("fern_timers_{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let first = TimerTool::new()
+        .with_os_notifications(false)
+        .with_persistence(&path);
+    first
+        .execute(json!({ "action": "set", "seconds": 600, "label": "tea" }))
+        .await
+        .unwrap();
+    drop(first);
+    let second = TimerTool::new()
+        .with_os_notifications(false)
+        .with_persistence(&path);
+    assert_eq!(second.active_count(), 1);
+    let listed = second.execute(json!({ "action": "list" })).await.unwrap();
+    assert!(listed.as_str().contains("(tea)"), "{listed:?}");
+    second.execute(json!({ "action": "cancel" })).await.unwrap();
+    let third = TimerTool::new()
+        .with_os_notifications(false)
+        .with_persistence(&path);
+    assert_eq!(third.active_count(), 0);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn days_moves_and_cancellations_route_instantly() {
+    let route = |q: &str| match try_fast_route(q) {
+        Some(FastRoute::ToolCalls(c)) => Some((c[0].name.clone(), c[0].arguments.clone())),
+        _ => None,
+    };
+    let args = |q: &str| route(q).unwrap_or_else(|| panic!("no route for {q:?}")).1;
+    assert_eq!(
+        args("what's on friday"),
+        json!({ "action": "day", "date": "friday" })
+    );
+    assert_eq!(
+        args("what's on my calendar friday"),
+        json!({ "action": "day", "date": "friday" })
+    );
+    assert_eq!(
+        args("anything on dec 20"),
+        json!({ "action": "day", "date": "dec 20" })
+    );
+    assert_eq!(
+        args("move my 3pm meeting to 4pm"),
+        json!({ "action": "move", "start": "3pm", "new_start": "4pm" })
+    );
+    assert_eq!(
+        args("reschedule tomorrow's 3pm call to friday at 4pm"),
+        json!({ "action": "move", "start": "tomorrow at 3pm", "new_start": "friday at 4pm" })
+    );
+    assert_eq!(
+        args("cancel my 3pm meeting"),
+        json!({ "action": "delete", "start": "3pm" })
+    );
+    assert_eq!(
+        args("move piano practice to 7pm"),
+        json!({ "action": "move", "title": "piano practice", "new_start": "7pm" })
+    );
+    assert!(route("what's on tv tonight").is_none());
+    assert!(route("move on").is_none());
+    assert_eq!(route("cancel my timer").unwrap().0, "timer");
+
+    let now = parse_datetime_from("2026-12-13 12:00", chrono_now()).unwrap();
+    let at = |s: &str| parse_datetime_from(s, now).unwrap().to_string();
+    assert_eq!(at("dec 20"), "2026-12-20 09:00:00");
+    assert_eq!(at("december 20th at 3pm"), "2026-12-20 15:00:00");
+    assert_eq!(at("20 dec"), "2026-12-20 09:00:00");
+    assert_eq!(at("jan 3"), "2027-01-03 09:00:00");
+    assert_eq!(at("on friday"), "2026-12-18 09:00:00");
+
+    use fern::tools::needle::validate_call;
+    let call = |args: Value| ToolCall {
+        name: "calendar".to_owned(),
+        arguments: args,
+    };
+    assert_eq!(
+        validate_call(
+            &call(json!({ "action": "delete", "start": "tomorrow at 3pm" })),
+            "cancel my 3pm meeting tomorrow"
+        ),
+        Some(true)
+    );
+    assert_eq!(
+        validate_call(
+            &call(json!({ "action": "move", "title": "piano practice" })),
+            "move piano practice on my calendar"
+        ),
+        Some(false),
+        "a move needs a new time"
+    );
+}
+
+fn chrono_now() -> chrono::NaiveDateTime {
+    chrono::NaiveDate::from_ymd_opt(2026, 12, 13)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn unfinished_requests_stay_open_and_every_false_claim_is_corrected() {
+    // The user's report: "add a calendar event please" -> question -> a
+    // statement reply -> "piano at 6:00 pm tomorrow" claimed without a call.
+    let backend = Arc::new(MockBackend::new("i need the specific date for tomorrow."));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    );
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    model.register_tool(recording_calendar(Arc::clone(&seen)));
+    model.prompt("add a calendar event please").await.unwrap();
+    model
+        .prompt("piano at 1600 tomorrow to my work cal")
+        .await
+        .unwrap();
+    let offers_before = backend.tool_offers.lock().unwrap().len();
+    // Fern's last reply ended in "." not "?", but the request is still open.
+    *backend.tool_calls.lock().unwrap() = vec![ToolCall {
+        name: "calendar".to_owned(),
+        arguments: json!({ "action": "create", "title": "piano", "start": "6:00 pm tomorrow" }),
+    }];
+    model.prompt("piano at 6:00 pm tomorrow").await.unwrap();
+    assert_eq!(backend.tool_offers.lock().unwrap().len(), offers_before + 1);
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+
+    // A claim with no change is corrected even in an ordinary chat turn.
+    let backend = Arc::new(MockBackend::new("added piano at 6pm tomorrow."));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    );
+    let reply = model.prompt("piano at 6:00 pm tomorrow").await.unwrap();
+    assert!(reply.ends_with("nothing was actually changed.)"), "{reply}");
+
+    use fern::model::engine::claims_change;
+    assert!(claims_change("added piano at 6pm tomorrow."));
+    assert!(claims_change("ok, it's on your calendar now"));
+    assert!(claims_change("you're all set!"));
+    assert!(!claims_change("i forgot to ask, how was your day?"));
+    assert!(!claims_change("set an alarm so you don't miss it."));
+    assert!(!claims_change("you have piano scheduled at 6pm."));
+
+    let now = chrono_now();
+    let at = |s: &str| parse_datetime_from(s, now).unwrap().to_string();
+    assert_eq!(at("1600 tomorrow"), "2026-12-14 16:00:00");
+    assert_eq!(at("6:00 pm tomorrow"), "2026-12-14 18:00:00");
+    assert_eq!(at("8 pm on friday"), "2026-12-18 20:00:00");
+    assert_eq!(at("tomorrow at 0930"), "2026-12-14 09:30:00");
+}
+
+/// A stand-in OS: setting the volume to 0 mutes (as macOS does), and it can be
+/// told to ignore commands, to check that failures are reported.
+#[derive(Default)]
+struct FakeSystem {
+    level: Mutex<u8>,
+    muted: Mutex<bool>,
+    dark: Mutex<bool>,
+    running: Mutex<Vec<String>>,
+    ignore_commands: bool,
+}
+
+impl fern::SystemBackend for FakeSystem {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+    fn get_volume(&self) -> BoxFuture<'_, Result<u8, String>> {
+        let v = *self.level.lock().unwrap();
+        Box::pin(async move { Ok(v) })
+    }
+    fn set_volume(&self, level: u8) -> BoxFuture<'_, Result<(), String>> {
+        if !self.ignore_commands {
+            *self.level.lock().unwrap() = level;
+            if level == 0 {
+                *self.muted.lock().unwrap() = true;
+            }
+        }
+        Box::pin(async { Ok(()) })
+    }
+    fn set_muted(&self, muted: bool) -> BoxFuture<'_, Result<(), String>> {
+        if !self.ignore_commands {
+            *self.muted.lock().unwrap() = muted;
+        }
+        Box::pin(async { Ok(()) })
+    }
+    fn get_muted(&self) -> BoxFuture<'_, Result<bool, String>> {
+        let m = *self.muted.lock().unwrap();
+        Box::pin(async move { Ok(m) })
+    }
+    fn set_dark_mode(&self, dark: Option<bool>) -> BoxFuture<'_, Result<(), String>> {
+        if !self.ignore_commands {
+            let mut d = self.dark.lock().unwrap();
+            *d = dark.unwrap_or(!*d);
+        }
+        Box::pin(async { Ok(()) })
+    }
+    fn get_dark_mode(&self) -> BoxFuture<'_, Result<bool, String>> {
+        let d = *self.dark.lock().unwrap();
+        Box::pin(async move { Ok(d) })
+    }
+    fn open_app(&self, app: String) -> BoxFuture<'_, Result<(), String>> {
+        if !self.ignore_commands {
+            self.running.lock().unwrap().push(app);
+        }
+        Box::pin(async { Ok(()) })
+    }
+    fn quit_app(&self, app: String) -> BoxFuture<'_, Result<(), String>> {
+        if !self.ignore_commands {
+            self.running.lock().unwrap().retain(|a| *a != app);
+        }
+        Box::pin(async { Ok(()) })
+    }
+    fn is_app_running(&self, app: String) -> BoxFuture<'_, Result<bool, String>> {
+        let r = self.running.lock().unwrap().contains(&app);
+        Box::pin(async move { Ok(r) })
+    }
+}
+
+#[tokio::test]
+async fn system_changes_are_confirmed_and_change_it_back_restores_them() {
+    let os = Arc::new(FakeSystem::default());
+    *os.level.lock().unwrap() = 40;
+    let backend = Arc::new(MockBackend::new("ok"));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    );
+    model.register_tool(
+        VolumeTool::new().with_backend(Arc::clone(&os) as Arc<dyn fern::SystemBackend>),
+    );
+    model.register_tool(
+        AppLauncherTool::new().with_backend(Arc::clone(&os) as Arc<dyn fern::SystemBackend>),
+    );
+
+    // The reported case: 0 (which mutes), then "change it back".
+    assert_eq!(
+        model.prompt("set my volume to 0").await.unwrap(),
+        "volume set to 0%"
+    );
+    assert!(*os.muted.lock().unwrap());
+    let reply = model.prompt("change it back").await.unwrap();
+    assert_eq!(reply, "undone: put the volume back to 40%");
+    assert_eq!(*os.level.lock().unwrap(), 40);
+    assert!(!*os.muted.lock().unwrap(), "back to 40% and audible");
+
+    // Turning it up from 0 unmutes, and the reply is the level read back.
+    model.prompt("set my volume to 0").await.unwrap();
+    assert_eq!(
+        model.prompt("set volume to 65").await.unwrap(),
+        "volume set to 65%"
+    );
+    assert!(!*os.muted.lock().unwrap());
+
+    // An app that opened can't be undone: undo says so rather than reversing
+    // the older volume change.
+    model.prompt("open safari").await.unwrap();
+    let reply = model.prompt("undo that").await.unwrap();
+    assert!(
+        reply.starts_with("i can't undo the last change (opened safari"),
+        "{reply}"
+    );
+    assert_eq!(*os.level.lock().unwrap(), 65);
+
+    // A dark mode switch reports the state read back.
+    let tool = AppLauncherTool::new().with_backend(Arc::clone(&os) as Arc<dyn fern::SystemBackend>);
+    let out = tool
+        .execute(json!({ "action": "dark_mode", "mode": "on" }))
+        .await
+        .unwrap();
+    assert_eq!(out.as_str(), "dark mode is on");
+}
+
+#[tokio::test]
+async fn system_changes_that_dont_happen_are_reported_as_failures() {
+    let os = Arc::new(FakeSystem {
+        ignore_commands: true,
+        ..FakeSystem::default()
+    });
+    *os.level.lock().unwrap() = 20;
+    let sys = Arc::clone(&os) as Arc<dyn fern::SystemBackend>;
+    let volume = VolumeTool::new().with_backend(Arc::clone(&sys));
+    let err = volume
+        .execute(json!({ "action": "set", "level": 50 }))
+        .await
+        .unwrap_err();
+    assert_eq!(err, "tried to set the volume to 50%, but it's at 20%");
+    let apps = AppLauncherTool::new().with_backend(Arc::clone(&sys));
+    let err = apps
+        .execute(json!({ "action": "open", "app": "Safari" }))
+        .await
+        .unwrap_err();
+    assert_eq!(err, "asked to open Safari, but it isn't running");
+    let err = apps
+        .execute(json!({ "action": "dark_mode", "mode": "on" }))
+        .await
+        .unwrap_err();
+    assert!(err.contains("didn't change"), "{err}");
+
+    // Levels and amounts from the LLM or Needle must come from the user's words.
+    use fern::tools::needle::validate_call;
+    let vol = |level: u64| ToolCall {
+        name: "volume".to_owned(),
+        arguments: json!({ "action": "set", "level": level }),
+    };
+    assert_eq!(
+        validate_call(&vol(100), "change the volume back"),
+        Some(false)
+    );
+    assert_eq!(
+        validate_call(&vol(100), "turn the volume all the way up to max"),
+        Some(true)
+    );
+    assert_eq!(validate_call(&vol(65), "bump the volume to 65"), Some(true));
+    let timer = ToolCall {
+        name: "timer".to_owned(),
+        arguments: json!({ "action": "set", "seconds": 300 }),
+    };
+    assert_eq!(validate_call(&timer, "start a timer"), Some(false));
+    assert_eq!(
+        validate_call(&timer, "start a timer for five minutes"),
+        Some(true)
+    );
 }
