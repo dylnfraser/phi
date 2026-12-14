@@ -253,7 +253,10 @@ async fn model_builds_kv_cache_friendly_messages_and_avoids_noise() {
         "you are fern\n\n[ambient context]\nlocation: toronto\nname: alex"
     );
     assert_eq!(msgs[1].role, Role::User);
-    assert_eq!(msgs[1].content, "[live context]\ntime: 2026-12-13\n\nhello");
+    assert_eq!(
+        msgs[1].content,
+        "[background: use only if it answers the question; never bring it up]\ntime: 2026-12-13\n\nhello"
+    );
     assert!(!msgs[1].content.contains("no tool found"));
 }
 
@@ -1427,4 +1430,477 @@ fn create_routes_parse_dates_before_routing() {
     // Unparseable dates fall through to Needle/LLM instead of guessing.
     assert_eq!(route("schedule a chat with the team sometime soon"), None);
     assert_eq!(route("remind me about the thing to do"), None);
+}
+
+#[test]
+fn unit_and_conversion_math_routes_to_calculator() {
+    use fern::tools::calculator::tidy_number;
+    let expr = |q: &str| match try_fast_route(q) {
+        Some(FastRoute::ToolCalls(c)) if c[0].name == "calculator" => {
+            c[0].arguments["expression"].as_str().map(str::to_owned)
+        }
+        _ => None,
+    };
+    assert_eq!(expr("12cm+34m").as_deref(), Some("12cm+34m"));
+    assert_eq!(
+        expr("whats 25m + 10cm * 2342").as_deref(),
+        Some("25m + 10cm * 2342")
+    );
+    assert_eq!(
+        expr("what's 5 km in miles?").as_deref(),
+        Some("5 km in miles")
+    );
+    assert_eq!(
+        expr("convert 100 usd to eur").as_deref(),
+        Some("100 usd to eur")
+    );
+    assert_eq!(expr("what is 15% of 84").as_deref(), Some("15% of 84"));
+    assert_eq!(expr("what is love"), None);
+    assert_eq!(expr("i have 3 apples in my bag"), None);
+    assert_eq!(expr("10 minutes"), None);
+
+    assert_eq!(tidy_number("259.20000000000005 m"), "259.2 m");
+    assert_eq!(tidy_number("3.1068559611866697 mi"), "3.106856 mi");
+    assert_eq!(tidy_number("86.28 EUR"), "86.28 EUR");
+    assert_eq!(tidy_number("3412 cm"), "3412 cm");
+    assert_eq!(tidy_number("-0.5"), "-0.5");
+}
+
+#[tokio::test]
+async fn unreachable_backend_has_actionable_error() {
+    use fern::{MessageRef, OpenAiCompatBackend, Role};
+    use std::borrow::Cow;
+
+    // Bind then drop a listener so the port is (almost certainly) closed.
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let endpoint = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let backend =
+        OpenAiCompatBackend::new(BackendConfig::local("m").with_endpoint(&endpoint)).unwrap();
+    let msgs = [MessageRef {
+        role: Role::User,
+        content: Cow::Borrowed("hi"),
+    }];
+    let err = backend.complete(&msgs).await.unwrap_err();
+    assert!(matches!(err, FernError::BackendUnreachable(_)), "{err:?}");
+    assert!(err.to_string().contains("is llama-server running"));
+}
+
+#[test]
+fn read_only_calls_skip_confidence_but_side_effects_do_not() {
+    use fern::tools::needle::is_read_only_call;
+    let call = |name: &str, args: serde_json::Value| ToolCall {
+        name: name.to_owned(),
+        arguments: args,
+    };
+    assert!(is_read_only_call(&call(
+        "weather",
+        json!({ "location": "" })
+    )));
+    assert!(is_read_only_call(&call(
+        "calendar",
+        json!({ "action": "tomorrow" })
+    )));
+    assert!(is_read_only_call(&call(
+        "media_control",
+        json!({ "action": "current" })
+    )));
+    assert!(!is_read_only_call(&call(
+        "calendar",
+        json!({ "action": "create" })
+    )));
+    assert!(!is_read_only_call(&call(
+        "reminders",
+        json!({ "action": "delete" })
+    )));
+    assert!(!is_read_only_call(&call(
+        "media_control",
+        json!({ "action": "play_pause" })
+    )));
+    assert!(!is_read_only_call(&call(
+        "shell",
+        json!({ "command": "ls" })
+    )));
+    assert!(!is_read_only_call(&call("my_custom_tool", json!({}))));
+}
+
+#[tokio::test]
+async fn conversational_replies_phrase_instant_answers_with_fallback() {
+    let make = |conversational: bool, backend: &Arc<MockBackend>| {
+        let mut model = Model::with_components(
+            Arc::clone(backend) as Arc<dyn LlmBackend>,
+            "sys",
+            Needle::without_engine(),
+        )
+        .with_conversational_replies(conversational);
+        model.register_tool(CalculatorTool::new().with_direct_response(true));
+        model
+    };
+
+    // On: the calculator result goes to the LLM as tool context.
+    let backend = Arc::new(MockBackend::new("that's 3412 cm"));
+    let mut model = make(true, &backend);
+    assert_eq!(model.prompt("12cm+34m").await.unwrap(), "that's 3412 cm");
+    let calls = backend.captured_calls();
+    assert_eq!(calls.len(), 1);
+    let user = &calls[0].last().unwrap().content;
+    assert!(
+        user.contains("[tool results]") && user.contains("3412 cm"),
+        "{user}"
+    );
+    assert!(model.stats().last_turn.as_ref().unwrap().used_llm);
+
+    // LLM failure: the instant answer is still returned.
+    backend.set_fail_next(true);
+    assert_eq!(model.prompt("12cm+34m").await.unwrap(), "3412 cm");
+    assert!(!model.stats().last_turn.as_ref().unwrap().used_llm);
+
+    // Off: raw instant answer, no LLM call.
+    let backend = Arc::new(MockBackend::new("unused"));
+    let mut model = make(false, &backend);
+    assert_eq!(model.prompt("12cm+34m").await.unwrap(), "3412 cm");
+    assert!(backend.captured_calls().is_empty());
+    assert!(FernConfig::default().conversational_replies);
+}
+
+#[test]
+fn config_set_saves_and_preserves_other_lines() {
+    let dir = std::env::temp_dir().join(format!("fern_cfg_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("fern.toml");
+    std::fs::write(
+        &path,
+        "# my settings\nmodel = \"old\"\ntts_enabled = true\n",
+    )
+    .unwrap();
+
+    let mut cfg = FernConfig::from_toml_str(&std::fs::read_to_string(&path).unwrap());
+    cfg.set_and_save(&path, "model", "ggml-org/gemma-4-E2B-it-GGUF:Q4_0")
+        .unwrap();
+    cfg.set_and_save(&path, "conversational_replies", "false")
+        .unwrap();
+    cfg.set_and_save(&path, "toolsets", "[\"core\", \"web\"]")
+        .unwrap();
+    assert!(cfg.set_and_save(&path, "bogus_key", "1").is_err());
+
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        saved,
+        "# my settings\nmodel = \"ggml-org/gemma-4-E2B-it-GGUF:Q4_0\"\ntts_enabled = true\nconversational_replies = false\ntoolsets = [\"core\", \"web\"]\n"
+    );
+    let reloaded = FernConfig::from_toml_str(&saved);
+    assert_eq!(reloaded.model, "ggml-org/gemma-4-E2B-it-GGUF:Q4_0");
+    assert!(!reloaded.conversational_replies && !cfg.conversational_replies);
+    assert_eq!(reloaded.toolsets, vec!["core", "web"]);
+    let shown = cfg.display_entries();
+    assert!(shown.iter().any(|(k, v)| *k == "api_key" && v == "(unset)"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn memory_and_config_commands_parse_and_apply() {
+    use fern::cli::apply_command;
+
+    assert_eq!(
+        parse_slash_command("/memory"),
+        Some(SlashCommand::MemoryList)
+    );
+    assert_eq!(
+        parse_slash_command("/memory set city Springfield, OH"),
+        Some(SlashCommand::MemorySet {
+            key: "city".into(),
+            value: "Springfield, OH".into()
+        })
+    );
+    assert_eq!(
+        parse_slash_command("/memory delete city"),
+        Some(SlashCommand::Forget { key: "city".into() })
+    );
+    assert_eq!(parse_slash_command("/config"), Some(SlashCommand::Config));
+    assert_eq!(
+        parse_slash_command("/config set tts_enabled true"),
+        Some(SlashCommand::ConfigSet {
+            key: "tts_enabled".into(),
+            value: "true".into()
+        })
+    );
+    assert!(matches!(
+        parse_slash_command("/memory set onlykey"),
+        Some(SlashCommand::Unknown(_))
+    ));
+
+    let tmp = std::env::temp_dir().join(format!("fern_memcmd_{}.json", std::process::id()));
+    let memory = MemoryStore::load(&tmp).unwrap();
+    let backend = Arc::new(MockBackend::new("ok"));
+    let mut model = Model::with_components(
+        backend as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    );
+    let mut config = FernConfig::default();
+    let mut run = |cmd: SlashCommand| {
+        apply_command(&mut model, &memory, &mut config, &cmd)
+            .unwrap()
+            .unwrap()
+            .join("\n")
+    };
+
+    assert!(run(SlashCommand::MemoryList).contains("no memories saved"));
+    run(SlashCommand::MemorySet {
+        key: "city".into(),
+        value: "Springfield".into(),
+    });
+    run(SlashCommand::MemorySet {
+        key: "city".into(),
+        value: "Springfield, OH".into(),
+    });
+    let listed = run(SlashCommand::MemoryList);
+    assert!(
+        listed.contains("city") && listed.contains("normal") && listed.contains("Springfield, OH"),
+        "{listed}"
+    );
+    run(SlashCommand::Forget { key: "city".into() });
+    assert!(run(SlashCommand::MemoryList).contains("no memories saved"));
+    assert!(run(SlashCommand::Config).contains("conversational_replies"));
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn schedule_questions_and_follow_ups_route_to_the_calendar() {
+    use fern::tools::follow_up_route;
+    let route = |q: &str| match try_fast_route(q) {
+        Some(FastRoute::ToolCalls(c)) => Some((c[0].name.clone(), c[0].arguments.clone())),
+        _ => None,
+    };
+    let week = json!({ "action": "upcoming", "days": 7 });
+    assert_eq!(
+        route("anything this week?"),
+        Some(("calendar".to_owned(), week.clone()))
+    );
+    assert_eq!(
+        route("what do I have tomorrow"),
+        Some(("calendar".to_owned(), json!({ "action": "tomorrow" })))
+    );
+    assert_eq!(
+        route("what's going on this weekend"),
+        Some(("calendar".to_owned(), week.clone()))
+    );
+    assert_eq!(route("what's going on in the news today"), None);
+    assert_eq!(route("anything else"), None);
+
+    let follow = |q: &str, prev: &str| follow_up_route(q, prev).map(|c| (c.name, c.arguments));
+    assert_eq!(
+        follow("anything else this week", "calendar"),
+        Some(("calendar".into(), week.clone()))
+    );
+    assert_eq!(
+        follow("what about tomorrow?", "calendar"),
+        Some(("calendar".into(), json!({ "action": "tomorrow" })))
+    );
+    assert_eq!(
+        follow("and next week", "calendar"),
+        Some((
+            "calendar".into(),
+            json!({ "action": "upcoming", "days": 14 })
+        ))
+    );
+    assert_eq!(
+        follow("anything else?", "calendar"),
+        Some(("calendar".into(), week))
+    );
+    assert_eq!(
+        follow("what about in Boston?", "weather"),
+        Some(("weather".into(), json!({ "location": "Boston" })))
+    );
+    assert_eq!(
+        follow("anything else", "reminders"),
+        Some(("reminders".into(), json!({ "action": "list" })))
+    );
+    assert_eq!(follow("tell me a joke", "calendar"), None);
+    assert_eq!(follow("anything else this week", "calculator"), None);
+}
+
+#[tokio::test]
+async fn follow_up_reuses_the_previous_turns_tool() {
+    let seen = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let seen_tool = Arc::clone(&seen);
+    let calendar = FnTool::new(
+        "calendar",
+        ToolSchema::new(
+            "calendar",
+            "Check your schedule",
+            json!({ "type": "object" }),
+        ),
+        move |args: serde_json::Value| {
+            seen_tool.lock().unwrap().push(args.clone());
+            Ok(ToolOutput::Direct(format!("events: {}", args["action"])))
+        },
+    );
+    let backend = Arc::new(MockBackend::new("you have dinner thursday"));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    )
+    .with_conversational_replies(true);
+    model.register_tool(calendar);
+
+    model.prompt("what's on my calendar today").await.unwrap();
+    model.prompt("anything else this week").await.unwrap();
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[1], json!({ "action": "upcoming", "days": 7 }));
+    // The LLM answered from the calendar data, not from nothing.
+    let last_call = backend.captured_calls().pop().unwrap();
+    assert!(
+        last_call
+            .last()
+            .unwrap()
+            .content
+            .contains("events: \"upcoming\"")
+    );
+}
+
+#[tokio::test]
+async fn context_is_only_sent_when_relevant() {
+    let battery = Dynamic::new("battery", || "12%, discharging".to_owned())
+        .with_keywords(["battery", "charge", "charging"]);
+    let app = Dynamic::new("active_app", || "Safari".to_owned()).with_keywords(["app"]);
+    let time = Dynamic::new("time", || "noon".to_owned());
+    assert!(!battery.is_relevant("hey whats up"));
+    assert!(battery.is_relevant("how's my Battery?"));
+    assert!(battery.is_relevant("am I charging"));
+    assert!(!app.is_relevant("what happened today"));
+    assert!(app.is_relevant("which app is open"));
+    assert!(time.is_relevant("anything"));
+
+    let backend = Arc::new(MockBackend::new("ok"));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    );
+    model.add_dynamic(time);
+    model.add_dynamic(battery);
+    model.prompt("tell me something fun").await.unwrap();
+    model.prompt("is my battery ok").await.unwrap();
+    let calls = backend.captured_calls();
+    let first = &calls[0].last().unwrap().content;
+    let second = &calls[1].last().unwrap().content;
+    assert!(
+        first.contains("time: noon") && !first.contains("battery"),
+        "{first}"
+    );
+    assert!(second.contains("battery: 12%"), "{second}");
+}
+
+#[test]
+fn emoji_policy_and_stripping() {
+    use fern::{
+        EmojiPolicy,
+        model::style::{EmojiStripper, strip_emoji},
+    };
+
+    assert_eq!(strip_emoji("sounds fun 🎉 enjoy ✨"), "sounds fun enjoy");
+    assert_eq!(strip_emoji("👋 hey there"), "hey there");
+    assert_eq!(strip_emoji("51°f → nice ☀️"), "51°f → nice");
+    assert_eq!(strip_emoji("👍🏽 done"), "done");
+
+    // Streaming: emoji split across chunks and the spaces they leave behind.
+    let mut s = EmojiStripper::new();
+    let out: String = ["nice ", "🎉", " see you ", "😊", " soon"]
+        .iter()
+        .map(|c| s.push(c))
+        .collect();
+    assert_eq!(out, "nice see you soon");
+
+    assert!(EmojiPolicy::Mirror.strips_for("hey"));
+    assert!(!EmojiPolicy::Mirror.strips_for("hey 😄"));
+    assert!(EmojiPolicy::Never.strips_for("hey 😄"));
+    assert!(!EmojiPolicy::Allow.strips_for("hey"));
+    assert_eq!(EmojiPolicy::parse("never"), Some(EmojiPolicy::Never));
+    assert_eq!(FernConfig::default().emoji, EmojiPolicy::Mirror);
+}
+
+#[tokio::test]
+async fn replies_lose_emoji_unless_the_user_used_one() {
+    let backend = Arc::new(MockBackend::new("have fun tonight 🎉"));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    );
+    assert_eq!(
+        model.prompt("going out later").await.unwrap(),
+        "have fun tonight"
+    );
+    let mut streamed = String::new();
+    let answer = model
+        .prompt_stream("going out later", |d| streamed.push_str(d))
+        .await
+        .unwrap();
+    assert_eq!(
+        (answer.as_str(), streamed.as_str()),
+        ("have fun tonight", "have fun tonight")
+    );
+    assert_eq!(
+        model.prompt("going out later 🥳").await.unwrap(),
+        "have fun tonight 🎉"
+    );
+}
+
+#[test]
+fn settings_registry_matches_the_config() {
+    use fern::settings::{SETTINGS, SettingKind, find, validate};
+
+    let cfg = FernConfig::default();
+    for spec in SETTINGS {
+        // Every registered key loads from TOML and reads back.
+        let mut probe = cfg.clone();
+        let sample = match spec.kind {
+            SettingKind::Bool => "true".to_owned(),
+            SettingKind::Choice(options) => options[options.len() - 1].to_owned(),
+            SettingKind::Number => "3".to_owned(),
+            SettingKind::List => "core, web".to_owned(),
+            SettingKind::Text | SettingKind::Secret => "x".to_owned(),
+        };
+        assert!(
+            probe.apply_pair(spec.key, &sample),
+            "apply_pair rejects {}",
+            spec.key
+        );
+        assert!(
+            cfg.raw_value(spec.key).is_some(),
+            "raw_value missing {}",
+            spec.key
+        );
+        assert!(
+            validate(spec, &sample).is_ok(),
+            "{} rejects {sample}",
+            spec.key
+        );
+    }
+    // Secrets are never displayed.
+    let mut secret = cfg.clone();
+    secret.apply_pair("caldav_password", "hunter2");
+    assert_eq!(secret.display_value("caldav_password"), "(set)");
+    assert_eq!(secret.raw_value("caldav_password").as_deref(), Some(""));
+
+    // Bad values are rejected before anything is written.
+    let emoji = find("emoji").unwrap();
+    assert!(validate(emoji, "maybe").is_err());
+    assert!(validate(find("tts_enabled").unwrap(), "yes").is_err());
+    assert!(validate(find("max_tokens").unwrap(), "lots").is_err());
+    let path = std::env::temp_dir().join(format!("fern_cfg_validate_{}.toml", std::process::id()));
+    let mut cfg2 = cfg.clone();
+    assert!(cfg2.set_and_save(&path, "emoji", "maybe").is_err());
+    assert!(!path.exists(), "nothing is written for invalid values");
+
+    let schema = fern::settings::json_schema();
+    assert_eq!(
+        schema["properties"].as_object().unwrap().len(),
+        SETTINGS.len()
+    );
 }
