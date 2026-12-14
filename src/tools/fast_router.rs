@@ -612,6 +612,11 @@ fn try_calendar_route(norm: &str) -> Option<ToolCall> {
         "remove ",
         "move ",
     ];
+    // Schedule questions that only name a time ("anything this week?",
+    // "what do I have tomorrow?", "what's going on this weekend?").
+    if let Some(call) = schedule_question_route(norm) {
+        return Some(call);
+    }
     let mentions_calendar = NOUNS.iter().any(|n| norm.contains(n));
     let is_question = QUESTION_STARTS.iter().any(|q| norm.starts_with(q))
         || norm.starts_with("upcoming")
@@ -634,6 +639,138 @@ fn try_calendar_route(norm: &str) -> Option<ToolCall> {
         name: "calendar".to_owned(),
         arguments,
     })
+}
+
+/// Calendar arguments for a time phrase in `norm`, if it names one.
+pub fn calendar_span(norm: &str) -> Option<serde_json::Value> {
+    let has = |phrase: &str| {
+        norm.split(|c: char| !c.is_alphanumeric() && c != '\'')
+            .collect::<Vec<_>>()
+            .join(" ")
+            .contains(phrase)
+    };
+    if has("next week") {
+        Some(json!({ "action": "upcoming", "days": 14 }))
+    } else if has("tomorrow") {
+        Some(json!({ "action": "tomorrow" }))
+    } else if has("this week")
+        || has("weekend")
+        || has("rest of the week")
+        || has("the week")
+        || has("next few days")
+        || has("coming up")
+        || has("upcoming")
+    {
+        Some(json!({ "action": "upcoming", "days": 7 }))
+    } else if has("today")
+        || has("tonight")
+        || has("this morning")
+        || has("this afternoon")
+        || has("this evening")
+        || has("later")
+    {
+        Some(json!({ "action": "today" }))
+    } else {
+        None
+    }
+}
+
+fn schedule_question_route(norm: &str) -> Option<ToolCall> {
+    const STARTS: [&str; 19] = [
+        "anything",
+        "is there anything",
+        "do i have anything",
+        "do i have",
+        "have i got",
+        "what do i have",
+        "what have i got",
+        "what's going on",
+        "whats going on",
+        "what is going on",
+        "what's happening",
+        "whats happening",
+        "what's planned",
+        "whats planned",
+        "what am i doing",
+        "am i busy",
+        "am i free",
+        "any plans",
+        "what are my plans",
+    ];
+    // Questions about the world, not the user's schedule.
+    const NOT_SCHEDULE: [&str; 9] = [
+        "news", "weather", "rain", "world", "stock", "market", "game", "score", "movie",
+    ];
+    if !STARTS.iter().any(|s| norm.starts_with(s)) || NOT_SCHEDULE.iter().any(|w| norm.contains(w))
+    {
+        return None;
+    }
+    Some(ToolCall {
+        name: "calendar".to_owned(),
+        arguments: calendar_span(norm)?,
+    })
+}
+
+/// Routes short follow-ups to the tool the previous turn used: after a calendar
+/// answer, "anything else this week?" or "what about tomorrow?" query the
+/// calendar again; after weather, "what about in boston?" asks for Boston; after
+/// reminders, "anything else?" lists them again.
+pub fn follow_up_route(query: &str, previous_tool: &str) -> Option<ToolCall> {
+    let norm = query
+        .trim()
+        .trim_end_matches(['?', '!', '.'])
+        .to_ascii_lowercase();
+    if norm.split_whitespace().count() > 8 {
+        return None;
+    }
+    const STARTERS: [&str; 13] = [
+        "anything",
+        "what about",
+        "how about",
+        "and ",
+        "what else",
+        "any more",
+        "anymore",
+        "more ",
+        "also",
+        "else",
+        "next",
+        "and what about",
+        "any others",
+    ];
+    let is_follow_up =
+        STARTERS.iter().any(|s| norm.starts_with(s)) || calendar_span(&norm).is_some();
+    if !is_follow_up {
+        return None;
+    }
+    let call = |name: &str, arguments: serde_json::Value| ToolCall {
+        name: name.to_owned(),
+        arguments,
+    };
+    match previous_tool {
+        "calendar" => {
+            let args = calendar_span(&norm).or_else(|| {
+                (norm.contains("else") || norm.contains("more") || norm.contains("other"))
+                    .then(|| json!({ "action": "upcoming", "days": 7 }))
+            })?;
+            Some(call("calendar", args))
+        }
+        "weather" => {
+            let original = query.trim().trim_end_matches(['?', '!', '.']);
+            let idx = norm.find(" in ").map(|i| i + 4).or_else(|| {
+                ["what about ", "how about ", "and "]
+                    .iter()
+                    .find_map(|s| norm.starts_with(s).then_some(s.len()))
+            })?;
+            let location = original.get(idx..)?.trim();
+            (!location.is_empty() && calendar_span(&norm).is_none())
+                .then(|| call("weather", json!({ "location": location })))
+        }
+        "reminders" if norm.contains("else") || norm.contains("more") || norm.contains("other") => {
+            Some(call("reminders", json!({ "action": "list" })))
+        }
+        _ => None,
+    }
 }
 
 /// "make a note that ...", "note: ...", "jot down ..." -> Notes.
@@ -1058,7 +1195,47 @@ fn try_calculator_route(original: &str, norm: &str) -> Option<ToolCall> {
         });
     }
 
+    // Units, currencies, percentages, and conversions ("12cm + 34m", "what's 5 km
+    // in miles", "15% of 84"): route only if the calculator can evaluate it.
+    let mut expr = original.trim().trim_end_matches(['?', '!', '.']).trim();
+    let lower = expr.to_ascii_lowercase();
+    for prefix in [
+        "what's ",
+        "whats ",
+        "what is ",
+        "how much is ",
+        "how many ",
+        "convert ",
+    ] {
+        if lower.starts_with(prefix) {
+            expr = expr[prefix.len()..].trim();
+            break;
+        }
+    }
+    let lower = expr.to_ascii_lowercase();
+    let has_digit = lower.bytes().any(|b| b.is_ascii_digit());
+    let has_op = lower
+        .bytes()
+        .any(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'^' | b'%'))
+        || [" in ", " to ", " of ", " as "]
+            .iter()
+            .any(|w| lower.contains(w));
+    if has_digit && has_op && calculator_accepts(expr) {
+        return Some(ToolCall {
+            name: "calculator".to_owned(),
+            arguments: json!({ "expression": expr }),
+        });
+    }
+
     None
+}
+
+/// Whether the calculator engine can evaluate `expr` (cheap: microseconds).
+fn calculator_accepts(expr: &str) -> bool {
+    thread_local! {
+        static CALC: crate::tools::CalculatorTool = crate::tools::CalculatorTool::new();
+    }
+    CALC.with(|calc| calc.eval_expression(expr).is_ok())
 }
 
 /// Converts an instant deterministic reply into a [`ToolExecution`] for uniform logging/history.
