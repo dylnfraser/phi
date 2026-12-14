@@ -37,6 +37,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::{
     BackendHealth, FernConfig, FernError, LlmBackend, Model, TokenUsage, TurnMetrics,
     cli::{
+        history,
         repl::{COMMANDS, SlashCommand, activity_label, apply_command, parse_slash_command},
         theme::{self, accent, accent_alt, dim, error, muted, subtle, surface, text, warn},
     },
@@ -104,8 +105,7 @@ pub async fn run_tui(
             .unwrap_or(false)
     })));
 
-    // Input history lives next to the memory file.
-    let history_path = config.memory_path.with_file_name("input_history.jsonl");
+    let history_path = history::history_path(&config);
     let worker = tokio::spawn(worker(
         Session {
             model,
@@ -688,8 +688,6 @@ const ERROR_MARK: &str = "✕";
 const INDENT: &str = "  ";
 /// Most lines of text the input box grows to before scrolling.
 const INPUT_MAX_ROWS: u16 = 5;
-/// Input history entries kept between sessions.
-const HISTORY_LIMIT: usize = 1000;
 /// Cells in the context gauge on the input box's bottom border.
 const GAUGE_CELLS: usize = 10;
 
@@ -1570,47 +1568,15 @@ impl App {
         }
     }
 
-    /// Loads saved input history (most recent [`HISTORY_LIMIT`] entries) and
-    /// saves new entries to `path` from now on. A file that has grown well
-    /// past the limit is rewritten with just the kept entries.
+    /// Loads saved input history and saves new entries to `path` from now on.
     fn load_history(&mut self, path: std::path::PathBuf) {
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            let entries: Vec<String> = raw
-                .lines()
-                .filter_map(|l| serde_json::from_str::<String>(l).ok())
-                .collect();
-            let skip = entries.len().saturating_sub(HISTORY_LIMIT);
-            self.history = entries[skip..].to_vec();
-            if skip > HISTORY_LIMIT {
-                let kept: String = self
-                    .history
-                    .iter()
-                    .filter_map(|e| serde_json::to_string(e).ok())
-                    .map(|l| l + "\n")
-                    .collect();
-                let _ = std::fs::write(&path, kept);
-            }
-        }
+        self.history = history::load(&path);
         self.history_path = Some(path);
     }
 
     fn save_history_entry(&self, entry: &str) {
-        use std::io::Write as _;
-        let Some(path) = &self.history_path else {
-            return;
-        };
-        let Ok(line) = serde_json::to_string(entry) else {
-            return;
-        };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        {
-            let _ = writeln!(file, "{line}");
+        if let Some(path) = &self.history_path {
+            history::append(path, entry);
         }
     }
 

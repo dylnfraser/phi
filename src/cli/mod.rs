@@ -1,4 +1,5 @@
 pub mod doctor;
+pub mod history;
 pub mod repl;
 pub mod server;
 pub mod theme;
