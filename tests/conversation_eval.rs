@@ -1339,6 +1339,22 @@ async fn real_sessions_end_in_the_right_state() {
             ],
         ),
         (
+            "items named by their place in a list",
+            vec![
+                (
+                    "add yoga to my calendar tomorrow at 7am",
+                    has_event("yoga", tomorrow, (7, 0)),
+                ),
+                (
+                    "add lunch with ana to my calendar tomorrow at noon",
+                    has_event("lunch with ana", tomorrow, (12, 0)),
+                ),
+                ("what do i have tomorrow", any()),
+                // Not the item just added: the first in the list.
+                ("cancel the first one", no_event("yoga")),
+            ],
+        ),
+        (
             "a song by name",
             vec![
                 (

@@ -1162,7 +1162,7 @@ impl Needle {
 
         let mut resolved = Vec::with_capacity(calls.len());
         for call in calls {
-            let call = self.with_memory_references(call);
+            let call = with_list_references(self.with_memory_references(call));
             resolved.push(self.with_screen_references(call).await);
         }
         let calls = resolved;
@@ -1282,6 +1282,7 @@ async fn run_call(
     if let (Some(cache), Some((key, _))) = (&cache, &key)
         && let Some(output) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(key)
     {
+        super::lists::remember(&call.name, output.as_str());
         return ToolExecution {
             arguments: call.arguments.clone(),
             external: super::manifest::for_tool(tool.as_ref()).external,
@@ -1313,6 +1314,10 @@ async fn run_call(
             false,
         ),
     };
+    // A list ("events (today): ...") is remembered for "the second one".
+    if ok && !writes {
+        super::lists::remember(&call.name, output.as_str());
+    }
     // Always take the undo slot so a stale entry can't leak into a later call.
     let undo = tool.take_undo().filter(|_| ok && writes);
     ToolExecution {
@@ -1323,6 +1328,36 @@ async fn run_call(
         arguments,
         external: super::manifest::for_tool(tool.as_ref()).external,
     }
+}
+
+/// `call` with a title that names an item of the last list by its place
+/// ("cancel the second one") replaced by that item's title, plus its start
+/// time for events (so two with the same name stay apart).
+fn with_list_references(mut call: ToolCall) -> ToolCall {
+    if !matches!(call.name.as_str(), "calendar" | "reminders") {
+        return call;
+    }
+    let Some(args) = call.arguments.as_object_mut() else {
+        return call;
+    };
+    let Some(item) = args
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|t| super::lists::item(&call.name, t))
+    else {
+        return call;
+    };
+    args.insert("title".to_owned(), serde_json::Value::String(item.title));
+    if let Some(start) = item.start
+        && !args.contains_key("start")
+        && call.name == "calendar"
+    {
+        args.insert(
+            "start".to_owned(),
+            serde_json::Value::String(start.format("%Y-%m-%d %H:%M").to_string()),
+        );
+    }
+    call
 }
 
 /// `msg` without script internals: "30:39: execution error: Spotify got an

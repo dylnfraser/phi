@@ -1016,6 +1016,11 @@ impl Model {
             self.set_router("re-check");
             return Ok((self.needle.execute_calls(vec![call]).await?, None));
         }
+        // "cancel the first one" after a list: that item.
+        if let Some(call) = list_item_call(req) {
+            self.set_router("follow-up");
+            return Ok((self.needle.execute_calls(vec![call]).await?, None));
+        }
         // "i already paid rent": a reminder named and said to be done.
         if let Some(call) = self.named_item_done(req) {
             self.set_router("follow-up");
@@ -1281,7 +1286,8 @@ impl Model {
         // plants reminder) is about that one, not the item in play.
         let names_another = mentioned
             .as_ref()
-            .is_some_and(|(_, title)| self.recent_items.last().map(|(_, t)| t) != Some(title));
+            .is_some_and(|(_, title)| self.recent_items.last().map(|(_, t)| t) != Some(title))
+            || crate::tools::lists::reference_in(req).is_some();
         let in_play = self
             .last_item
             .clone()
@@ -2960,6 +2966,38 @@ pub fn rename_follow_up(req: &str) -> Option<String> {
 }
 
 /// Appended when a reply claims a change that didn't happen.
+/// "cancel the first one", "mark number 2 done" right after a list of events
+/// or reminders: a delete or completion of that item. Other changes ("move
+/// the second one to 5") go to the model, which gets the item by its place.
+fn list_item_call(req: &str) -> Option<ToolCall> {
+    use crate::tools::lists::{last_item, reference_in};
+    let reference = reference_in(req)?;
+    let (tool, item) = last_item(&reference)?;
+    let lower = req.to_lowercase();
+    let deletes = ["cancel", "delete", "remove", "drop", "scrap", "get rid of"]
+        .iter()
+        .any(|w| lower.contains(w));
+    let completes = tool == "reminders"
+        && ["done", "complete", "check off", "finished", "mark"]
+            .iter()
+            .any(|w| lower.contains(w));
+    let action = if completes && !deletes {
+        "complete"
+    } else if deletes {
+        "delete"
+    } else {
+        return None;
+    };
+    let mut args = json!({ "action": action, "title": item.title });
+    if let Some(start) = item.start {
+        args["start"] = json!(start.format("%Y-%m-%d %H:%M").to_string());
+    }
+    Some(ToolCall {
+        name: tool,
+        arguments: args,
+    })
+}
+
 /// Whether the user said `day` ("thursday", "the 17th") in `said`: each of
 /// its words by its first three letters ("thurs" counts), numbers as they are.
 fn day_was_said(day: &str, said: &str) -> bool {

@@ -31,26 +31,32 @@ pub fn remember_links(links: Vec<String>) {
 
 /// The link at a place in the latest list: "2", "#2", "second", "the 2nd one".
 pub fn recent_link(reference: &str) -> Option<String> {
+    let links = RECENT_LINKS.lock().unwrap_or_else(|p| p.into_inner());
+    let n = place_in_list(reference, links.len())?;
+    links.get(n.checked_sub(1)?).cloned()
+}
+
+/// The place in a list of `len` items `reference` names: "2", "#2", "the
+/// second one", "number 3", "the last one". Counted from 1.
+pub fn place_in_list(reference: &str, len: usize) -> Option<usize> {
     let r = reference.trim().to_lowercase();
     let r = r
         .trim_start_matches("the ")
+        .trim_start_matches("number ")
         .trim_end_matches(" one")
-        .trim_start_matches('#');
+        .trim_end_matches(" item")
+        .trim_start_matches('#')
+        .trim();
     const ORDINALS: [&str; 10] = [
         "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
         "tenth",
     ];
-    let n = r
-        .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+    r.trim_end_matches(|c: char| c.is_ascii_alphabetic())
         .parse::<usize>()
         .ok()
+        .filter(|n| *n >= 1 && (r.chars().all(|c| c.is_ascii_digit()) || r.len() <= 4))
         .or_else(|| ORDINALS.iter().position(|o| *o == r).map(|i| i + 1))
-        .or_else(|| (r == "last").then(|| RECENT_LINKS.lock().map_or(0, |l| l.len())))?;
-    RECENT_LINKS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(n.checked_sub(1)?)
-        .cloned()
+        .or_else(|| (r == "last" && len > 0).then_some(len))
 }
 
 /// Whether `ip` is on this machine or a private network.

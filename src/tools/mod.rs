@@ -4,6 +4,7 @@ pub mod dev;
 pub mod fast_router;
 pub mod heads;
 pub mod learned;
+pub mod lists;
 pub mod manifest;
 pub mod needle;
 pub mod productivity;
