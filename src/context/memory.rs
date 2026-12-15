@@ -403,7 +403,7 @@ impl MemoryTool {
     pub fn new(store: MemoryStore) -> Self {
         let schema = ToolSchema::new(
             "memory",
-            "Save, list, delete, or prune persistent personal facts about the user (supports permanent 'core' facts, 'normal' facts, or expiring 'ephemeral' facts with 'expires').",
+            "Save, list, delete, or prune persistent personal facts about the user, like preferences or birthdays (supports permanent 'core' facts, 'normal' facts, or expiring 'ephemeral' facts with 'expires'). Not for things to do: those are reminders.",
             json!({
                 "type": "object",
                 "properties": {

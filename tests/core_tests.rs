@@ -4734,3 +4734,42 @@ async fn the_media_tool_plays_pauses_and_plays_by_name() {
         vec!["Play", "Pause", "PlayPause", "play lofi beats"]
     );
 }
+
+#[test]
+fn half_instant_compound_requests_go_to_the_model_whole() {
+    // Only the reminder half is instant: routing the whole as a reminder
+    // would drop the event.
+    assert!(
+        fern::tools::try_fast_route("add dentist friday at 2 and remind me thursday to confirm")
+            .is_none()
+    );
+    // Both halves instant: both calls.
+    match fern::tools::try_fast_route("pause the music and set a timer for 5 minutes") {
+        Some(FastRoute::ToolCalls(calls)) => assert_eq!(calls.len(), 2),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn creating_a_named_event_passes_the_checks_without_the_word_calendar() {
+    use fern::tools::needle::validate_call;
+    let create = |title: &str| ToolCall {
+        name: "calendar".to_owned(),
+        arguments: json!({ "action": "create", "title": title, "start": "friday at 2" }),
+    };
+    let q = "add dentist friday at 2 and remind me thursday to confirm";
+    assert_eq!(validate_call(&create("dentist"), q), Some(true));
+    // A reminder's wording isn't an event to create.
+    assert_eq!(
+        validate_call(&create("confirm"), "remind me friday at 2 to confirm"),
+        Some(false)
+    );
+}
+
+#[test]
+fn a_leading_its_reads_as_it_is() {
+    match fern::tools::try_fast_route("its too quiet") {
+        Some(FastRoute::ToolCalls(c)) => assert_eq!(c[0].arguments["action"], "up"),
+        other => panic!("{other:?}"),
+    }
+}

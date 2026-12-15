@@ -1067,7 +1067,10 @@ pub fn validate_call(call: &ToolCall, query: &str) -> Option<bool> {
             if k.contains(' ') {
                 padded.contains(&format!(" {} ", k.trim()))
             } else {
-                words.iter().any(|w| w.starts_with(k))
+                // A typo of the word ("opne safari") still counts.
+                words
+                    .iter()
+                    .any(|w| w.starts_with(k) || crate::tools::fast_router::near_word(w, k))
             }
         });
         // A change to a named calendar event or reminder ("cancel the
@@ -1077,7 +1080,13 @@ pub fn validate_call(call: &ToolCall, query: &str) -> Option<bool> {
             && !matches!(action, "create" | "")
             && grounded_arg("title")
             && crate::tools::fast_router::asks_to_change(query);
-        if !mentioned && !changes_named_item {
+        // Creating a named event: its title right after a creating verb
+        // ("add dentist friday at 2", "book lunch with ana", "set up a
+        // meeting with jo"), not after "remind me to".
+        let creates_named_event = call.name == "calendar"
+            && action == "create"
+            && text("title").is_some_and(|title| follows_creating_verb(query, title));
+        if !mentioned && !changes_named_item && !creates_named_event {
             return Some(false);
         }
     }
@@ -1206,6 +1215,24 @@ fn level_said(level: u32, query: &str) -> bool {
     words.iter().any(|w| synonyms.contains(w))
 }
 
+/// Whether `title` comes right after a creating verb in `query`, give or
+/// take an article: "add dentist", "book lunch with ana", "set up a meeting".
+fn follows_creating_verb(query: &str, title: &str) -> bool {
+    const VERBS: &[&str] = &[
+        "add", "put", "book", "schedule", "plan", "set up", "create", "make",
+    ];
+    let query = query.to_lowercase();
+    let title = title.trim().to_lowercase();
+    if title.is_empty() {
+        return false;
+    }
+    VERBS.iter().any(|verb| {
+        ["", "a ", "an ", "the ", "my "]
+            .iter()
+            .any(|article| query.contains(&format!("{verb} {article}{title}")))
+    })
+}
+
 /// Whether a call only reads information (so a wrong call is harmless).
 /// Unknown and custom tools are treated as having side effects.
 pub fn is_read_only_call(call: &ToolCall) -> bool {
@@ -1307,10 +1334,13 @@ fn rank_tokens(text: &str) -> Vec<String> {
 /// Two words match when equal or when they share a 4+ character prefix
 /// ("reminders"/"remind", "meetings"/"meeting").
 fn words_match(a: &str, b: &str) -> bool {
-    a == b || {
-        let n = a.len().min(b.len());
-        n >= 4 && a.as_bytes()[..n.min(5)] == b.as_bytes()[..n.min(5)]
-    }
+    a == b
+        || {
+            let n = a.len().min(b.len());
+            n >= 4 && a.as_bytes()[..n.min(5)] == b.as_bytes()[..n.min(5)]
+        }
+        // A typo of the word ("timr", "opne") still counts.
+        || crate::tools::fast_router::near_word(a, b)
 }
 
 /// Ranks tools by keyword overlap between `query` and each tool's id,
@@ -1339,7 +1369,12 @@ pub fn rank_tools_lexical<'a>(
                 .filter(|q| tool_words.iter().any(|t| words_match(q, t)))
                 .count() as u32;
             if let Some(keywords) = intent_keywords(id)
-                && keywords.iter().any(|k| query_lower.contains(k))
+                && keywords.iter().any(|k| {
+                    query_lower.contains(k)
+                        || query_words
+                            .iter()
+                            .any(|w| crate::tools::fast_router::near_word(w, k.trim()))
+                })
             {
                 score += 3;
             }
@@ -1356,7 +1391,7 @@ pub fn rank_tools_lexical<'a>(
 /// Words that show a message is about `tool` (matched as word starts).
 pub fn intent_keywords(tool: &str) -> Option<&'static [&'static str]> {
     Some(match tool {
-        "reminders" => &["remind", "todo", "to-do", "to do", "task"],
+        "reminders" => &["remind", "todo", "to-do", "to do", "task", "let me forget"],
         "calendar" => &[
             "calendar",
             "cal ",
@@ -1368,6 +1403,7 @@ pub fn intent_keywords(tool: &str) -> Option<&'static [&'static str]> {
             "schedule",
             "appointment",
             "agenda",
+            "book",
             "busy",
             "free",
             "week",
@@ -1413,6 +1449,7 @@ pub fn intent_keywords(tool: &str) -> Option<&'static [&'static str]> {
         "volume" => &["volume", "mute", "loud", "quiet", "sound", "audio"],
         "media_control" => &[
             "play", "pause", "song", "track", "music", "skip", "spotify", "playing", "listen",
+            "tunes",
         ],
         "system_state" => &["lock", "sleep", "display", "screen off"],
         "app_control" => &[

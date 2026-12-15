@@ -29,18 +29,27 @@ pub fn try_fast_route(query: &str) -> Option<FastRoute> {
     // when every sub-clause is deterministically routable.
     if let Some(clauses) = split_compound_clauses(trimmed) {
         let mut combined_calls = Vec::new();
-        let mut all_routable = true;
+        let mut routable = 0;
+        // Clauses that are requests of their own: at least three words
+        // (not a fragment like "5 minutes" in "an hour and 5 minutes").
+        let mut requests = 0;
+        let count = clauses.len();
         for clause in clauses {
-            match route_single_clause(clause) {
-                Some(FastRoute::ToolCalls(calls)) => combined_calls.extend(calls),
-                _ => {
-                    all_routable = false;
-                    break;
-                }
+            if let Some(FastRoute::ToolCalls(calls)) = route_single_clause(clause) {
+                combined_calls.extend(calls);
+                routable += 1;
+            } else if clause.split_whitespace().count() >= 3 {
+                requests += 1;
             }
         }
-        if all_routable && !combined_calls.is_empty() {
+        if routable == count && !combined_calls.is_empty() {
             return Some(FastRoute::ToolCalls(combined_calls));
+        }
+        // Two requests, only some of which are instant ("add dentist friday
+        // at 2 and remind me thursday to confirm"): routing the whole message
+        // as one would do just part of it. The tool model handles both.
+        if routable > 0 && routable + requests == count {
+            return None;
         }
     }
 
@@ -273,7 +282,11 @@ fn try_volume_route(norm: &str) -> Option<ToolCall> {
         | "turn the volume up a little"
         | "turn the volume up a bit"
         | "turn it up a little"
-        | "crank it up" => {
+        | "crank it up"
+        | "too quiet"
+        | "it's too quiet"
+        | "i can't hear it"
+        | "i cant hear it" => {
             return Some(ToolCall {
                 name: "volume".to_owned(),
                 arguments: json!({ "action": "up" }),
@@ -2501,10 +2514,14 @@ pub fn asks_for_now(query: &str) -> bool {
 /// [`schedule_lookup`] spells those out too ("any mtgs tmr"). Typos are only
 /// fixed for days, months, and scheduling words (see [`correct_typo`]).
 pub fn expand_shorthand(text: &str) -> String {
-    // "ad yoga to my calendar": a request can't start with the noun "ad".
+    // A request can't start with the noun "ad" ("ad yoga to my calendar"),
+    // and a message starting "its" means "it's" ("its too quiet").
     let text = match text.trim_start().split_once(' ') {
         Some((first, rest)) if first.eq_ignore_ascii_case("ad") && !rest.trim().is_empty() => {
             format!("add {rest}")
+        }
+        Some((first, rest)) if first.eq_ignore_ascii_case("its") && !rest.trim().is_empty() => {
+            format!("it's {rest}")
         }
         _ => text.to_owned(),
     };
@@ -2711,6 +2728,18 @@ pub fn correct_typo(word: &str) -> Option<&'static str> {
 
 /// Edit distance counting insertions, deletions, substitutions, and swaps
 /// of two neighboring letters (optimal string alignment).
+/// Whether two words are the same but for a typo: at least four letters,
+/// the same first letter, and one letter off (a swap counts as one): "opne"
+/// and "open", "timr" and "timer", "remnd" and "remind".
+pub fn near_word(a: &str, b: &str) -> bool {
+    a.len() >= 4
+        && b.len() >= 4
+        && a.as_bytes()[0] == b.as_bytes()[0]
+        && a.is_ascii()
+        && b.is_ascii()
+        && edit_distance(a, b) <= 1
+}
+
 fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<u8> = a.bytes().collect();
     let b: Vec<u8> = b.bytes().collect();

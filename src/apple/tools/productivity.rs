@@ -87,7 +87,7 @@ impl RemindersTool {
         Self {
             schema: ToolSchema::new(
                 "reminders",
-                "Create, list, complete, reschedule, rename, or delete tasks in Apple Reminders (with optional due date, list name, and notes).",
+                "Create, list, complete, reschedule, rename, or delete tasks in Apple Reminders (with optional due date, list name, and notes): things to do, like \"don't let me forget to water the plants tonight\".",
                 json!({
                     "type": "object",
                     "properties": {
