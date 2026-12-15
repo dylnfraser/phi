@@ -1282,7 +1282,6 @@ async fn run_call(
     if let (Some(cache), Some((key, _))) = (&cache, &key)
         && let Some(output) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(key)
     {
-        super::lists::remember(&call.name, output.as_str());
         return ToolExecution {
             arguments: call.arguments.clone(),
             external: super::manifest::for_tool(tool.as_ref()).external,
@@ -1314,10 +1313,6 @@ async fn run_call(
             false,
         ),
     };
-    // A list ("events (today): ...") is remembered for "the second one".
-    if ok && !writes {
-        super::lists::remember(&call.name, output.as_str());
-    }
     // Always take the undo slot so a stale entry can't leak into a later call.
     let undo = tool.take_undo().filter(|_| ok && writes);
     ToolExecution {

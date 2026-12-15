@@ -13,7 +13,11 @@ pub struct Listed {
     pub start: Option<NaiveDateTime>,
 }
 
-static LAST_LIST: Mutex<Option<(String, Vec<Listed>)>> = Mutex::new(None);
+/// The last list, when it was shown, and which tool listed it.
+static LAST_LIST: Mutex<Option<(std::time::Instant, String, Vec<Listed>)>> = Mutex::new(None);
+
+/// How long "the second one" can mean an item of the last list.
+const LIST_LIFETIME: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// The items in a list `tool` returned: events ("events (today): Gym
 /// (2026-12-15 07:00); ...") or reminders ("open reminders: a, b, c").
@@ -74,7 +78,8 @@ fn split_outside_parens(text: &str) -> Vec<&str> {
 pub fn remember(tool: &str, output: &str) {
     let items = parse(tool, output);
     if !items.is_empty() {
-        *LAST_LIST.lock().unwrap_or_else(|p| p.into_inner()) = Some((tool.to_owned(), items));
+        *LAST_LIST.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((std::time::Instant::now(), tool.to_owned(), items));
     }
 }
 
@@ -90,13 +95,17 @@ pub fn reference_in(text: &str) -> Option<String> {
         .split(|c: char| !c.is_alphanumeric() && c != '#')
         .filter(|w| !w.is_empty())
         .collect();
+    // Only an explicit pointer: "the first one", "number 2" ("first thing
+    // tomorrow" and "what I added last" aren't).
     words.iter().enumerate().find_map(|(i, w)| {
+        let prev = if i > 0 { words[i - 1] } else { "" };
         let next = words.get(i + 1).copied().unwrap_or("");
         if PLACES.contains(w)
-            && matches!(next, "one" | "item" | "event" | "reminder" | "thing" | "")
+            && prev == "the"
+            && matches!(next, "one" | "item" | "event" | "reminder")
         {
             Some(format!("the {w} one"))
-        } else if *w == "number" && next.chars().all(|c| c.is_ascii_digit()) && !next.is_empty() {
+        } else if *w == "number" && !next.is_empty() && next.chars().all(|c| c.is_ascii_digit()) {
             Some(next.to_owned())
         } else {
             None
@@ -110,7 +119,8 @@ pub fn last_item(reference: &str) -> Option<(String, Listed)> {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .as_ref()
-        .map(|(t, _)| t.clone())?;
+        .filter(|(at, ..)| at.elapsed() < LIST_LIFETIME)
+        .map(|(_, t, _)| t.clone())?;
     item(&tool, reference).map(|i| (tool, i))
 }
 
@@ -118,8 +128,8 @@ pub fn last_item(reference: &str) -> Option<(String, Listed)> {
 /// place ("the second one", "2", "the last one").
 pub fn item(tool: &str, reference: &str) -> Option<Listed> {
     let last = LAST_LIST.lock().unwrap_or_else(|p| p.into_inner());
-    let (listed_by, items) = last.as_ref()?;
-    if listed_by != tool {
+    let (at, listed_by, items) = last.as_ref()?;
+    if listed_by != tool || at.elapsed() >= LIST_LIFETIME {
         return None;
     }
     let n = super::reading::place_in_list(reference, items.len())?;
@@ -159,6 +169,11 @@ mod tests {
         );
         assert_eq!(reference_in("mark number 2 done").as_deref(), Some("2"));
         assert_eq!(reference_in("first aid class at 6"), None);
+        assert_eq!(
+            reference_in("remind me to drop off the package first thing tomorrow"),
+            None
+        );
+        assert_eq!(reference_in("cancel what i added last"), None);
         // Not a list: nothing changes.
         remember("reminders", "added reminder 'x'");
         assert_eq!(item("reminders", "1").unwrap().title, "pay rent");

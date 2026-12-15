@@ -1986,6 +1986,11 @@ impl Model {
 
     /// Records this turn's confirmed changes, returning the previous turn's.
     fn note_changes(&mut self, request: &str, executions: &[ToolExecution]) -> Vec<String> {
+        // A list shown this turn ("events (today): ...") is what "the second
+        // one" means next (lookups Fern makes on its own don't count).
+        for e in executions.iter().filter(|e| !e.changed) {
+            crate::tools::lists::remember(&e.tool, e.output.as_str());
+        }
         self.turn_calls = executions
             .iter()
             .filter(|e| {
@@ -2971,19 +2976,35 @@ pub fn rename_follow_up(req: &str) -> Option<String> {
 /// the second one to 5") go to the model, which gets the item by its place.
 fn list_item_call(req: &str) -> Option<ToolCall> {
     use crate::tools::lists::{last_item, reference_in};
+    let lower = req.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let has = |w: &str| words.contains(&w);
+    // A request to make something new isn't about the list.
+    if [
+        "remind", "add", "create", "schedule", "book", "set", "make", "put",
+    ]
+    .iter()
+    .any(|w| has(w))
+    {
+        return None;
+    }
     let reference = reference_in(req)?;
     let (tool, item) = last_item(&reference)?;
-    let lower = req.to_lowercase();
-    let deletes = ["cancel", "delete", "remove", "drop", "scrap", "get rid of"]
+    let deletes = ["cancel", "delete", "remove", "drop", "scrap"]
         .iter()
-        .any(|w| lower.contains(w));
+        .any(|w| has(w))
+        || lower.contains("get rid of");
     let completes = tool == "reminders"
-        && ["done", "complete", "check off", "finished", "mark"]
+        && (["done", "complete", "completed", "finished"]
             .iter()
-            .any(|w| lower.contains(w));
+            .any(|w| has(w))
+            || lower.contains("check off"));
     let action = if completes && !deletes {
         "complete"
-    } else if deletes {
+    } else if deletes && !completes {
         "delete"
     } else {
         return None;
@@ -3669,5 +3690,24 @@ mod day_said_tests {
         assert!(day_was_said("thursday", "the thurs one"));
         assert!(day_was_said("Dec 17", "the one on dec 17th"));
         assert!(!day_was_said("Tuesday", "ok cool\nmove the gym to 8am"));
+    }
+}
+
+#[cfg(test)]
+mod list_reference_tests {
+    use super::list_item_call;
+
+    #[test]
+    fn new_requests_are_never_about_a_listed_item() {
+        // Whatever list was shown last, these must not touch it.
+        for req in [
+            "remind me to drop off the package first thing tomorrow",
+            "remind me to go to the market first thing",
+            "cancel what i added last",
+            "add the first one to my calendar",
+            "delete my 3pm",
+        ] {
+            assert!(list_item_call(req).is_none(), "{req}");
+        }
     }
 }

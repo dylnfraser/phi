@@ -51,10 +51,15 @@ pub fn place_in_list(reference: &str, len: usize) -> Option<usize> {
         "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
         "tenth",
     ];
-    r.trim_end_matches(|c: char| c.is_ascii_alphabetic())
+    // "2" or "2nd", never "3pm" or "5k".
+    let digits = ["st", "nd", "rd", "th"]
+        .iter()
+        .find_map(|suffix| r.strip_suffix(suffix))
+        .unwrap_or(r);
+    digits
         .parse::<usize>()
         .ok()
-        .filter(|n| *n >= 1 && (r.chars().all(|c| c.is_ascii_digit()) || r.len() <= 4))
+        .filter(|n| *n >= 1)
         .or_else(|| ORDINALS.iter().position(|o| *o == r).map(|i| i + 1))
         .or_else(|| (r == "last" && len > 0).then_some(len))
 }
