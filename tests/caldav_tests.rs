@@ -579,6 +579,21 @@ END:VCALENDAR\r\n";
     );
     assert_eq!(uids(match_events(&events, |e| e, "sam call", None)), ["2"]);
     assert!(match_events(&events, |e| e, "", None).is_empty());
+    // A day without a time ("the one on the 15th"): any event that day.
+    // (The caller fetches just that day; here, the 15th's events.)
+    let day: Vec<_> = events.iter().take(3).cloned().collect();
+    let morning = local(2026, 12, 15, 9, 0);
+    assert!(match_events(&day, |e| e, "sync", Some(morning)).is_empty());
+    assert_eq!(
+        uids(fern::tools::caldav::match_events_in(
+            &day,
+            |e| e,
+            "sync",
+            Some(morning),
+            true
+        )),
+        ["3"]
+    );
 
     // One match is picked; several are listed for the user.
     let one = single_event(vec![1], "x", None, |n| n.to_string()).unwrap();

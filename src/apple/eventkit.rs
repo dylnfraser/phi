@@ -154,6 +154,8 @@ impl ReminderInfo {
 pub struct EventQuery {
     pub title: Option<String>,
     pub at: Option<NaiveDateTime>,
+    /// `at` only names a day: any event that day, not just near its time.
+    pub whole_day: bool,
 }
 
 /// Creates the event, then reads it back from the store so the reply reflects
@@ -420,7 +422,7 @@ mod imp {
             }
         };
         let mut events: Vec<EventItem> = manager.fetch_events(from, to, None).map_err(err)?;
-        if let Some(at) = query.at {
+        if let Some(at) = query.at.filter(|_| !query.whole_day) {
             // Events starting within 30 minutes of the time, closest first.
             let at = to_local(at)?;
             events.retain(|e| (e.start_date - at).num_minutes().abs() <= 30);

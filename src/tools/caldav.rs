@@ -629,8 +629,20 @@ pub fn match_events<'a, T>(
     title: &str,
     at: Option<NaiveDateTime>,
 ) -> Vec<&'a T> {
+    match_events_in(items, event, title, at, false)
+}
+
+/// [`match_events`], where `whole_day` means `at` only names a day: any
+/// event in `items` counts, not just those near its time.
+pub fn match_events_in<'a, T>(
+    items: &'a [T],
+    event: impl Fn(&T) -> &IcalComponent,
+    title: &str,
+    at: Option<NaiveDateTime>,
+    whole_day: bool,
+) -> Vec<&'a T> {
     let mut pool: Vec<&T> = items.iter().collect();
-    if let Some(at) = at {
+    if let Some(at) = at.filter(|_| !whole_day) {
         let gap = |item: &&T| {
             event(item)
                 .start()
@@ -1239,8 +1251,10 @@ impl CalDavCalendarTool {
         collection: &str,
         id: Option<&str>,
         title: &str,
-        at: Option<NaiveDateTime>,
+        at: Option<(NaiveDateTime, bool)>,
     ) -> Result<Found, String> {
+        let whole_day = at.is_some_and(|(_, day)| day);
+        let at = at.map(|(at, _)| at);
         if let Some(id) = id {
             return self
                 .find_by_uid(collection, id)
@@ -1259,7 +1273,7 @@ impl CalDavCalendarTool {
                     )
                     .await?,
             );
-            let matches = match_events(&day, |f| &f.event, title, Some(at));
+            let matches = match_events_in(&day, |f| &f.event, title, Some(at), whole_day);
             // A guessed time shouldn't hide an event whose title matches.
             if !matches.is_empty() || title.is_empty() {
                 let matches = matches.into_iter().cloned().collect();
@@ -1432,7 +1446,10 @@ impl Tool for CalDavCalendarTool {
                         }
                         _ => {}
                     }
-                    let at = start.as_deref().map(parse_datetime_input).transpose()?;
+                    let at = start
+                        .as_deref()
+                        .map(crate::tools::productivity::parse_narrowing)
+                        .transpose()?;
                     let collection = self.collection()?;
                     let found = self.target(&collection, id.as_deref(), &title, at).await?;
                     let (uid, stored) = self.stored(&collection, &found).await?;
@@ -1490,7 +1507,10 @@ impl Tool for CalDavCalendarTool {
                 }
                 "rename" => {
                     let new_title = new_title.ok_or("rename needs 'new_title'")?;
-                    let at = start.as_deref().map(parse_datetime_input).transpose()?;
+                    let at = start
+                        .as_deref()
+                        .map(crate::tools::productivity::parse_narrowing)
+                        .transpose()?;
                     let collection = self.collection()?;
                     let found = self.target(&collection, id.as_deref(), &title, at).await?;
                     let (uid, stored) = self.stored(&collection, &found).await?;
@@ -1593,7 +1613,10 @@ impl Tool for CalDavCalendarTool {
                     Ok(self.wrap(format!("added {}", describe_event(&saved))))
                 }
                 "delete" => {
-                    let at = start.as_deref().map(parse_datetime_input).transpose()?;
+                    let at = start
+                        .as_deref()
+                        .map(crate::tools::productivity::parse_narrowing)
+                        .transpose()?;
                     let collection = self.collection()?;
                     let found = self.target(&collection, id.as_deref(), &title, at).await?;
                     let component = &found.event;

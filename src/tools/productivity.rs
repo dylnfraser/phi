@@ -741,6 +741,13 @@ pub fn has_explicit_meridiem(raw: &str) -> bool {
             })
 }
 
+/// A date/time that says which event is meant ("tuesday", "friday at 2"),
+/// and whether it's only a day: then any event that day counts, not just
+/// those near the default 9 AM the day alone parses to.
+pub fn parse_narrowing(raw: &str) -> Result<(NaiveDateTime, bool), String> {
+    Ok((parse_datetime_input(raw)?, !has_clock_time(raw)))
+}
+
 /// "At 6" with no am/pm: an hour from 1 to 7 means the evening (6 PM for
 /// "piano at 6"), the way people mean it; 8-11 stay morning and 12 is noon.
 /// A 24-hour time ("18:00") or an explicit am/pm is left alone.

@@ -19,7 +19,9 @@ use crate::{
     tools::{
         Tool, ToolOutput, ToolSchema, Undo, UndoSlot,
         fast_router::resolve_time_range,
-        productivity::{parse_datetime_input, resolve_time_near, upcoming, with_day},
+        productivity::{
+            parse_datetime_input, parse_narrowing, resolve_time_near, upcoming, with_day,
+        },
     },
 };
 
@@ -554,8 +556,10 @@ impl CalendarTool {
         &self,
         id: Option<String>,
         title: &str,
-        start: Option<NaiveDateTime>,
+        start: Option<(NaiveDateTime, bool)>,
     ) -> Result<EventInfo, String> {
+        let whole_day = start.is_some_and(|(_, day)| day);
+        let start = start.map(|(at, _)| at);
         if let Some(id) = id {
             return eventkit::get_event(id)
                 .await
@@ -567,6 +571,7 @@ impl CalendarTool {
         let mut matches = eventkit::find_events(EventQuery {
             title: (!title.is_empty()).then(|| title.to_owned()),
             at: start,
+            whole_day,
         })
         .await?;
         // A guessed time shouldn't hide an event whose title matches.
@@ -574,6 +579,7 @@ impl CalendarTool {
             matches = eventkit::find_events(EventQuery {
                 title: Some(title.to_owned()),
                 at: None,
+                whole_day: false,
             })
             .await?;
         }
@@ -770,7 +776,7 @@ impl Tool for CalendarTool {
                                 .to_owned(),
                         );
                     }
-                    let at = start.as_deref().map(parse_datetime_input).transpose()?;
+                    let at = start.as_deref().map(parse_narrowing).transpose()?;
                     let target = self.target(id, &title, at).await?;
                     let (to, end) = match (new_start.as_deref(), new_end.as_deref(), shift) {
                         (Some(raw), Some(end_raw), _) => {
@@ -806,7 +812,7 @@ impl Tool for CalendarTool {
                         return Err(NEEDS_EVENTKIT.to_owned());
                     }
                     let new_title = new_title.ok_or("rename needs 'new_title'")?;
-                    let at = start.as_deref().map(parse_datetime_input).transpose()?;
+                    let at = start.as_deref().map(parse_narrowing).transpose()?;
                     let target = self.target(id, &title, at).await?;
                     let (before, after) =
                         eventkit::rename_event(target.id.clone(), new_title).await?;
@@ -834,7 +840,7 @@ impl Tool for CalendarTool {
                 }
                 "delete" => {
                     if self.backend.use_native(eventkit::AVAILABLE)? {
-                        let at = start.as_deref().map(parse_datetime_input).transpose()?;
+                        let at = start.as_deref().map(parse_narrowing).transpose()?;
                         let target = self.target(id, &title, at).await?;
                         let deleted = eventkit::delete_event_by_id(target.id.clone()).await?;
                         self.undo.set(
