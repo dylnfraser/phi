@@ -31,7 +31,8 @@ pub struct Filled {
 const LEADING_FILLER: &[&str] = &[
     "down", "off", "out", "the", "a", "an", "my", "me", "to", "for", "on", "at", "in", "of",
     "some", "please", "about", "called", "named", "that", "this", "up", "is", "are", "did", "do",
-    "does", "i", "you", "can", "could", "would", "will", "and", "as", "with", "it", "any",
+    "does", "i", "you", "can", "could", "would", "will", "and", "as", "with", "it", "any", "wanna",
+    "want", "gonna", "need", "just", "hear", "listen", "let", "lets",
 ];
 /// Words dropped from the end of leftover text ("call mom *for me*").
 const TRAILING_FILLER: &[&str] = &[

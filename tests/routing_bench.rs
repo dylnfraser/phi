@@ -657,3 +657,37 @@ async fn direct_calls() {
         }
     }
 }
+
+/// A failed call is retried with the action the request's closest example
+/// has: play/pause failing for a named song becomes play with the song.
+#[test]
+#[ignore = "needs weights/potion-base-8M; run with --ignored"]
+fn failed_calls_retry_with_the_right_action() {
+    let mut needle = fern::Needle::without_engine()
+        .with_embedder(load_embedder("weights/potion-base-8M").unwrap());
+    for t in tools() {
+        needle.register_tool_arc(t);
+    }
+    let failed = fern::ToolCall {
+        name: "media_control".to_owned(),
+        arguments: serde_json::json!({ "action": "play_pause", "app": "Spotify" }),
+    };
+    let retry = needle
+        .retry_call("i wanna hear motion sickness by phoebe bridgers", &failed)
+        .unwrap();
+    assert_eq!(retry.arguments["action"], "play");
+    assert_eq!(
+        retry.arguments["query"],
+        "motion sickness by phoebe bridgers"
+    );
+    // The same action again isn't a retry.
+    let failed_play = fern::ToolCall {
+        name: "media_control".to_owned(),
+        arguments: serde_json::json!({ "action": "play", "query": "x" }),
+    };
+    assert!(
+        needle
+            .retry_call("play motion sickness", &failed_play)
+            .is_none()
+    );
+}

@@ -957,6 +957,47 @@ impl Needle {
         (self.check_call(&call, request) == Some(true)).then_some(call)
     }
 
+    /// Another try after `failed` (a call that returned an error): the same
+    /// tool with the action the request's closest example has, when that's a
+    /// different action and the request gives what it needs ("play X by Y"
+    /// failing as play/pause becomes play with the song). Never for actions
+    /// that delete or run arbitrary things.
+    pub fn retry_call(&self, request: &str, failed: &ToolCall) -> Option<ToolCall> {
+        use super::manifest::{self, Effect};
+        let index = self.tool_index()?;
+        let tool = self.tools.get(&failed.name)?;
+        let ranked = index.rank_embedded(&index.embed(request), None);
+        let action = ranked
+            .iter()
+            .find(|m| m.tool == failed.name)?
+            .action
+            .clone()?;
+        let failed_action = failed
+            .arguments
+            .get("action")
+            .and_then(serde_json::Value::as_str);
+        let manifest = manifest::for_tool(tool.as_ref());
+        if failed_action == Some(action.as_str())
+            || manifest.effect_of_action(Some(&action)) == Effect::Destructive
+        {
+            return None;
+        }
+        let filled = super::slots::fill(tool.as_ref(), Some(&action), request);
+        if !filled.missing.is_empty() {
+            return None;
+        }
+        let mut arguments = filled.args;
+        arguments.insert("action".to_owned(), serde_json::Value::String(action));
+        let call = ToolCall {
+            name: failed.name.clone(),
+            arguments: serde_json::Value::Object(arguments),
+        };
+        // The tool was already chosen for this request; its arguments still
+        // have to come from the user's words.
+        (super::slots::check_args(tool.as_ref(), &call.arguments, request) == Some(true))
+            .then_some(call)
+    }
+
     /// `call` without optional arguments the user didn't say (see
     /// [`slots::drop_unsaid`](super::slots::drop_unsaid)).
     pub fn without_unsaid_args(&self, mut call: ToolCall, query: &str) -> ToolCall {
@@ -1172,7 +1213,7 @@ async fn run_call(
             (out, true)
         }
         Err(msg) => (
-            ToolOutput::Context(format!("tool '{}' error: {msg}", call.name)),
+            ToolOutput::Context(format!("tool '{}' error: {}", call.name, plain_error(&msg))),
             false,
         ),
     };
@@ -1186,6 +1227,33 @@ async fn run_call(
         arguments,
         external: super::manifest::for_tool(tool.as_ref()).external,
     }
+}
+
+/// `msg` without script internals: "30:39: execution error: Spotify got an
+/// error: ... (-1728)" becomes "Spotify got an error: ...".
+pub fn plain_error(msg: &str) -> String {
+    let mut text = msg.trim();
+    // AppleScript: "<start>:<end>: execution error: ".
+    if let Some(at) = text.find("execution error: ")
+        && text[..at]
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == ':' || c == ' ')
+    {
+        text = &text[at + "execution error: ".len()..];
+    }
+    // A trailing error code: "(-2753)".
+    let text = match text.rfind(" (-") {
+        Some(at)
+            if text.ends_with(')')
+                && text[at + 3..text.len() - 1]
+                    .chars()
+                    .all(|c| c.is_ascii_digit()) =>
+        {
+            &text[..at]
+        }
+        _ => text,
+    };
+    text.trim().trim_end_matches('.').to_owned()
 }
 
 /// How long a read-only call's result stays fresh (`None`: never cached).
@@ -1976,4 +2044,25 @@ pub fn parse_tool_calls(raw: &str) -> Vec<ToolCall> {
     }
 
     Vec::new()
+}
+
+#[cfg(test)]
+mod plain_error_tests {
+    use super::plain_error;
+
+    #[test]
+    fn script_errors_read_plainly() {
+        assert_eq!(
+            plain_error("30:39: execution error: The variable playpause is not defined. (-2753)"),
+            "The variable playpause is not defined"
+        );
+        assert_eq!(
+            plain_error("Spotify isn't installed"),
+            "Spotify isn't installed"
+        );
+        assert_eq!(
+            plain_error("network down (code 7)"),
+            "network down (code 7)"
+        );
+    }
 }

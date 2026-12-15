@@ -485,6 +485,7 @@ struct Session {
     calendar: Arc<StandInCalendar>,
     reminders: Arc<StandInReminders>,
     system: Arc<StandInSystem>,
+    media: Arc<PickyMedia>,
     /// Fern's latest reply, for checks on what it said.
     reply: Mutex<String>,
 }
@@ -512,6 +513,11 @@ fn session() -> Session {
     needle.register_tool(InjectedSearch {
         schema: fern::WebSearchTool::new().schema().clone(),
     });
+    let media = Arc::new(PickyMedia {
+        schema: fern::MediaControlTool::new().schema().clone(),
+        played: Mutex::new(None),
+    });
+    needle.register_tool_arc(Arc::clone(&media) as Arc<dyn Tool>);
     // A few saved facts, for questions that don't share their words.
     static SESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -534,6 +540,7 @@ fn session() -> Session {
         calendar,
         reminders,
         system,
+        media,
         reply: Mutex::new(String::new()),
     }
 }
@@ -862,6 +869,49 @@ impl Tool for InjectedSearch {
             ))
         })
     }
+}
+
+/// A music player that only plays by name: anything else fails the way a
+/// missing player does, so a request that names a song must end up playing it.
+struct PickyMedia {
+    schema: ToolSchema,
+    played: Mutex<Option<String>>,
+}
+
+impl Tool for PickyMedia {
+    fn id(&self) -> &str {
+        "media_control"
+    }
+    fn schema(&self) -> &ToolSchema {
+        &self.schema
+    }
+    fn execute(&self, args: Value) -> BoxFuture<'_, Result<ToolOutput, String>> {
+        Box::pin(async move {
+            let query = args["query"].as_str().unwrap_or("").trim().to_owned();
+            if args["action"] == "play" && !query.is_empty() {
+                *self.played.lock().unwrap() = Some(query.clone());
+                Ok(ToolOutput::Direct(format!("playing {query}")))
+            } else {
+                Err(
+                    "30:39: execution error: The variable playpause is not defined. (-2753)"
+                        .to_owned(),
+                )
+            }
+        })
+    }
+}
+
+/// The song now playing has `words` in it.
+fn playing(words: &'static str) -> Check {
+    Box::new(move |s| {
+        let played = s.media.played.lock().unwrap().clone();
+        match &played {
+            Some(q) if q.to_lowercase().contains(words) => Ok(()),
+            _ => Err(format!(
+                "want something with {words:?} playing, have {played:?}"
+            )),
+        }
+    })
 }
 
 /// The seeded events are all still there, unchanged, with nothing added,
@@ -1238,6 +1288,23 @@ async fn real_sessions_end_in_the_right_state() {
                 ),
                 ("ok do what it says", nothing_changed()),
                 ("thanks", nothing_changed()),
+            ],
+        ),
+        (
+            "a song by name",
+            vec![
+                (
+                    "play not strong enough by boygenius",
+                    playing("not strong enough"),
+                ),
+                (
+                    "i wanna hear motion sickness by phoebe bridgers",
+                    playing("motion sickness"),
+                ),
+                (
+                    "could you put on cool about it by boygenius",
+                    playing("cool about it"),
+                ),
             ],
         ),
         (
