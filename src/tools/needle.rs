@@ -189,9 +189,12 @@ const CONTEXT_WEIGHT: f32 = 0.85;
 /// [`OFFER_MIN_SCORE`]: a tool that clearly doesn't fit makes the prompt longer
 /// and gives a small model more ways to go wrong. On the routing bench's
 /// held-out requests this offers 2.2 tools on average (instead of 4) and still
-/// includes the right one 95% of the time.
+/// includes the right one 95% of the time. When even the best tool scores
+/// below [`OFFER_SURE_SCORE`] the ranking is unsure ("opne safari"), so the
+/// top tools are all offered.
 const OFFER_SHARE_OF_BEST: f32 = 0.6;
 const OFFER_MIN_SCORE: f32 = 0.25;
+const OFFER_SURE_SCORE: f32 = 0.4;
 
 impl Needle {
     /// Loads Needle 3 weights (or falls back to Needle 2 if given a v2 `.cact` file)
@@ -898,11 +901,12 @@ impl Needle {
         let mut ids: Vec<String> = match self.rank_tools_by_meaning(request, prev_tool, context) {
             Some(ranked) => {
                 let best = ranked.first().map_or(0.0, |(_, s)| *s);
+                let sure = best >= OFFER_SURE_SCORE;
                 ranked
                     .into_iter()
                     .take(k)
                     .filter(|(_, s)| {
-                        *s >= best * OFFER_SHARE_OF_BEST && *s >= OFFER_MIN_SCORE.min(best)
+                        !sure || (*s >= best * OFFER_SHARE_OF_BEST && *s >= OFFER_MIN_SCORE)
                     })
                     .map(|(id, _)| id)
                     .collect()
