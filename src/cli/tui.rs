@@ -2439,8 +2439,10 @@ pub fn short_model_name(model: &str) -> String {
     }
 }
 
-/// `"⚡ calculator · 1ms"` for instant replies, `"weather · 1.2s · 412 tok"`
-/// for LLM ones (tokens as reported by the server).
+/// `"⚡ calculator · 1ms"` for instant replies, `"weather · 1.2s · 412 tok ·
+/// 78 tok/s"` for LLM ones: tokens as reported by the server, and how fast
+/// the reply was generated (after its first token, so prompt processing
+/// doesn't count).
 fn describe_turn(m: &TurnMetrics) -> String {
     let mut parts: Vec<String> = Vec::new();
     if !m.tools_invoked.is_empty() {
@@ -2449,6 +2451,9 @@ fn describe_turn(m: &TurnMetrics) -> String {
     parts.push(format_ms(m.total_ms));
     if let Some(usage) = m.usage {
         parts.push(format!("{} tok", usage.total()));
+        if let Some(rate) = tokens_per_second(m, usage.completion_tokens) {
+            parts.push(format!("{rate:.0} tok/s"));
+        }
     }
     let joined = parts.join(" · ");
     if m.used_llm {
@@ -2456,6 +2461,14 @@ fn describe_turn(m: &TurnMetrics) -> String {
     } else {
         format!("⚡ {joined}")
     }
+}
+
+/// Generation speed: tokens after the first, over the time from the first
+/// token to the last. `None` when there's too little to measure.
+fn tokens_per_second(m: &TurnMetrics, completion_tokens: u32) -> Option<f64> {
+    let gen_ms = m.llm_total_ms?.checked_sub(m.llm_ttft_ms?)?;
+    (completion_tokens > 1 && gen_ms > 0)
+        .then(|| f64::from(completion_tokens - 1) * 1000.0 / gen_ms as f64)
 }
 
 fn format_ms(ms: u64) -> String {
@@ -3282,6 +3295,8 @@ mod tests {
     fn reply_info_shows_time_and_tokens() {
         let llm = TurnMetrics {
             total_ms: 548,
+            llm_ttft_ms: Some(100),
+            llm_total_ms: Some(500),
             used_llm: true,
             usage: Some(TokenUsage {
                 prompt_tokens: 380,
@@ -3289,7 +3304,14 @@ mod tests {
             }),
             ..TurnMetrics::default()
         };
-        assert_eq!(describe_turn(&llm), "548ms · 412 tok");
+        // 31 tokens after the first, in 400 ms.
+        assert_eq!(describe_turn(&llm), "548ms · 412 tok · 78 tok/s");
+        // Without timings (or a one-token reply) there's no rate to show.
+        let untimed = TurnMetrics {
+            llm_ttft_ms: None,
+            ..llm.clone()
+        };
+        assert_eq!(describe_turn(&untimed), "548ms · 412 tok");
         let instant = TurnMetrics {
             total_ms: 1,
             tools_invoked: vec!["calculator".into()],
