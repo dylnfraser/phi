@@ -641,9 +641,47 @@ pub fn dayless_time(text: &str) -> Option<(String, NaiveDateTime)> {
     None
 }
 
-/// A start time the user gave without a day is the next one coming up: "6:30
-/// pm" at 9 PM means tomorrow, not earlier today.
+/// Whether a date/time phrase says which half of the day it means: "6pm",
+/// "6 am", "6 p.m.", "noon", "this morning", "tonight".
+pub fn has_explicit_meridiem(raw: &str) -> bool {
+    let lower = raw.to_lowercase();
+    lower.contains("a.m")
+        || lower.contains("p.m")
+        || lower
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .any(|w| {
+                matches!(
+                    w,
+                    "am" | "pm"
+                        | "noon"
+                        | "midnight"
+                        | "morning"
+                        | "afternoon"
+                        | "evening"
+                        | "night"
+                        | "tonight"
+                ) || ((w.ends_with("am") || w.ends_with("pm"))
+                    && w.chars().next().is_some_and(|c| c.is_ascii_digit()))
+            })
+}
+
+/// "At 6" with no am/pm: an hour from 1 to 7 means the evening (6 PM for
+/// "piano at 6"), the way people mean it; 8-11 stay morning and 12 is noon.
+/// A 24-hour time ("18:00") or an explicit am/pm is left alone.
+pub fn assume_daytime(when: NaiveDateTime, raw: &str) -> NaiveDateTime {
+    use chrono::Timelike;
+    if has_clock_time(raw) && !has_explicit_meridiem(raw) && (1..=7).contains(&when.hour()) {
+        when + chrono::Duration::hours(12)
+    } else {
+        when
+    }
+}
+
+/// A start time the user gave: a bare hour from 1 to 7 is in the evening
+/// ([`assume_daytime`]), and without a day it is the next one coming up:
+/// "6:30 pm" at 9 PM means tomorrow, not earlier today.
 pub fn upcoming(when: NaiveDateTime, raw: &str) -> NaiveDateTime {
+    let when = assume_daytime(when, raw);
     if names_a_day(raw) || when >= Local::now().naive_local() {
         when
     } else {
@@ -720,6 +758,14 @@ pub fn with_day(time: &str, day: Option<&str>) -> String {
 pub fn resolve_time_near(raw: &str, original: NaiveDateTime) -> Result<NaiveDateTime, String> {
     use chrono::Timelike;
     let lower = raw.trim().to_lowercase();
+    // "pm" / "am" alone: the same clock time in the other half of the day
+    // (a 6 AM event "pm" -> 6 PM).
+    match lower.replace('.', "").as_str() {
+        "pm" if original.hour() < 12 => return Ok(original + chrono::Duration::hours(12)),
+        "am" if original.hour() >= 12 => return Ok(original - chrono::Duration::hours(12)),
+        "pm" | "am" => return Ok(original),
+        _ => {}
+    }
     if names_a_day(raw) {
         let when = parse_datetime_input(raw)?;
         // "move it to today" / "friday": a new day, same time of day.

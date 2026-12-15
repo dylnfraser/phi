@@ -4227,3 +4227,27 @@ fn weather_places_and_forecasts_parse() {
         "paris"
     );
 }
+
+#[test]
+fn bare_hours_and_am_pm_resolve_like_people_mean_them() {
+    use chrono::{NaiveDate, Timelike};
+    use fern::tools::productivity::{assume_daytime, parse_datetime_input, resolve_time_near};
+    let hour = |raw: &str| assume_daytime(parse_datetime_input(raw).unwrap(), raw).hour();
+    // 1-7 without am/pm is the evening; 8-11 the morning; explicit wins.
+    assert_eq!(hour("tomorrow at 6"), 18);
+    assert_eq!(hour("tomorrow at 7:30"), 19);
+    assert_eq!(hour("tomorrow at 9"), 9);
+    assert_eq!(hour("tomorrow at 6am"), 6);
+    assert_eq!(hour("tomorrow at 18:00"), 18);
+    assert_eq!(hour("tomorrow at 12"), 12);
+    // "pm"/"am" on their own flip an event's time to the other half of the day.
+    let six_am = NaiveDate::from_ymd_opt(2026, 12, 15)
+        .unwrap()
+        .and_hms_opt(6, 0, 0)
+        .unwrap();
+    assert_eq!(resolve_time_near("pm", six_am).unwrap().hour(), 18);
+    assert_eq!(resolve_time_near("p.m.", six_am).unwrap().hour(), 18);
+    assert_eq!(resolve_time_near("am", six_am).unwrap(), six_am);
+    let six_pm = six_am + chrono::Duration::hours(12);
+    assert_eq!(resolve_time_near("am", six_pm).unwrap(), six_am);
+}
