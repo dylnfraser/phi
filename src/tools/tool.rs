@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::manifest::Manifest;
 use crate::BoxFuture;
 
 /// Declarative JSON schema describing a tool's name, purpose, and parameters.
@@ -9,6 +10,10 @@ pub struct ToolSchema {
     name: String,
     description: String,
     parameters: Value,
+    /// Examples, effects, and parameter kinds for routing. Never sent to a
+    /// model as part of the schema.
+    #[serde(skip)]
+    manifest: Manifest,
 }
 
 impl ToolSchema {
@@ -18,7 +23,23 @@ impl ToolSchema {
             name: name.into(),
             description: description.into(),
             parameters,
+            manifest: Manifest::default(),
         }
+    }
+
+    /// Sets how the tool is asked for and what its actions do (see
+    /// [`manifest`](super::manifest)). Built-in tools get theirs from
+    /// `manifests.json`; this overrides it.
+    pub fn with_manifest(mut self, manifest: Manifest) -> Self {
+        self.manifest = manifest;
+        self
+    }
+
+    /// The manifest set with [`with_manifest`](Self::with_manifest) (empty
+    /// when none was). Routing uses [`manifest::for_tool`](super::manifest::for_tool),
+    /// which adds the built-in one.
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
     }
 
     pub fn name(&self) -> &str {

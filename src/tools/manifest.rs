@@ -1,0 +1,254 @@
+//! Tool manifests: how people ask for a tool (example requests), what each
+//! action does (reads, changes, or destroys something), and what kind of value
+//! each parameter holds. Routing learns from these instead of per-tool keyword
+//! lists, so a new tool needs a schema and examples, not router code.
+//!
+//! Built-in tools get their manifests from `manifests.json`; any tool can set
+//! its own with [`ToolSchema::with_manifest`](super::ToolSchema::with_manifest),
+//! which takes precedence.
+
+use std::{borrow::Cow, collections::BTreeMap, sync::OnceLock};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::Tool;
+
+/// What a call does to the user's world.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effect {
+    /// Only looks something up.
+    #[default]
+    Read,
+    /// Changes something the user can undo or redo easily.
+    Change,
+    /// Removes something or runs arbitrary actions (delete, shell).
+    Destructive,
+}
+
+impl Effect {
+    /// Whether a call with this effect changes anything.
+    pub fn changes(self) -> bool {
+        self != Self::Read
+    }
+}
+
+/// What kind of value a parameter holds, so arguments can be filled and
+/// checked generically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamKind {
+    Date,
+    Datetime,
+    Duration,
+    Number,
+    /// One of the schema's `enum` values.
+    Enum,
+    /// Text that must come from the user's own words (titles, note bodies).
+    FreeText,
+    /// Words to search or look up.
+    Query,
+    /// A math expression or unit conversion.
+    Expression,
+    Person,
+    Place,
+    Song,
+    App,
+    CalendarName,
+    Id,
+}
+
+/// One way a user might ask for the tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Example {
+    pub text: String,
+    /// The `action` this request should get, for tools with actions.
+    pub action: Option<String>,
+    /// The tool used in the previous turn, when the example is a follow-up.
+    pub prev_tool: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for Example {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        // "text", ["text", "action"], or {"text", "action", "prev_tool"}.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Text(String),
+            Pair(String, String),
+            Full {
+                text: String,
+                #[serde(default)]
+                action: Option<String>,
+                #[serde(default)]
+                prev_tool: Option<String>,
+            },
+        }
+        Ok(match Raw::deserialize(d)? {
+            Raw::Text(text) => Example {
+                text,
+                action: None,
+                prev_tool: None,
+            },
+            Raw::Pair(text, action) => Example {
+                text,
+                action: Some(action),
+                prev_tool: None,
+            },
+            Raw::Full {
+                text,
+                action,
+                prev_tool,
+            } => Example {
+                text,
+                action,
+                prev_tool,
+            },
+        })
+    }
+}
+
+/// Everything routing needs to know about a tool besides its JSON schema.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Manifest {
+    /// Requests this tool should handle.
+    #[serde(default)]
+    pub examples: Vec<Example>,
+    /// Requests that look like this tool but aren't for it.
+    #[serde(default, rename = "counter")]
+    pub counter_examples: Vec<String>,
+    /// Effect of calls without an action, or with an action not in `actions`.
+    #[serde(default)]
+    pub effect: Effect,
+    /// Effect of each action that differs from `effect`.
+    #[serde(default, rename = "actions")]
+    pub action_effects: BTreeMap<String, Effect>,
+    /// Kind of value each parameter holds.
+    #[serde(default)]
+    pub kinds: BTreeMap<String, ParamKind>,
+}
+
+impl Manifest {
+    /// The effect of calling the tool with `args`.
+    pub fn effect_of(&self, args: &Value) -> Effect {
+        args.get("action")
+            .and_then(Value::as_str)
+            .and_then(|a| self.action_effects.get(a).copied())
+            .unwrap_or(self.effect)
+    }
+
+    /// The effect of `action` (or of a call without one).
+    pub fn effect_of_action(&self, action: Option<&str>) -> Effect {
+        action
+            .and_then(|a| self.action_effects.get(a).copied())
+            .unwrap_or(self.effect)
+    }
+
+    /// The kind of value parameter `name` holds, if declared.
+    pub fn kind(&self, name: &str) -> Option<ParamKind> {
+        self.kinds.get(name).copied()
+    }
+
+    /// Whether nothing has been declared.
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// `self`, with anything it leaves out taken from `base`.
+    fn over(&self, base: &Manifest) -> Manifest {
+        let mut merged = base.clone();
+        if !self.examples.is_empty() {
+            merged.examples = self.examples.clone();
+        }
+        if !self.counter_examples.is_empty() {
+            merged.counter_examples = self.counter_examples.clone();
+        }
+        if self.effect != Effect::default() || !self.action_effects.is_empty() {
+            merged.effect = self.effect;
+            merged.action_effects = self.action_effects.clone();
+        }
+        merged.kinds.extend(self.kinds.clone());
+        merged
+    }
+}
+
+fn builtins() -> &'static BTreeMap<String, Manifest> {
+    static BUILTINS: OnceLock<BTreeMap<String, Manifest>> = OnceLock::new();
+    BUILTINS.get_or_init(|| {
+        serde_json::from_str(include_str!("manifests.json"))
+            .expect("src/tools/manifests.json is valid (checked by tests)")
+    })
+}
+
+/// The built-in manifest for tool `id`, if it has one.
+pub fn builtin(id: &str) -> Option<&'static Manifest> {
+    builtins().get(id)
+}
+
+/// Ids of every tool with a built-in manifest.
+pub fn builtin_ids() -> impl Iterator<Item = &'static str> {
+    builtins().keys().map(String::as_str)
+}
+
+/// The manifest routing uses for `tool`: the tool's own, filled in from the
+/// built-in one for its id.
+pub fn for_tool(tool: &dyn Tool) -> Cow<'static, Manifest> {
+    let own = tool.schema().manifest();
+    match (builtin(tool.id()), own.is_empty()) {
+        (Some(base), true) => Cow::Borrowed(base),
+        (Some(base), false) => Cow::Owned(own.over(base)),
+        (None, _) => Cow::Owned(own.clone()),
+    }
+}
+
+/// The effect of calling `tool` with `args`.
+pub fn effect_of(tool: &dyn Tool, args: &Value) -> Effect {
+    for_tool(tool).effect_of(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_manifests_parse() {
+        let calendar = builtin("calendar").unwrap();
+        assert!(calendar.examples.len() >= 10);
+        assert_eq!(calendar.effect_of_action(Some("today")), Effect::Read);
+        assert_eq!(calendar.effect_of_action(Some("create")), Effect::Change);
+        assert_eq!(
+            calendar.effect_of_action(Some("delete")),
+            Effect::Destructive
+        );
+        assert_eq!(builtin("weather").unwrap().effect, Effect::Read);
+        assert_eq!(calendar.kind("start"), Some(ParamKind::Datetime));
+    }
+
+    #[test]
+    fn example_forms() {
+        let ex: Vec<Example> = serde_json::from_str(
+            r#"["louder", ["mute it", "mute"], {"text": "more", "action": "up", "prev_tool": "volume"}]"#,
+        )
+        .unwrap();
+        assert_eq!(ex[0].action, None);
+        assert_eq!(ex[1].action.as_deref(), Some("mute"));
+        assert_eq!(ex[2].prev_tool.as_deref(), Some("volume"));
+    }
+
+    #[test]
+    fn own_manifest_overrides_builtin() {
+        let own = Manifest {
+            examples: vec![Example {
+                text: "roll it".into(),
+                action: None,
+                prev_tool: None,
+            }],
+            ..Manifest::default()
+        };
+        let merged = own.over(builtin("volume").unwrap());
+        assert_eq!(merged.examples.len(), 1);
+        // Effects weren't given, so the built-in ones stay.
+        assert_eq!(merged.effect_of_action(Some("get")), Effect::Read);
+    }
+}

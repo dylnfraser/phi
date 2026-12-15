@@ -1,0 +1,266 @@
+{
+  "calculator": {
+    "effect": "read",
+    "kinds": { "expression": "expression" },
+    "examples": [
+      "what's 48 divided by 6", "7 times 8", "what is 2 to the power of 10", "12 plus 19 minus 4",
+      "what's 30 percent of 250", "how much is a 15 percent tip on 42", "calculate 3.5 times 12",
+      "how many feet in a mile", "convert 30 celsius to fahrenheit", "how many teaspoons in a tablespoon",
+      "50 euros to dollars", "how many kilometers is a marathon", "convert 2 liters to cups",
+      "what's the square root of 81", "split 96 dollars four ways", "how many seconds in a day",
+      "double 175", "a third of 90", "how much is 8 pounds in kg", "whats 19 x 23"
+    ],
+    "counter": [
+      "how many days until christmas", "how many people live in tokyo", "how much does a tesla cost"
+    ]
+  },
+  "memory": {
+    "effect": "change",
+    "actions": { "list": "read", "stale": "read", "delete": "destructive", "prune": "destructive" },
+    "kinds": { "key": "free_text", "value": "free_text", "expires": "datetime", "tier": "enum" },
+    "examples": [
+      ["remember my locker number is 214", "save"], ["save that my car is a blue civic", "save"],
+      ["keep in mind i'm vegetarian", "save"], ["remember that i parked on level 3", "save"],
+      ["my anniversary is august 12, don't forget", "save"], ["store my gate code 4471", "save"],
+      ["note that my favorite coffee is a flat white", "save"], ["remember my doctor is dr. patel", "save"],
+      ["what do you remember about me", "list"], ["what have you saved", "list"], ["list my memories", "list"],
+      ["what's my locker number", "list"], ["do you know my anniversary", "list"], ["what did i tell you about my car", "list"],
+      ["forget my gate code", "delete"], ["delete the memory about my car", "delete"], ["stop remembering where i parked", "delete"],
+      ["which memories are old", "stale"], ["clean up old memories", "prune"]
+    ],
+    "counter": [
+      "remember when we went to the beach", "do you remember the convo history", "what did i say earlier",
+      "remind me to call mom", "i can't remember where i put my keys"
+    ]
+  },
+  "timer": {
+    "effect": "change",
+    "actions": { "list": "read" },
+    "kinds": { "seconds": "duration", "label": "free_text", "id": "id" },
+    "examples": [
+      ["timer for 25 minutes", "set"], ["start a 3 minute timer for the tea", "set"], ["set a 90 second timer", "set"],
+      ["count down 10 minutes", "set"], ["pasta timer 11 min", "set"], ["give me a 5 minute countdown", "set"],
+      ["time 45 minutes for the laundry", "set"], ["start timing 2 minutes", "set"], ["set a half hour timer", "set"],
+      ["how long is left", "list"], ["check my timers", "list"], ["is my timer still going", "list"],
+      ["when does the pasta timer go off", "list"],
+      ["stop the timer", "cancel"], ["kill the tea timer", "cancel"], ["cancel all my timers", "cancel"],
+      ["get rid of that countdown", "cancel"]
+    ],
+    "counter": ["what time is it", "how long is a marathon", "remind me at 5"]
+  },
+  "weather": {
+    "effect": "read",
+    "kinds": { "location": "place" },
+    "examples": [
+      "what's the weather like today", "is it going to snow", "will it rain this afternoon", "how warm is it out",
+      "what's the temperature", "do i need sunscreen today", "is it windy outside", "weather for seattle",
+      "what's the forecast in london", "is it cold in denver right now", "what's the high today",
+      "should i wear shorts", "is it nice out", "will it storm tonight", "how humid is it",
+      "weather this weekend", "is it sunny in miami",
+      { "text": "what about in chicago", "prev_tool": "weather" },
+      { "text": "and on saturday?", "prev_tool": "weather" },
+      { "text": "how about now", "prev_tool": "weather" }
+    ],
+    "counter": ["i'm under the weather", "it's freezing in here, turn the heat up"]
+  },
+  "wikipedia": {
+    "effect": "read",
+    "kinds": { "topic": "query" },
+    "examples": [
+      "who was marie curie", "tell me about the roman empire", "what is photosynthesis",
+      "wikipedia article on black holes", "who invented the telephone", "what's the history of the internet",
+      "explain the french revolution", "who is serena williams", "what is a platypus",
+      "look up the great wall of china", "what was the apollo program", "give me a summary of mount everest"
+    ]
+  },
+  "web_search": {
+    "effect": "read",
+    "kinds": { "query": "query" },
+    "examples": [
+      "search for best running shoes 2026", "look up flights to denver", "google the nearest pharmacy",
+      "what time does target close", "find reviews for the new iphone", "what's happening in the world today",
+      "latest tech news", "who won the game last night", "what's the stock price of apple",
+      "search how to fix a leaky faucet", "when does the new marvel movie come out", "find a good thai place nearby",
+      "what are today's top headlines", "search the web for rust async tutorials", "is the bridge closed today",
+      "price of bitcoin right now"
+    ]
+  },
+  "git_status": {
+    "effect": "read",
+    "kinds": { "path": "query" },
+    "examples": [
+      "show git status", "any uncommitted changes", "which branch is this", "what files did i change",
+      "is my repo clean", "what's the current branch", "show me modified files in the repo", "anything staged"
+    ]
+  },
+  "shell": {
+    "effect": "destructive",
+    "kinds": { "command": "free_text" },
+    "examples": [
+      "run ls in the terminal", "execute npm install", "run the command make test", "list files in my downloads folder with ls",
+      "run cargo build", "show disk usage with df -h", "run brew update", "execute python3 script.py"
+    ],
+    "counter": ["run my morning shortcut", "go for a run", "run a timer"]
+  },
+  "volume": {
+    "effect": "change",
+    "actions": { "get": "read" },
+    "kinds": { "level": "number" },
+    "examples": [
+      ["make it louder", "up"], ["turn the sound up", "up"], ["volume up", "up"], ["i can't hear it", "up"],
+      ["boost the audio", "up"], ["pump it up a little", "up"],
+      ["make it quieter", "down"], ["volume down", "down"], ["lower the sound", "down"], ["that's too loud", "down"],
+      ["tone it down", "down"], ["softer please", "down"],
+      ["volume 40", "set"], ["set the volume to 70 percent", "set"], ["put the sound at half", "set"], ["max volume", "set"],
+      ["mute the sound", "mute"], ["silence", "mute"], ["kill the sound", "mute"], ["mute everything", "mute"],
+      ["unmute", "unmute"], ["turn the sound back on", "unmute"],
+      ["what's the volume at", "get"], ["how loud is it set", "get"], ["is it muted", "get"],
+      { "text": "even louder", "action": "up", "prev_tool": "volume" },
+      { "text": "little more", "action": "up", "prev_tool": "volume" },
+      { "text": "too much, lower", "action": "down", "prev_tool": "volume" },
+      { "text": "a touch quieter", "action": "down", "prev_tool": "volume" }
+    ],
+    "counter": ["turn up the heat", "turn down the lights", "it's loud in this cafe"]
+  },
+  "media_control": {
+    "effect": "change",
+    "actions": { "current": "read" },
+    "kinds": { "app": "app", "query": "song" },
+    "examples": [
+      ["play music", "play"], ["start the music", "play"], ["play something", "play"], ["play bohemian rhapsody", "play"],
+      ["play some radiohead", "play"], ["put on some jazz", "play"], ["play my workout playlist", "play"],
+      ["play the new kendrick album", "play"], ["play hey jude by the beatles", "play"], ["keep playing", "play"],
+      ["pause the music", "pause"], ["stop the music", "pause"], ["hold on, pause it", "pause"], ["pause spotify", "pause"],
+      ["toggle play", "play_pause"],
+      ["next song", "next"], ["skip this track", "next"], ["play the next one", "next"], ["skip ahead", "next"],
+      ["previous song", "previous"], ["play the last song again", "previous"], ["back one track", "previous"],
+      ["what's playing", "current"], ["what song is on", "current"], ["who's this artist", "current"], ["name this track", "current"],
+      { "text": "skip again", "action": "next", "prev_tool": "media_control" },
+      { "text": "back to that one", "action": "previous", "prev_tool": "media_control" },
+      { "text": "ok resume", "action": "play", "prev_tool": "media_control" }
+    ],
+    "counter": ["play a game with me", "let's play twenty questions", "skip the small talk"]
+  },
+  "system_state": {
+    "effect": "change",
+    "examples": [
+      ["lock the computer", "lock_screen"], ["lock my mac", "lock_screen"], ["lock up", "lock_screen"],
+      ["i'm leaving, lock the screen", "lock_screen"],
+      ["turn off the display", "sleep_display"], ["sleep the screen", "sleep_display"], ["turn the screen off", "sleep_display"],
+      ["screen off", "sleep_display"]
+    ],
+    "counter": ["i'm going to sleep", "lock the front door"]
+  },
+  "app_control": {
+    "effect": "change",
+    "kinds": { "app": "app", "mode": "enum" },
+    "examples": [
+      ["open slack", "open"], ["launch terminal", "open"], ["start xcode", "open"], ["bring up notes", "open"],
+      ["pull up chrome", "open"], ["can you open finder", "open"], ["get spotify going", "open"],
+      ["close spotify", "quit"], ["quit chrome", "quit"], ["exit zoom", "quit"], ["shut slack", "quit"],
+      ["kill the music app", "quit"],
+      ["enable dark mode", "dark_mode"], ["dark mode on", "dark_mode"], ["turn off dark mode", "dark_mode"],
+      ["go to light mode", "dark_mode"], ["toggle dark mode", "dark_mode"]
+    ],
+    "counter": ["open the window", "close the door", "open a new note"]
+  },
+  "file_search": {
+    "effect": "read",
+    "kinds": { "query": "query", "limit": "number" },
+    "examples": [
+      "find my passport scan", "where's the budget spreadsheet", "search for files named invoice",
+      "find the presentation from last week", "locate my cv", "where did i put the lease agreement",
+      "find pdfs about insurance", "look for my w2", "find the photo of the dog", "where is the project proposal doc"
+    ]
+  },
+  "screen_ocr": {
+    "effect": "read",
+    "examples": [
+      "what does my screen say", "read what's on screen", "what's this window showing", "read me the text on screen",
+      "what does this error mean on my screen", "scan my screen", "what am i looking at"
+    ]
+  },
+  "shortcuts": {
+    "effect": "change",
+    "actions": { "list": "read" },
+    "kinds": { "name": "free_text" },
+    "examples": [
+      ["run the shortcut called focus", "run"], ["start my bedtime shortcut", "run"], ["trigger the commute shortcut", "run"],
+      ["run shortcut log water", "run"], ["list my shortcuts", "list"], ["which shortcuts can you run", "list"]
+    ]
+  },
+  "reminders": {
+    "effect": "change",
+    "actions": { "list": "read", "delete": "destructive" },
+    "kinds": {
+      "title": "free_text", "due": "datetime", "list": "enum", "new_title": "free_text",
+      "notes": "free_text", "shift_minutes": "duration"
+    },
+    "examples": [
+      ["remind me to pay rent on the 1st", "create"], ["remind me to email jen tomorrow", "create"],
+      ["remind me at 8 to take my meds", "create"], ["add buy bread to my list", "create"],
+      ["put pick up dry cleaning on my to do list", "create"], ["remind me in 2 hours to move the car", "create"],
+      ["don't let me forget the gym bag", "create"], ["make sure i call the bank friday", "create"],
+      ["alarm for 6:30 am", "create"], ["wake me up at 7 tomorrow", "create"], ["add a todo to renew my passport", "create"],
+      ["what's on my todo list", "list"], ["what do i need to do today", "list"], ["list my reminders", "list"],
+      ["anything i'm forgetting", "list"], ["show my tasks", "list"],
+      ["i paid the rent, check it off", "complete"], ["mark email jen as done", "complete"], ["done with the dry cleaning", "complete"],
+      ["finished the passport thing", "complete"],
+      ["move the rent reminder to monday", "reschedule"], ["push the bank reminder back a day", "reschedule"],
+      ["delay the meds reminder an hour", "reschedule"],
+      ["rename the bread reminder to buy sourdough", "rename"],
+      ["remove the gym bag reminder", "delete"], ["delete the reminder to call the bank", "delete"],
+      { "text": "make it 9 instead", "action": "reschedule", "prev_tool": "reminders" },
+      { "text": "actually delete that", "action": "delete", "prev_tool": "reminders" },
+      { "text": "what else is on there", "action": "list", "prev_tool": "reminders" }
+    ],
+    "counter": ["remind me what you just said", "that reminds me of a song", "what did i tell you yesterday"]
+  },
+  "calendar": {
+    "effect": "change",
+    "actions": { "today": "read", "tomorrow": "read", "day": "read", "upcoming": "read", "delete": "destructive" },
+    "kinds": {
+      "title": "free_text", "start": "datetime", "date": "date", "calendar": "calendar_name", "days": "number",
+      "duration_minutes": "duration", "location": "place", "new_start": "datetime", "new_end": "datetime",
+      "new_title": "free_text", "notes": "free_text", "shift_minutes": "duration"
+    },
+    "examples": [
+      ["what's on today", "today"], ["what's my day look like", "today"], ["do i have anything today", "today"],
+      ["any meetings this afternoon", "today"], ["what's on my agenda", "today"],
+      ["what's happening tomorrow", "tomorrow"], ["do i have plans tomorrow night", "tomorrow"],
+      ["what's on wednesday", "day"], ["am i busy on the 20th", "day"], ["what do i have monday morning", "day"],
+      ["what's coming up this week", "upcoming"], ["when's my next appointment", "upcoming"], ["any plans this weekend", "upcoming"],
+      ["what does next week look like", "upcoming"],
+      ["add a meeting with priya at 3", "create"], ["schedule coffee with tom thursday morning", "create"],
+      ["put yoga on my calendar saturday at 9", "create"], ["create an event for mom's birthday dinner friday at 7", "create"],
+      ["book a haircut next monday at 5", "create"], ["add standup every day at 10 to work", "create"],
+      ["move my 2pm to 4", "move"], ["reschedule coffee with tom to friday", "move"], ["push the dentist back 30 minutes", "move"],
+      ["shift the meeting to tomorrow", "move"],
+      ["rename the 3pm to design review", "rename"], ["call the yoga event hot yoga instead", "rename"],
+      ["cancel the haircut", "delete"], ["delete my 10am", "delete"], ["remove coffee with tom from my calendar", "delete"],
+      ["clear the dinner on friday", "delete"],
+      { "text": "what about the day after", "action": "day", "prev_tool": "calendar" },
+      { "text": "make it 7 instead", "action": "move", "prev_tool": "calendar" },
+      { "text": "half an hour earlier", "action": "move", "prev_tool": "calendar" },
+      { "text": "no wait, 6 in the morning", "action": "move", "prev_tool": "calendar" },
+      { "text": "call it team lunch", "action": "rename", "prev_tool": "calendar" },
+      { "text": "cancel it", "action": "delete", "prev_tool": "calendar" },
+      { "text": "and next week?", "action": "upcoming", "prev_tool": "calendar" }
+    ],
+    "counter": ["what's the date today", "what day is it", "i had a busy day", "how many days until friday"]
+  },
+  "notes": {
+    "effect": "change",
+    "actions": { "search": "read", "read": "read" },
+    "kinds": { "title": "free_text", "body": "free_text", "query": "query" },
+    "examples": [
+      ["write down that the plumber comes tuesday", "create"], ["new note: gift ideas for dad", "create"],
+      ["make a note of the parking spot, 4b", "create"], ["note this: book club picks sapiens", "create"],
+      ["start a note called packing list", "create"],
+      ["add socks to my packing list note", "append"], ["append milk to the grocery note", "append"],
+      ["find my note about the plumber", "search"], ["search notes for recipes", "search"], ["do i have a note about passwords", "search"],
+      ["read my packing list note", "read"], ["open the gift ideas note", "read"], ["what's in my grocery note", "read"]
+    ],
+    "counter": ["remind me to take notes in the meeting", "that's a good note to end on"]
+  }
+}

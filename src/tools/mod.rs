@@ -2,6 +2,7 @@ pub mod calculator;
 pub mod caldav;
 pub mod dev;
 pub mod fast_router;
+pub mod manifest;
 pub mod needle;
 pub mod productivity;
 pub mod system;
@@ -12,6 +13,7 @@ pub use calculator::CalculatorTool;
 pub use caldav::{CalDavCalendarTool, CalDavConfig, CalDavRemindersTool};
 pub use dev::{GitStatusTool, ShellTool};
 pub use fast_router::{FastRoute, follow_up_route, try_fast_route};
+pub use manifest::{Effect, Manifest, ParamKind};
 pub use needle::{Needle, NeedleConfig};
 pub use productivity::{TimerTool, fuzzy_match_title};
 pub use system::{
