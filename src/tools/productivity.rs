@@ -842,6 +842,16 @@ pub fn resolve_time_near(raw: &str, original: NaiveDateTime) -> Result<NaiveDate
         "pm" | "am" => return Ok(original),
         _ => {}
     }
+    // "the afternoon", "in the morning": the same day, that part of it.
+    let bare = lower
+        .trim_start_matches("to ")
+        .trim_start_matches("for ")
+        .trim_start_matches("at ");
+    if let (rest, Some(part)) = take_day_part(bare)
+        && rest.trim().is_empty()
+    {
+        return Ok(original.date().and_time(part.default_time()));
+    }
     if names_a_day(raw) {
         let when = parse_datetime_input(raw)?;
         // "move it to today" / "friday": a new day, same time of day.

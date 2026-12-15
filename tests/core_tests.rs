@@ -4580,3 +4580,23 @@ async fn change_requests_offer_the_calendar_even_without_its_words() {
         "{offers:?}"
     );
 }
+
+#[test]
+fn moving_to_a_part_of_the_day_keeps_the_day() {
+    use chrono::Timelike;
+    use fern::tools::productivity::resolve_time_near;
+    let fri_10am = chrono::NaiveDate::from_ymd_opt(2026, 12, 18)
+        .unwrap()
+        .and_hms_opt(10, 0, 0)
+        .unwrap();
+    for (raw, hour) in [
+        ("in the morning", 9),
+        ("the afternoon", 14),
+        ("afternoon", 14),
+        ("the evening", 18),
+        ("at night", 20),
+    ] {
+        let when = resolve_time_near(raw, fri_10am).unwrap();
+        assert_eq!((when.date(), when.hour()), (fri_10am.date(), hour), "{raw}");
+    }
+}
