@@ -59,8 +59,9 @@ Fern routes every query through a cascading, KV-cache-friendly pipeline:
 - **Every change is checked after it's made**: volume (level and mute) is read back, apps are confirmed running or quit (macOS), dark mode is read back, playback reports the player's state or the new track, and memories are read back after saving. A change that didn't take is reported as a failure, never as done.
 - **Undo**: "undo that" or "change it back" reverses the latest change (calendar adds, moves, and deletes; reminders; memories; timers; volume, including mute), up to 20 steps back. If the latest change can't be undone (say, opening an app), Fern says so instead of reversing an older one.
 - **Three routers, each where it's best**: the instant router handles common phrasings in under a millisecond. Requests it misses go to the LLM with the most relevant tools; it sees the conversation, so "can you add an event?" → "what and when?" → "piano at 6 tomorrow, work calendar" works. Needle, which runs locally, takes over when the LLM server is down or can't call tools, so Fern keeps working offline (`action_router`: `auto`, `llm`, or `needle`).
+- **Fast network tools**: web search, Wikipedia, and weather open their connections ahead of use (search and Wikipedia at startup; weather, whose server drops idle connections within seconds, as soon as your message mentions it), and a web search doesn't wait on DuckDuckGo's optional instant answer. The first weather check for a place asks wttr.in and notes its coordinates in the background; later checks for it go to Open-Meteo (~25-150 ms instead of ~550 ms+), falling back to wttr.in.
 - **Fast tool picking**: tool requests are streamed and cut off the moment the model starts answering in text instead (~0.2 s instead of seconds), offer tools in a stable order so the server reuses its cache, and carry only the last few messages. Optionally point `tool_endpoint` at a small, fast model (e.g. Gemma E2B) while `endpoint` runs a larger one for replies; the main server pre-reads the conversation while the small one picks.
-- **Dates the way people say them**: a time with no day means the next one ("6:30 pm" in the evening is tomorrow's); days the model adds on its own are dropped; "tmr", "dec 20", "1600", and "6:00 pm tomorrow" all parse.
+- **Dates the way people say them**: a time with no day means the next one ("6:30 pm" in the evening is tomorrow's); a bare hour from 1 to 7 means the evening ("piano at 6" is 6 PM; 8-11 stay morning, and an explicit am/pm always wins); days the model adds on its own are dropped; "tmr", "dec 20", "1600", and "6:00 pm tomorrow" all parse. Misspelled days and scheduling words are fixed before routing ("wendesday", "tomrrow", "calender").
 - **Answers about your schedule come from your calendar**: any question about it ("what do i have tn", "what about tmr", "am i free friday") reads the calendar that turn, even if the routers missed it, and the LLM may only state events, times, and people that a tool returned in that same turn. Texting shorthand ("tn", "tmr", "wk", "pls") is understood everywhere, and "mtg"/"appt" in schedule questions; titles and quoted text keep your words.
 - **"it" means the last thing you changed**: after adding or changing an event or reminder, these act on that exact item, instantly:
   - times and ranges: "update it to 7", "change it to 7:30to8", "7-10 pm", "6:30, move it", "at 6:30" (a bare time keeps its day, and "7" for a 6 PM event is 7 PM)
@@ -69,6 +70,7 @@ Fern routes every query through a cascading, KV-cache-friendly pipeline:
   - renames: "rename it to piano lesson", "call it standup"
   - "remove it", and "add it back" to restore it
   - "it isn't there": Fern looks it up again and says exactly where it is, or that it's gone
+  - **anything else, in your own words**: "pm", "no wait, 6 in the morning", "make it start half an hour later", "hmm actually do thursday". The model is shown the item and says what you meant in your terms (a day, a time, am/pm, a shift, a new name); Fern's own date code works out the actual time and applies it by id, so it can't hit the wrong event. The server is required to answer with a function call (`edit` or `no_change`), which keeps small models from replying in text. Messages that aren't edits leave the item alone.
 - **Tool log**: every tool call (request, router, tool, arguments, result) is appended to `tool_log.jsonl` next to the memory file (`tool_log` setting).
 - **Needle 3 (`V3Engine`) with V2 Fallback**: Int8 KV cache, constrained JSON decoding, argument checks (confidence gating at `0.55` only for tools without them), local date/time injection, and 1-turn follow-up context. Falls back to `V2Engine` if only `weights/needle2.cact` is present.
 - **Tiered, TTL-Decaying Memory (`MemoryStore`)**:
@@ -78,7 +80,7 @@ Fern routes every query through a cascading, KV-cache-friendly pipeline:
 - **Cross-Platform OS Control**: One `SystemBackend` trait with macOS, Linux, and Windows implementations drives volume, media, lock/sleep, apps, dark mode, file search, and screenshots. Implement the trait to support another desktop.
 - **Optional Apple Ecosystem Hooks**: On macOS, Calendar & Reminders use **EventKit** in-process (via [`eventkit-rs`](https://crates.io/crates/eventkit-rs)) and screen reading uses **Apple Vision OCR** (via [`objc2-vision`](https://crates.io/crates/objc2-vision)). No Swift, no helper binaries. Each can be compiled out or switched to AppleScript.
 - **Voice Pipeline**: Global push-to-talk hotkey on every desktop (`CGEventTap` on macOS, `global-hotkey` on Linux X11 and Windows, Enter-key fallback anywhere), RMS energy VAD + wake-word (`"Hey Fern"`), `whisper-server` or `whisper-cli` STT, and sentence-pipelined TTS (`say`, `espeak-ng`/`spd-say`, or Windows SAPI).
-- **Telemetry & Diagnostics**: Per-turn latency, TTFT, and zero-LLM hit rate (`/stats`, `GET /stats`), plus `fern --doctor` to see exactly which features and helper commands are available on your machine.
+- **Telemetry & Diagnostics**: Per-turn latency, TTFT, generation speed, and zero-LLM hit rate (`/stats`, `GET /stats`), plus `fern --doctor` to see exactly which features and helper commands are available on your machine.
 
 ---
 
@@ -123,7 +125,7 @@ File search always falls back to a bounded home-directory walk when no OS index 
      --spec-type draft-mtp \
      -md "$(ls ~/.cache/huggingface/hub/models--ggml-org--gemma-4-E2B-it-GGUF/snapshots/*/mtp-gemma-4-E2B-it-Q8_0.gguf)"
    ```
-   *Measured on an M3 MacBook Air: 57–62 tokens/s generation with `--spec-type draft-mtp`, vs 27 tok/s without it. `-np 1` gives Fern's single conversation the whole context, and `--no-mmproj` skips the vision projector Fern doesn't use. Start once without `-md` so `-hf` downloads the model (the MTP draft file comes with it), or use `:Q4_0` on 8 GB machines.*
+   *Measured on an M3 MacBook Air: 57–62 tokens/s generation with `--spec-type draft-mtp`, vs 27 tok/s without it. Tip: `-np 2 --kv-unified` (instead of `-np 1`) gives tool picking and replies their own cached prompts in the same memory; in testing, the first reply after a tool-picking turn started ~250 ms sooner (about 0.1 s instead of 0.35 s). `-np 1` gives Fern's single conversation the whole context, and `--no-mmproj` skips the vision projector Fern doesn't use. Start once without `-md` so `-hf` downloads the model (the MTP draft file comes with it), or use `:Q4_0` on 8 GB machines.*
 4. **Check your setup**:
    ```bash
    cargo run --release -- --doctor
@@ -234,34 +236,34 @@ tests/                     # core_tests.rs, caldav_tests.rs (all OSes), macos_te
 
 ### Terminal UI
 
-Running `fern` in a terminal starts an inline chat. The conversation prints into your terminal's normal scrollback, so you scroll, search, and select with the terminal as usual; only the input box and a one-line status stay pinned at the bottom:
+Running `fern` in a terminal starts an inline chat. The conversation prints into your terminal's normal scrollback, so you scroll, search, and select with the terminal as usual; only the input box stays pinned at the bottom, with a status line in its border:
 
 ```
-you
-  what's on my calendar today?
+❯ what's on my calendar today?
 
-fern
   you've got riley's birthday today, and pilates at 8:30.
-  llm · calendar · 1.1 s · first token 380 ms · 310 tok
+  calendar · 1.1s · 310 tok · 61 tok/s
 
-system
-  saved city: Springfield, OH
+· saved city: Springfield, OH
 
 ╭──────────────────────────────────────────────────────────────────╮
-│› ask fern anything · / for commands                              │
-╰──────────────────────────────────────────────────────────────────╯
- ● gemma-4-E2B-it · Q8_0                          18 tools · ctx 310/2048
+│ ask fern anything · / for commands                               │
+╰ ● gemma-4-E2B-it · Q8_0 ─────────────────────────── ━━━━━━━━━━ 15% ╯
 ```
 
-- **Replies stream in line by line**, with a footer showing how they were answered: `⚡ instant` (no LLM) or `llm`, plus tools used, time, time to first token, and tokens.
+- **Replies stream in smoothly**, with a footer: `⚡` for instant (no-LLM) answers, the tools used, the time, and for LLM replies the tokens and generation speed (`548ms · 412 tok · 85 tok/s`). While you wait, the line above the input says what's happening ("checking your calendar", "searching the web"); the input box stays put while replies start and end.
+- **Links** in replies are underlined and clickable in terminals that support hyperlinks (iTerm, Ghostty, kitty, WezTerm), even when a URL wraps.
+- **The input box grows** with your message, up to five lines.
 - **Personality:** Fern answers like a quick, warm friend texting back: lowercase, short, no filler, no unprompted offers. Device context (battery, network, clipboard) is only shared with the model when you ask about it, and emoji are stripped unless you use them first (`emoji` setting).
 - **Conversational replies** (on by default): instant answers from data-heavy tools (calendar, reminders, file search, memory, notes) are handed to the LLM to phrase naturally; exact results like math, timers, and volume stay verbatim and instant (`conversational_tools` setting). If the LLM is unreachable you get the raw answer instead. Turn it off with `/config set conversational_replies false` for raw, zero-LLM answers.
-- **The status line** shows server state (green online, yellow loading, red offline), the model, tool count, and context use against the server's window.
+- **The status line**, in the input box's bottom border, shows server state (green online, yellow loading, red offline), the model, and a gauge of the context window in use (yellow past 60%, red past 85%). `chat_only` hides it unless the server needs attention.
+- **Colors** follow your terminal's background (`theme`: `auto`, `dark`, `light`), with a 256-color fallback for terminals without 24-bit color.
 - **Command menu:** type `/` to open it. Each entry shows the command, its arguments, a description, and its category and alias; it filters as you type and continues into subcommands (`/memory ` → list, set, delete…), setting keys with their current values (`/config set `), and memory keys (`/memory delete `). `↑`/`↓` select, `tab` completes, `enter` runs (or completes when arguments are needed), `esc` closes.
 - **Settings editor:** `/config` opens an editor grouped by category. `↑`/`↓` move, `enter` toggles on/off settings or edits text, `←`/`→` cycle choices, typing filters, `esc` closes. Each setting shows its description and whether it applies immediately or after a restart (↻); changes are saved to your config file right away.
 - **Resizing:** a taller or shorter window just moves the input area; your scrollback is kept. A narrower or wider window reprints the conversation wrapped to the new width (terminals reflow old lines unpredictably), which clears what was in scrollback before Fern started.
-- **Keys:** `enter` send · `alt+enter`/`ctrl+j` newline · `↑`/`↓` input history · `ctrl+c` stop the reply, then clear input, then quit · `esc` stop/clear.
-- `fern --plain`, piped input, or a terminal that can't report its cursor position uses the line-based REPL instead.
+- **History:** what you send is saved to `input_history.jsonl` next to your memory file (the last 1,000 entries), so `↑`/`↓` work across restarts; `ctrl+r` searches it (type to filter, `ctrl+r` for older matches, `enter` to take one, `esc` to go back).
+- **Keys:** `enter` send · `shift+enter`/`alt+enter`/`ctrl+j` newline · `↑`/`↓` history · `ctrl+r` search history · `tab` complete · `ctrl+u` delete to the start · `ctrl+c` stop the reply, then clear input, then quit · `esc` stop/clear. `/help` lists commands and keys.
+- `fern --plain`, piped input, or a terminal that can't report its cursor position uses the line-based REPL instead. In a terminal it has line editing, `↑`/`↓` and `ctrl+r` over the same saved history, and shows what tool is running.
 
 ### Commands
 | Command | Action |
