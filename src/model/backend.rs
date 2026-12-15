@@ -310,6 +310,9 @@ struct ToolChatRequest<'a> {
     base: ChatRequest<'a>,
     tools: &'a Value,
     tool_choice: &'static str,
+    /// Lets one answer hold several calls ("add dentist friday and remind me
+    /// thursday"); llama-server returns at most one without it.
+    parallel_tool_calls: bool,
 }
 
 /// What a streamed tool-calling response has shown so far.
@@ -821,6 +824,7 @@ impl OpenAiCompatBackend {
             },
             tools,
             tool_choice,
+            parallel_tool_calls: true,
         };
         let mut response = self.send(&payload, true).await?;
         let mut parser = ToolStreamParser::default();

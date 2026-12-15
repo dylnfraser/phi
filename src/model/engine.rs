@@ -20,8 +20,8 @@ details from earlier messages. pass dates and times the way the user said them \
 (\"tomorrow at 6pm\", \"thursday at 2pm\"); never add a day or date the user didn't \
 say: a time with no day (\"6:30pm\") is fine as is, it means the next one, so call the \
 tool without asking which day. to change something just added (\"it\", \"that\"), call move/rename/delete with \
-its title. use short titles in the user's words. if no tool fits, or something required \
-is missing, call no_tool.";
+its title. use short titles in the user's words. if they ask for several things, call a \
+tool for each. if no tool fits, or something required is missing, call no_tool.";
 
 /// For the schedule check: decide whether the message is about the user's
 /// schedule, and if so read the calendar. Short, so small models call the tool.
