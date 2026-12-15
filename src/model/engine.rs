@@ -441,6 +441,12 @@ pub struct Model {
     /// Evidence for facts rarely said outright (which city is home), and
     /// where it's kept.
     hints: Option<(std::path::PathBuf, crate::context::facts::Hints)>,
+    /// Examples learned from use (`learn_from_log`), and where they're kept.
+    learning: Option<(std::path::PathBuf, crate::tools::learned::Learned)>,
+    /// The example learned last turn, unlearned if that turn is undone.
+    last_learned: Option<crate::tools::learned::LearnedExample>,
+    /// Calls that ran (and didn't fail) this turn.
+    turn_calls: Vec<ToolCall>,
     needle: Needle,
     stats: SessionStats,
     /// Have the LLM phrase instant (direct) tool answers conversationally.
@@ -522,6 +528,9 @@ impl Model {
             pending_fact: None,
             declined_facts: std::collections::BTreeSet::new(),
             hints: None,
+            learning: None,
+            last_learned: None,
+            turn_calls: Vec::new(),
             needle,
             stats: SessionStats::default(),
             conversational_direct: false,
@@ -1645,6 +1654,14 @@ impl Model {
             )));
         }
         let executions = self.needle.execute_calls(vec![undo.call.clone()]).await?;
+        // Undone right away: what was learned from that request was wrong.
+        if executions.first().is_some_and(|e| e.changed)
+            && let Some(example) = self.last_learned.take()
+            && let Some((path, learned)) = self.learning.as_mut()
+        {
+            learned.unlearn(&example);
+            learned.save(path);
+        }
         Ok(Some(match executions.first() {
             Some(exec) if exec.changed => format!("undone: {}", undo.description),
             Some(exec) => format!(
@@ -1915,6 +1932,20 @@ impl Model {
 
     /// Records this turn's confirmed changes, returning the previous turn's.
     fn note_changes(&mut self, request: &str, executions: &[ToolExecution]) -> Vec<String> {
+        self.turn_calls = executions
+            .iter()
+            .filter(|e| {
+                !e.arguments.is_null()
+                    && !e
+                        .output
+                        .as_str()
+                        .starts_with(&format!("tool '{}' error:", e.tool))
+            })
+            .map(|e| ToolCall {
+                name: e.tool.clone(),
+                arguments: e.arguments.clone(),
+            })
+            .collect();
         self.last_reads = executions
             .iter()
             .filter(|e| !e.changed && !e.arguments.is_null())
@@ -1983,11 +2014,57 @@ impl Model {
     /// Runs one turn: the request, then the reply (see [`Model::prompt_turn`]).
     /// Facts said in passing are offered to memory afterwards, and a yes or
     /// no to such an offer is handled first.
+    /// Learns from use (see [`learned`](crate::tools::learned)): requests the
+    /// tool model worked out become examples kept in `path`. Pair with
+    /// [`Needle::with_learned`] so the tool index uses them.
+    pub fn with_learning(mut self, path: std::path::PathBuf) -> Self {
+        let learned = crate::tools::learned::Learned::load(&path);
+        self.learning = Some((path, learned));
+        self
+    }
+
+    /// After a turn: a request the tool model (or Needle) had to work out,
+    /// with one call that went through, becomes an example for that tool.
+    fn learn_from_turn(&mut self, req: &str) {
+        let router = self.last_router();
+        let Some((path, learned)) = self.learning.as_mut() else {
+            return;
+        };
+        self.last_learned = None;
+        if !matches!(router, "llm" | "needle") || self.turn_calls.len() != 1 {
+            return;
+        }
+        let call = &self.turn_calls[0];
+        if call.name == "memory" {
+            return;
+        }
+        let example = crate::tools::learned::LearnedExample {
+            tool: call.name.clone(),
+            text: req.trim().to_owned(),
+            action: call
+                .arguments
+                .get("action")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+        };
+        learned.add(example.clone());
+        learned.save(path);
+        self.last_learned = Some(example);
+    }
+
+    /// Clears what the last turn left behind, before a new one.
+    fn begin_turn(&mut self) {
+        self.turn_calls.clear();
+        self.set_router("");
+    }
+
     pub async fn prompt(&mut self, req: &str) -> Result<String, FernError> {
         if let Some(answer) = self.settle_fact_offer(req).await? {
             return Ok(answer);
         }
+        self.begin_turn();
         let mut answer = self.prompt_turn(req).await?;
+        self.learn_from_turn(req);
         if let Some(note) = self.notice_fact(req).await? {
             self.append_to_reply(&note);
             answer.push_str(&note);
@@ -2008,7 +2085,9 @@ impl Model {
             on_token(&answer);
             return Ok(answer);
         }
+        self.begin_turn();
         let mut answer = self.prompt_stream_turn(req, &mut on_token).await?;
+        self.learn_from_turn(req);
         if let Some(note) = self.notice_fact(req).await? {
             on_token(&note);
             self.append_to_reply(&note);

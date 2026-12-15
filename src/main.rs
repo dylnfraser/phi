@@ -76,6 +76,10 @@ async fn run() -> Result<(), FernError> {
     if config.screen_context {
         needle = needle.with_screen(Arc::new(fern::context::screen::BrowserTabs));
     }
+    let learned_path = config.memory_path.with_file_name("learned_examples.json");
+    if config.learn_from_log {
+        needle = needle.with_learned(fern::tools::learned::Learned::load(&learned_path));
+    }
     match config.semantic_embedder() {
         Some(Ok(embedder)) => needle = needle.with_embedder(embedder),
         // Keyword ranking still works; say why meaning-based ranking is off.
@@ -98,6 +102,9 @@ async fn run() -> Result<(), FernError> {
         .with_action_router(config.action_router)
         .with_tool_backend(tool_backend)
         .with_emoji_policy(config.emoji);
+    if config.learn_from_log {
+        model = model.with_learning(learned_path);
+    }
 
     // Live context providers (TTL-cached; see `fern::context::system`).
     let (providers, unknown) =

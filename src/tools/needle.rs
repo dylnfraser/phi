@@ -130,6 +130,8 @@ pub struct Needle {
     memory_store: Option<crate::context::MemoryStore>,
     /// What's on screen, for "this" ("summarize this").
     screen: Option<Arc<dyn crate::context::screen::ScreenSource>>,
+    /// Examples learned from use, added to the tool index.
+    learned: Arc<super::learned::Learned>,
     /// Built from the registered tools on first use after a change, or ahead
     /// of time with [`prepare_tool_index`](Needle::prepare_tool_index).
     tool_index: Arc<RwLock<IndexSlot>>,
@@ -254,6 +256,7 @@ impl Needle {
             memory: None,
             memory_store: None,
             screen: None,
+            learned: Arc::default(),
         })
     }
 
@@ -284,7 +287,19 @@ impl Needle {
             memory: None,
             memory_store: None,
             screen: None,
+            learned: Arc::default(),
         }
+    }
+
+    /// Adds examples learned from use (see [`learned`](super::learned)) to
+    /// the tool index.
+    pub fn with_learned(mut self, learned: super::learned::Learned) -> Self {
+        self.learned = Arc::new(learned);
+        self.tool_index
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self
     }
 
     /// Lets "this" in a call ("summarize this", "remind me about this")
@@ -439,7 +454,11 @@ impl Needle {
             }
             slot.generation
         };
-        let index = Arc::new(ToolIndex::build(Arc::clone(embedder), self.tools.values()));
+        let index = Arc::new(ToolIndex::build_with(
+            Arc::clone(embedder),
+            self.tools.values(),
+            &self.learned,
+        ));
         store_index(&self.tool_index, generation, &index);
         Some(index)
     }
@@ -460,8 +479,9 @@ impl Needle {
         };
         let tools: Vec<Arc<dyn Tool>> = self.tools.values().cloned().collect();
         let slot = Arc::clone(&self.tool_index);
+        let learned = Arc::clone(&self.learned);
         std::thread::spawn(move || {
-            let index = Arc::new(ToolIndex::build(embedder, tools.iter()));
+            let index = Arc::new(ToolIndex::build_with(embedder, tools.iter(), &learned));
             store_index(&slot, generation, &index);
         });
     }

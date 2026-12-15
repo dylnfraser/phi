@@ -243,6 +243,15 @@ impl ToolIndex {
         embedder: Arc<dyn Embed>,
         tools: impl IntoIterator<Item = &'a Arc<dyn Tool>>,
     ) -> Self {
+        Self::build_with(embedder, tools, &super::learned::Learned::default())
+    }
+
+    /// [`build`](Self::build), adding examples learned from use.
+    pub fn build_with<'a>(
+        embedder: Arc<dyn Embed>,
+        tools: impl IntoIterator<Item = &'a Arc<dyn Tool>>,
+        learned: &super::learned::Learned,
+    ) -> Self {
         let mut example_meta = Vec::new();
         let mut counter_meta = Vec::new();
         let mut desc_meta = Vec::new();
@@ -258,8 +267,17 @@ impl ToolIndex {
                 let effect = m.effect_of_action(ex.action.as_deref());
                 example_meta.push((id.clone(), ex.action.clone(), ex.prev_tool.clone(), effect));
             }
+            for ex in learned.examples.iter().filter(|e| e.tool == id) {
+                example_texts.push(prepare(&ex.text));
+                let effect = m.effect_of_action(ex.action.as_deref());
+                example_meta.push((id.clone(), ex.action.clone(), None, effect));
+            }
             for text in &m.counter_examples {
                 counter_texts.push(prepare(text));
+                counter_meta.push(id.clone());
+            }
+            for ex in learned.counters.iter().filter(|e| e.tool == id) {
+                counter_texts.push(prepare(&ex.text));
                 counter_meta.push(id.clone());
             }
             let desc = tool.schema().description();

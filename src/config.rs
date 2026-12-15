@@ -101,6 +101,8 @@ pub struct FernConfig {
     pub news_feeds: Vec<String>,
     /// Let "this" mean the page open in the browser (read only when asked about).
     pub screen_context: bool,
+    /// Learn tool examples from requests the tool model worked out.
+    pub learn_from_log: bool,
     /// Facts said in passing: offer to remember them, save them, or neither.
     pub memory_autosave: crate::context::facts::Autosave,
 }
@@ -166,6 +168,7 @@ impl Default for FernConfig {
             disabled_tools: Vec::new(),
             news_feeds: Vec::new(),
             screen_context: true,
+            learn_from_log: false,
             memory_autosave: crate::context::facts::Autosave::Ask,
         }
     }
@@ -453,6 +456,11 @@ impl FernConfig {
             "toolsets" => self.toolsets = parse_list(raw_val.trim()),
             "disabled_tools" => self.disabled_tools = parse_list(raw_val.trim()),
             "news_feeds" => self.news_feeds = parse_list(raw_val.trim()),
+            "learn_from_log" => {
+                if let Ok(v) = val.parse() {
+                    self.learn_from_log = v;
+                }
+            }
             "screen_context" => {
                 if let Ok(v) = val.parse() {
                     self.screen_context = v;

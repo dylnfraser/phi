@@ -244,6 +244,13 @@ pub const SETTINGS: &[SettingSpec] = &[
         "News feeds (RSS, Atom, or JSON Feed addresses) for headlines; empty: BBC, NPR, and the Guardian.",
     ),
     spec(
+        "learn_from_log",
+        "Routing",
+        Bool,
+        false,
+        "Learn from use: requests the tool model had to work out become examples (kept next to the memory file), and ones you undo right away become counter-examples. Takes effect on the next start.",
+    ),
+    spec(
         "screen_context",
         "Tools",
         Bool,
@@ -437,6 +444,7 @@ impl FernConfig {
             "disabled_tools" => list(&self.disabled_tools),
             "news_feeds" => list(&self.news_feeds),
             "screen_context" => self.screen_context.to_string(),
+            "learn_from_log" => self.learn_from_log.to_string(),
             "memory_autosave" => self.memory_autosave.name().to_owned(),
             "search_backend" => self.search_backend.clone(),
             "searxng_url" => opt(&self.searxng_url),

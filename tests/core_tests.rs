@@ -5056,3 +5056,39 @@ async fn conversations_worth_recalling_are_summarized_when_they_end() {
     assert_eq!(store.learned().len(), 1);
     let _ = std::fs::remove_file(&path);
 }
+
+#[tokio::test]
+async fn requests_the_tool_model_works_out_are_learned() {
+    let path = std::env::temp_dir().join(format!("fern-learned-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let backend = Arc::new(MockBackend::new("ok"));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    )
+    .with_learning(path.clone());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    model.register_tool(recording_calendar(Arc::clone(&seen)));
+    *backend.tool_calls.lock().unwrap() = vec![ToolCall {
+        name: "calendar".to_owned(),
+        arguments: json!({ "action": "create", "title": "piano practice", "start": "tomorrow at 6pm" }),
+    }];
+    model
+        .prompt("pencil in piano practice tomorrow at 6pm on my calendar")
+        .await
+        .unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    // Small talk next: nothing learned from it, and the example stays.
+    model.prompt("thanks").await.unwrap();
+    let learned = fern::tools::learned::Learned::load(&path);
+    assert_eq!(
+        learned.examples,
+        vec![fern::tools::learned::LearnedExample {
+            tool: "calendar".into(),
+            text: "pencil in piano practice tomorrow at 6pm on my calendar".into(),
+            action: Some("create".into()),
+        }]
+    );
+    let _ = std::fs::remove_file(&path);
+}
