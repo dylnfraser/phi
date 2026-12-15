@@ -130,6 +130,9 @@ async fn run() -> Result<(), FernError> {
     let one_shot = !args.is_empty() && !matches!(args[0].as_str(), "--serve" | "--daemon");
     if !one_shot {
         tokio::spawn(model.warmup_task());
+        // Open the network tools' connections now, so the first web search
+        // or weather check skips the handshake (no queries are sent).
+        model.tool_warmer().warm_all();
     }
 
     // Optional localhost HTTP server mode for launchers, scripts & Shortcuts (`fern --serve [port]`).

@@ -13,9 +13,18 @@ fn build_web_client() -> Client {
     Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
+        // Keep warmed connections around between questions.
+        .pool_idle_timeout(Duration::from_secs(300))
+        .tcp_keepalive(Duration::from_secs(60))
         .user_agent("fern-assistant/0.1")
         .build()
         .unwrap_or_else(|_| Client::new())
+}
+
+/// Opens (and pools) a connection to `url`'s host with a HEAD request,
+/// ignoring the response: only the connection matters.
+async fn preconnect(client: &Client, url: &str) {
+    let _ = client.head(url).send().await;
 }
 
 /// How long a DuckDuckGo search waits for the instant answer once the
@@ -73,6 +82,15 @@ impl Default for WeatherTool {
 impl Tool for WeatherTool {
     fn id(&self) -> &str {
         "weather"
+    }
+
+    fn warm(&self) -> BoxFuture<'_, ()> {
+        Box::pin(preconnect(&self.client, "https://wttr.in/"))
+    }
+
+    /// wttr.in closes idle connections within about two seconds.
+    fn stays_warm(&self) -> bool {
+        false
     }
 
     fn schema(&self) -> &ToolSchema {
@@ -151,6 +169,13 @@ impl Default for WikipediaTool {
 impl Tool for WikipediaTool {
     fn id(&self) -> &str {
         "wikipedia"
+    }
+
+    fn warm(&self) -> BoxFuture<'_, ()> {
+        Box::pin(preconnect(
+            &self.client,
+            "https://en.wikipedia.org/api/rest_v1/",
+        ))
     }
 
     fn schema(&self) -> &ToolSchema {
@@ -542,6 +567,20 @@ impl Tool for WebSearchTool {
 
     fn schema(&self) -> &ToolSchema {
         &self.schema
+    }
+
+    fn warm(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            match &self.backend {
+                SearchBackend::SearXng { base_url } => preconnect(&self.client, base_url).await,
+                SearchBackend::DuckDuckGo => {
+                    tokio::join!(
+                        preconnect(&self.client, "https://html.duckduckgo.com/html/"),
+                        preconnect(&self.client, "https://api.duckduckgo.com/"),
+                    );
+                }
+            }
+        })
     }
 
     fn execute(&self, args: Value) -> BoxFuture<'_, Result<ToolOutput, String>> {

@@ -4103,3 +4103,58 @@ async fn small_talk_after_a_question_does_not_consult_the_tool_model() {
         "no open request, so the answer isn't treated as one"
     );
 }
+
+#[tokio::test]
+async fn tool_connections_are_warmed_for_what_is_being_typed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Warmable {
+        schema: ToolSchema,
+        warmed: Arc<AtomicUsize>,
+    }
+    impl Tool for Warmable {
+        fn id(&self) -> &str {
+            self.schema.name()
+        }
+        fn schema(&self) -> &ToolSchema {
+            &self.schema
+        }
+        fn execute(&self, _: Value) -> BoxFuture<'_, Result<ToolOutput, String>> {
+            Box::pin(async { Ok(ToolOutput::Direct("ok".into())) })
+        }
+        fn warm(&self) -> BoxFuture<'_, ()> {
+            self.warmed.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {})
+        }
+    }
+    let weather = Arc::new(AtomicUsize::new(0));
+    let search = Arc::new(AtomicUsize::new(0));
+    let mut needle = Needle::without_engine();
+    for (name, description, count) in [
+        ("weather", "Get the current weather forecast.", &weather),
+        ("web_search", "Search the web for news.", &search),
+    ] {
+        needle.register_tool(Warmable {
+            schema: ToolSchema::new(name, description, json!({ "type": "object" })),
+            warmed: Arc::clone(count),
+        });
+    }
+    let warmer = needle.warmer();
+    let settle = || tokio::time::sleep(std::time::Duration::from_millis(20));
+
+    warmer.warm_for("what's the weather ");
+    settle().await;
+    assert_eq!(weather.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        search.load(Ordering::SeqCst),
+        0,
+        "only what the text points to"
+    );
+    // Not again within a minute.
+    warmer.warm_for("what's the weather like ");
+    settle().await;
+    assert_eq!(weather.load(Ordering::SeqCst), 1);
+    // Startup warms the rest.
+    warmer.warm_all();
+    settle().await;
+    assert_eq!(search.load(Ordering::SeqCst), 1);
+}

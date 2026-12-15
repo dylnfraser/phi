@@ -249,6 +249,14 @@ impl Needle {
     }
 
     /// Returns the deterministically sorted names of all registered tools.
+    /// A [`ToolWarmer`] over the registered tools.
+    pub fn warmer(&self) -> ToolWarmer {
+        ToolWarmer {
+            tools: Arc::new(self.tools.values().cloned().collect()),
+            last: Arc::default(),
+        }
+    }
+
     pub fn tool_names(&self) -> Vec<String> {
         self.tools.keys().cloned().collect()
     }
@@ -653,6 +661,54 @@ impl Needle {
         }
         indexed.sort_by_key(|(idx, _)| *idx);
         Ok(indexed.into_iter().map(|(_, exec)| exec).collect())
+    }
+}
+
+/// Warms tools' network connections ([`Tool::warm`]): all of them at startup,
+/// and the ones a message being typed is likely to need. Each tool is warmed
+/// at most once a minute. Cheap to clone and usable from any task.
+#[derive(Clone)]
+pub struct ToolWarmer {
+    tools: Arc<Vec<Arc<dyn Tool>>>,
+    last: Arc<Mutex<HashMap<String, Instant>>>,
+}
+
+impl ToolWarmer {
+    const EVERY: Duration = Duration::from_secs(60);
+
+    /// Warms every tool whose connections outlast a short idle (in the
+    /// background).
+    pub fn warm_all(&self) {
+        for tool in self.tools.iter().filter(|t| t.stays_warm()) {
+            self.warm(tool);
+        }
+    }
+
+    /// Warms the (up to two) tools `text` most likely needs.
+    pub fn warm_for(&self, text: &str) {
+        for (id, _) in rank_tools_lexical(text, self.tools.iter())
+            .into_iter()
+            .take(2)
+        {
+            if let Some(tool) = self.tools.iter().find(|t| t.id() == id) {
+                self.warm(tool);
+            }
+        }
+    }
+
+    fn warm(&self, tool: &Arc<dyn Tool>) {
+        let mut last = self.last.lock().unwrap_or_else(|p| p.into_inner());
+        if last
+            .get(tool.id())
+            .is_some_and(|at| at.elapsed() < Self::EVERY)
+        {
+            return;
+        }
+        last.insert(tool.id().to_owned(), Instant::now());
+        let tool = Arc::clone(tool);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move { tool.warm().await });
+        }
     }
 }
 

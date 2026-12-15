@@ -115,6 +115,20 @@ pub trait Tool: Send + Sync {
     fn take_undo(&self) -> Option<Undo> {
         None
     }
+
+    /// Opens the tool's network connections ahead of use (the TLS handshake
+    /// to its API), so the next call skips that setup. Sends no query.
+    /// Default: nothing to warm.
+    fn warm(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    /// Whether a warmed connection stays open long enough to be worth
+    /// warming at startup. Some servers close idle connections within
+    /// seconds; those are only warmed while a message is being typed.
+    fn stays_warm(&self) -> bool {
+        true
+    }
 }
 
 /// One-slot holder tools use to record the undo for their latest change.

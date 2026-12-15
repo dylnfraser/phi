@@ -497,6 +497,11 @@ impl Model {
         self.needle.engine_version()
     }
 
+    /// Warms tools' network connections (see [`crate::tools::needle::ToolWarmer`]).
+    pub fn tool_warmer(&self) -> crate::tools::needle::ToolWarmer {
+        self.needle.warmer()
+    }
+
     /// Number of registered tools.
     pub fn tool_count(&self) -> usize {
         self.needle.tool_count()

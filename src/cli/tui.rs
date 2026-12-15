@@ -83,6 +83,7 @@ pub async fn run_tui(
     // `terminal_supported` may have learned the real background color.
     theme::set_mode(config.theme);
     let backend = Arc::clone(model.backend());
+    let warmer = model.tool_warmer();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (cancel_tx, cancel_rx) = mpsc::unbounded_channel();
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
@@ -130,6 +131,7 @@ pub async fn run_tui(
     let _ = execute!(io::stdout(), EnableBracketedPaste);
     let mut app = App::new();
     app.smooth = true;
+    app.warmer = Some(warmer);
     app.load_history(history_path);
     let result = app
         .run(&mut terminal, input_rx, ev_rx, cmd_tx, cancel_tx)
@@ -740,6 +742,8 @@ struct App {
     activity: Option<String>,
     /// The blank line before the next message is already printed.
     separated: bool,
+    /// Warms the connections a message being typed will likely need.
+    warmer: Option<crate::tools::needle::ToolWarmer>,
     /// Where input history is saved between sessions (JSON string per line).
     history_path: Option<std::path::PathBuf>,
     /// Ctrl+R history search in progress.
@@ -790,6 +794,7 @@ impl App {
             log: Vec::new(),
             activity: None,
             separated: false,
+            warmer: None,
             history_path: None,
             search: None,
             smooth: false,
@@ -1638,6 +1643,14 @@ impl App {
         self.input.insert(self.cursor, c);
         self.cursor += 1;
         self.menu_selected = 0;
+        // At the end of each word: if the message so far points at a network
+        // tool ("what's the weather"), open its connection before Enter.
+        if c == ' '
+            && let Some(warmer) = &self.warmer
+            && self.input.first() != Some(&'/')
+        {
+            warmer.warm_for(&self.input_text());
+        }
     }
 
     /// Keys while the settings editor is open.
