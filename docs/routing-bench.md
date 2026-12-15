@@ -33,6 +33,17 @@ The training split is no longer a fair measure: some tool examples were written 
 
 End to end, against the LLM server: the phrasing audit passes 69 of 69. The conversation eval varies from run to run because the LLM does. Over repeated runs it averaged about 1.9 failed turns per run with keyword ranking and 1.25 with semantic ranking and the offer cutoff. Small talk right after a calendar answer used to read the calendar about 2.7 times per run of the "small talk after the calendar" session; after making the schedule check choose between the calendar and `no_tool`, and skipping it for clear small talk, about 0.9 (mostly "any tips for a free afternoon", which may fairly go either way). Two turns fail regardless of these changes: "push the plants reminder to the evening" (every run) and, around midnight, the "two events with the same name" session.
 
+## Small models as the tool picker
+
+The phrasing audit with another model picking tools (`FERN_ENDPOINT` pointed at a second llama-server), December 15, 2026, M-series MacBook:
+
+| Model | Right tools | Average per request |
+|---|---|---|
+| Gemma 4 E2B Q8_0 (default) | 69 of 69 | 256 ms |
+| Qwen3-1.7B Q8_0 | 65 of 69 (both runs) | 339–443 ms |
+
+Qwen3-1.7B created a reminder instead of moving one ("push the trash reminder to friday"), made no call for "wake me up in 20 minutes" or "set a timr for 3 min", and garbled a two-part request. Gemma 4 E2B stays the default.
+
 ## Where semantic ranking still misses
 
 From the held-out split:

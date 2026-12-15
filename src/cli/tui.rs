@@ -3253,8 +3253,8 @@ mod tests {
         // Tab fills the command; the menu moves on to its subcommands.
         app.on_key(key(KeyCode::Tab), &cmd_tx, &cancel_tx);
         assert_eq!(app.input_text(), "/memory ");
-        // The bare command comes first, then its 5 subcommands.
-        assert_eq!(app.menu().len(), 6);
+        // The bare command comes first, then its 6 subcommands.
+        assert_eq!(app.menu().len(), 7);
         assert_eq!(app.menu()[0].label, "/memory");
         app.on_key(key(KeyCode::Down), &cmd_tx, &cancel_tx);
         app.on_key(key(KeyCode::Down), &cmd_tx, &cancel_tx);

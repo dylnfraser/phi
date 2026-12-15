@@ -428,8 +428,9 @@ pub struct Model {
     memory_store: Option<MemoryStore>,
     /// Facts said in passing: offer to remember them, save them, or neither.
     autosave: crate::context::facts::Autosave,
-    /// A fact Fern offered to remember, waiting for a yes or no.
-    pending_fact: Option<crate::context::facts::Fact>,
+    /// A fact Fern offered to remember, waiting for a yes or no, and the
+    /// message it came from.
+    pending_fact: Option<(crate::context::facts::Fact, String)>,
     /// Facts the user said not to remember (`key: value`), never offered again.
     declined_facts: std::collections::BTreeSet<String>,
     /// Evidence for facts rarely said outright (which city is home), and
@@ -1828,6 +1829,7 @@ impl Model {
     async fn save_fact(
         &mut self,
         fact: &crate::context::facts::Fact,
+        said: &str,
     ) -> Result<Option<String>, FernError> {
         let previous = self.memory_store.as_ref().and_then(|m| m.get(&fact.key));
         let call = ToolCall {
@@ -1839,6 +1841,9 @@ impl Model {
             return Ok(None);
         }
         self.record_undos(&executions);
+        if let Some(store) = &self.memory_store {
+            let _ = store.mark_learned(&fact.key, said);
+        }
         Ok(Some(match previous {
             Some(old) if !old.eq_ignore_ascii_case(&fact.value) => {
                 format!("updated your {} from {old} to {}", fact.key, fact.value)
@@ -1850,7 +1855,7 @@ impl Model {
     /// A yes or no to "want me to remember ...?": saves the fact or notes not
     /// to offer it again. Anything else drops the offer and runs as usual.
     async fn settle_fact_offer(&mut self, req: &str) -> Result<Option<String>, FernError> {
-        let Some(fact) = self.pending_fact.take() else {
+        let Some((fact, said)) = self.pending_fact.take() else {
             return Ok(None);
         };
         let turn_start = Instant::now();
@@ -1859,7 +1864,7 @@ impl Model {
                 hints.clear(&fact.key);
                 hints.save(path);
             }
-            self.save_fact(&fact)
+            self.save_fact(&fact, &said)
                 .await?
                 .unwrap_or_else(|| "couldn't save that, sorry".to_owned())
         } else if crate::context::facts::says_no(req) {
@@ -1917,11 +1922,11 @@ impl Model {
             return Ok(match self.autosave {
                 Autosave::Ask => {
                     let note = format!("\n\nwant me to remember that {}?", fact.sentence());
-                    self.pending_fact = Some(fact);
+                    self.pending_fact = Some((fact, req.to_owned()));
                     Some(note)
                 }
                 Autosave::Quiet => self
-                    .save_fact(&fact)
+                    .save_fact(&fact, req)
                     .await?
                     .map(|said| format!("\n\n({said})")),
                 Autosave::Off => None,
@@ -1939,7 +1944,7 @@ impl Model {
                 "\n\nis {} home? i'll use it for things like the weather.",
                 fact.value
             );
-            self.pending_fact = Some(fact);
+            self.pending_fact = Some((fact, req.to_owned()));
             note
         }))
     }

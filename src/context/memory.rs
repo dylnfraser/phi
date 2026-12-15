@@ -48,6 +48,9 @@ pub struct MemoryEntry {
     pub expires_at: Option<i64>,
     #[serde(default)]
     pub access_count: u32,
+    /// For memories Fern saved without being asked: what the user said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learned_from: Option<String>,
 }
 
 impl MemoryEntry {
@@ -61,6 +64,7 @@ impl MemoryEntry {
             last_accessed_at: now,
             expires_at,
             access_count: 0,
+            learned_from: None,
         }
     }
 
@@ -219,6 +223,26 @@ impl MemoryStore {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    /// Notes that `key` was saved without being asked, from `message`.
+    pub fn mark_learned(&self, key: &str, message: &str) -> Result<(), FernError> {
+        {
+            let mut guard = self.entries.write().unwrap_or_else(|p| p.into_inner());
+            match guard.get_mut(key) {
+                Some(entry) => entry.learned_from = Some(message.to_owned()),
+                None => return Ok(()),
+            }
+        }
+        self.save()
+    }
+
+    /// Memories Fern saved without being asked, with what the user said.
+    pub fn learned(&self) -> Vec<(String, MemoryEntry)> {
+        self.entries_snapshot()
+            .into_iter()
+            .filter(|(_, e)| e.learned_from.is_some())
+            .collect()
     }
 
     /// Marks `keys` as just used (for recency and frequency in retrieval).

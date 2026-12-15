@@ -846,6 +846,7 @@ async fn memory_tiers_ttl_expiry_staleness_and_retrieval() {
             last_accessed_at: now - 200 * 86_400,
             expires_at: None,
             access_count: 0,
+            learned_from: None,
         },
     );
     std::fs::write(&tmp_path, serde_json::to_string_pretty(&entries).unwrap()).unwrap();
@@ -4836,6 +4837,13 @@ async fn facts_said_in_passing_are_offered_to_memory() {
     let reply = model.prompt("yes").await.unwrap();
     assert_eq!(reply, "got it, your home city is denver");
     assert_eq!(store.get("home city").as_deref(), Some("denver"));
+    // Marked with what was said, for /memory review.
+    let learned = store.learned();
+    assert_eq!(learned.len(), 1);
+    assert_eq!(
+        learned[0].1.learned_from.as_deref(),
+        Some("i live in denver")
+    );
     // It can be undone like any other change.
     model.prompt("undo that").await.unwrap();
     assert_eq!(store.get("home city"), None);

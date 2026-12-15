@@ -22,6 +22,7 @@ pub enum SlashCommand {
     MemorySet { key: String, value: String },
     MemoryStale,
     MemoryPrune,
+    MemoryReview,
     Config,
     ConfigSet { key: String, value: String },
     Stats,
@@ -58,6 +59,7 @@ pub fn parse_slash_command(input: &str) -> Option<SlashCommand> {
         "/memory" | "/memories" => match arg1.to_ascii_lowercase().as_str() {
             "" | "list" | "ls" => SlashCommand::MemoryList,
             "stale" => SlashCommand::MemoryStale,
+            "review" | "learned" => SlashCommand::MemoryReview,
             "prune" => SlashCommand::MemoryPrune,
             "set" | "edit" | "add" => match arg2.split_once(char::is_whitespace) {
                 Some((key, value)) if !value.trim().is_empty() => SlashCommand::MemorySet {
@@ -158,7 +160,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     ),
     cmd(
         "/memory",
-        "[list|set|delete|stale|prune]",
+        "[list|set|delete|review|stale|prune]",
         "memory",
         Some("/memories"),
         "list saved memories",
@@ -166,6 +168,7 @@ pub const COMMANDS: &[CommandSpec] = &[
             sub("list", "", "list saved memories"),
             sub("set", "<key> <value>", "add or edit a memory"),
             sub("delete", "<key>", "delete a memory"),
+            sub("review", "", "show what fern saved without being asked"),
             sub("stale", "", "show memories unused for 90 days"),
             sub("prune", "", "delete expired and stale memories"),
         ],
@@ -368,7 +371,12 @@ pub fn apply_command(
                             .expires_at
                             .map(|t| format!(" (expires in {})", human_duration(t - now)))
                             .unwrap_or_default();
-                        format!("  {key:<width$}  {tier:<9}  {}{expiry}", e.value)
+                        let learned = if e.learned_from.is_some() {
+                            "  (learned)"
+                        } else {
+                            ""
+                        };
+                        format!("  {key:<width$}  {tier:<9}  {}{expiry}{learned}", e.value)
                     })
                     .collect()
             }
@@ -433,6 +441,24 @@ pub fn apply_command(
                 "restart fern to apply"
             };
             vec![format!("{key} = {shown} ({when})")]
+        }
+        SlashCommand::MemoryReview => {
+            let learned = memory.learned();
+            if learned.is_empty() {
+                vec!["nothing saved without asking yet".to_owned()]
+            } else {
+                let mut lines = vec![
+                    "saved from things you said (delete one with /memory delete <key>):".to_owned(),
+                ];
+                lines.extend(learned.into_iter().map(|(k, e)| {
+                    format!(
+                        "  {k}: {}  (from \"{}\")",
+                        e.value,
+                        e.learned_from.unwrap_or_default()
+                    )
+                }));
+                lines
+            }
         }
         SlashCommand::MemoryStale => {
             let stale = memory.stale_entries(DEFAULT_STALE_DAYS);
