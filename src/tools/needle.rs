@@ -780,15 +780,29 @@ impl Needle {
 
     /// Whether any registered tool plausibly relates to `text`: it shares
     /// words with one, or (when ranking by meaning) it reads more like a tool's
-    /// example requests than small talk ("i can barely hear this").
+    /// example requests than small talk ("i can barely hear this"). Shared
+    /// words don't count when the message is clearly small talk ("ugh, long
+    /// day").
     pub fn has_relevant_tools(&self, text: &str) -> bool {
         if is_trivial_query(text) {
             return false;
         }
-        !rank_tools_lexical(text, self.tools.values()).is_empty()
-            || self
-                .tool_index()
-                .is_some_and(|index| index.looks_like_tool_request(&index.embed(text), None))
+        let shares_words = !rank_tools_lexical(text, self.tools.values()).is_empty();
+        match self.tool_index() {
+            Some(index) => {
+                let query = index.embed(text);
+                index.looks_like_tool_request(&query, None)
+                    || (shares_words && !index.reads_as_small_talk(&query, None))
+            }
+            None => shares_words,
+        }
+    }
+
+    /// Whether `text` is clearly small talk, when ranking by meaning (see
+    /// [`ToolIndex::reads_as_small_talk`]); `false` otherwise.
+    pub fn is_small_talk(&self, text: &str) -> bool {
+        self.tool_index()
+            .is_some_and(|index| index.reads_as_small_talk(&index.embed(text), None))
     }
 
     /// The probability that `text` asks to change something rather than look

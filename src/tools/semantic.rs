@@ -137,6 +137,9 @@ const COUNTER_PENALTY: f32 = 0.15;
 /// a little below 0, because missing a tool request costs more than asking the
 /// tool picker about small talk.
 const TOOL_MARGIN: f32 = -0.05;
+/// [`ToolIndex::tool_margin`] below which a request is small talk even if it
+/// shares words with a tool. Tuned on the routing bench's training split.
+const SMALL_TALK_MARGIN: f32 = -0.35;
 
 /// Trains the "read or change" head from the examples and their actions' effects.
 fn train_effect_head(examples: &[Entry]) -> Option<Head> {
@@ -245,6 +248,13 @@ impl ToolIndex {
     /// [`tool_margin`](Self::tool_margin)).
     pub fn looks_like_tool_request(&self, query: &[f32], prev_tool: Option<&str>) -> bool {
         self.tool_margin(query, prev_tool) > TOOL_MARGIN
+    }
+
+    /// Whether `query` is much closer to small talk than to any tool example
+    /// ("ugh, long day"): then words that a tool also uses ("day") don't make
+    /// it a tool request.
+    pub fn reads_as_small_talk(&self, query: &[f32], prev_tool: Option<&str>) -> bool {
+        self.tool_margin(query, prev_tool) < SMALL_TALK_MARGIN
     }
 
     /// The probability that `request` asks to change something rather than

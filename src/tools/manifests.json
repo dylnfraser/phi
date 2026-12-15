@@ -227,6 +227,9 @@
     "examples": [
       ["what's on today", "today"], ["what's my day look like", "today"], ["do i have anything today", "today"],
       ["any meetings this afternoon", "today"], ["what's on my agenda", "today"],
+      ["am i busy later", "today"], ["how packed is my afternoon", "today"], ["is today swamped", "today"],
+      ["got anything going on tonight", "today"], ["do i have time for a nap this afternoon", "today"], ["how busy am i tomorrow", "tomorrow"],
+      ["is my morning free", "today"], ["anything after work", "today"],
       ["what's happening tomorrow", "tomorrow"], ["do i have plans tomorrow night", "tomorrow"],
       ["what's on wednesday", "day"], ["am i busy on the 20th", "day"], ["what do i have monday morning", "day"],
       ["what's coming up this week", "upcoming"], ["when's my next appointment", "upcoming"], ["any plans this weekend", "upcoming"],

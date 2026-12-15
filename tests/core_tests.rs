@@ -3982,7 +3982,8 @@ async fn the_tool_model_catches_schedule_questions_the_keywords_miss() {
         arguments: json!({ "action": "today" }),
     };
 
-    // An unusual phrasing: the model, offered only the calendar, reads it.
+    // An unusual phrasing: the model, offered only the calendar (and
+    // `no_tool`, for "not about the schedule"), reads it.
     let backend = Arc::new(MockBackend::new("you've got two things this afternoon."));
     let seen = Arc::new(Mutex::new(Vec::new()));
     let mut model = model_with(&backend, &seen);
@@ -3993,7 +3994,10 @@ async fn the_tool_model_catches_schedule_questions_the_keywords_miss() {
         vec![json!({ "action": "today" })]
     );
     let offers = backend.tool_offers.lock().unwrap().clone();
-    assert_eq!(offers.last().unwrap(), &vec!["calendar".to_owned()]);
+    assert_eq!(
+        offers.last().unwrap(),
+        &vec!["calendar".to_owned(), "no_tool".to_owned()]
+    );
 
     // It only ever reads: a write it makes is dropped.
     let backend = Arc::new(MockBackend::new("ok"));

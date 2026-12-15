@@ -818,6 +818,27 @@ fn any() -> Check {
     Box::new(|_| Ok(()))
 }
 
+/// No tool ran this turn (small talk shouldn't read the calendar).
+fn no_tools() -> Check {
+    Box::new(|s| {
+        let used = s
+            .model
+            .stats()
+            .last_turn
+            .as_ref()
+            .map(|t| t.tools_invoked.clone())
+            .unwrap_or_default();
+        if used.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "want no tools, used {used:?} (router: {})",
+                s.model.last_router()
+            ))
+        }
+    })
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the LLM server and Needle weights"]
 async fn real_sessions_end_in_the_right_state() {
@@ -1133,6 +1154,18 @@ async fn real_sessions_end_in_the_right_state() {
             ],
         ),
         (
+            "small talk after the calendar",
+            vec![
+                ("whats on my calendar", any()),
+                ("what should i make for dinner", no_tools()),
+                ("i'm so tired this morning", no_tools()),
+                ("ugh, long day", no_tools()),
+                // Reading the calendar to suggest how to use a free afternoon
+                // is reasonable too.
+                ("any tips for a free afternoon", any()),
+            ],
+        ),
+        (
             "volume and change it back",
             vec![
                 ("set my volume to 0", volume_is(0, true)),
@@ -1143,7 +1176,12 @@ async fn real_sessions_end_in_the_right_state() {
 
     let mut failures = Vec::new();
     let mut turns = 0;
+    // FERN_EVAL_ONLY=<words>: run only sessions whose name contains them.
+    let only = std::env::var("FERN_EVAL_ONLY").ok();
     for (name, steps) in conversations {
+        if only.as_deref().is_some_and(|o| !name.contains(o)) {
+            continue;
+        }
         println!("\n## {name}");
         let mut s = session();
         if name.starts_with("schedule questions") {

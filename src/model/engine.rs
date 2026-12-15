@@ -27,8 +27,8 @@ tool for each. if no tool fits, or something required is missing, call no_tool."
 /// schedule, and if so read the calendar. Short, so small models call the tool.
 const SCHEDULE_CHECK_PROMPT: &str = "you decide whether the user's last message asks about \
 their own schedule: events, meetings, plans, or free time. if it does, call the calendar \
-tool to read the day or days it means, using [now] to work out dates. if it doesn't, \
-reply with just: no";
+tool to read the day or days it means, using [now] to work out dates. if it doesn't \
+(small talk, how they feel, a question about anything else), call no_tool";
 
 /// For understanding changes to the item in play. The model only says what
 /// the user meant, in their terms; Fern's date code (the same the tools use
@@ -774,6 +774,12 @@ impl Model {
         self.needle.warmer()
     }
 
+    /// Which router picked the last turn's tools ("instant", "llm",
+    /// "follow-up", "schedule-check", ...); empty when none ran.
+    pub fn last_router(&self) -> &'static str {
+        self.router.lock().map(|r| *r).unwrap_or("")
+    }
+
     /// Builds the index that ranks tools by meaning in the background (see
     /// [`Needle::prepare_tool_index`]). Call once tools are registered.
     pub fn prepare_tool_index(&self) {
@@ -843,6 +849,7 @@ impl Model {
             && !self.wants_action(req)
             && might_be_about_schedule(req)
             && !crate::tools::needle::is_trivial_query(req)
+            && !self.needle.is_small_talk(req)
             && let Some(call) = self.llm_schedule_call(req).await
         {
             self.set_router("schedule-check");
@@ -1227,10 +1234,13 @@ impl Model {
     /// are dropped (this only decides whether to look), and so is anything
     /// slower than [`SCHEDULE_CHECK_TIMEOUT`] or a server error.
     async fn llm_schedule_call(&self, req: &str) -> Option<ToolCall> {
-        let specs = self.needle.llm_tool_specs("", 0, &["calendar".to_owned()]);
+        let mut specs = self.needle.llm_tool_specs("", 0, &["calendar".to_owned()]);
         if specs.is_empty() {
             return None;
         }
+        // A call is required, and "no" is a function too: small models asked
+        // to reply "no" in text often call the calendar instead.
+        specs.push(no_tool_spec());
         let tools = serde_json::Value::Array(specs);
         let request = format!(
             "{req}\n\n[now: {}]",
@@ -1241,7 +1251,7 @@ impl Model {
         let picker = self.tool_backend.as_ref().unwrap_or(&self.backend);
         let turn = tokio::time::timeout(
             SCHEDULE_CHECK_TIMEOUT,
-            picker.complete_with_tools(&messages, &tools),
+            picker.complete_with_required_tool(&messages, &tools),
         )
         .await
         .ok()?

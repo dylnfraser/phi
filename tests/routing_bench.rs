@@ -322,7 +322,9 @@ async fn report() {
             let sem = index.rank_embedded(&query, row.prev_tool.as_deref());
             let head_change = index.change_probability(&query).unwrap() >= 0.5;
             let knn_any = index.looks_like_tool_request(&query, row.prev_tool.as_deref());
-            let gate = lex_any || knn_any;
+            // As `Needle::has_relevant_tools` decides it.
+            let gate = knn_any
+                || (lex_any && !index.reads_as_small_talk(&query, row.prev_tool.as_deref()));
             sem_ns += t.elapsed().as_nanos();
             let sem_ids: Vec<String> = sem.iter().map(|s| s.tool.clone()).collect();
             let sem_any = sem[0].score >= threshold;
@@ -336,7 +338,7 @@ async fn report() {
             m.entry("needs tool: nearest")
                 .or_default()
                 .add(knn_any == needs);
-            m.entry("needs tool: keywords or nearest")
+            m.entry("needs tool: fern's gate")
                 .or_default()
                 .add(gate == needs);
             if needs && !gate {
@@ -359,7 +361,7 @@ async fn report() {
                 m.entry("chat flagged as tool: nearest")
                     .or_default()
                     .add(knn_any);
-                m.entry("chat flagged as tool: keywords or nearest")
+                m.entry("chat flagged as tool: fern's gate")
                     .or_default()
                     .add(gate);
                 if gate {
