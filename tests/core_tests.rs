@@ -39,6 +39,8 @@ struct MockBackend {
     tool_offers: Mutex<Vec<Vec<String>>>,
     /// Messages sent with each tool-calling request.
     tool_message_counts: Mutex<Vec<usize>>,
+    /// The last message of each tool-calling request (the user's request).
+    tool_requests: Mutex<Vec<String>>,
 }
 
 impl MockBackend {
@@ -52,6 +54,7 @@ impl MockBackend {
             tool_calls: Mutex::new(Vec::new()),
             tool_offers: Mutex::new(Vec::new()),
             tool_message_counts: Mutex::new(Vec::new()),
+            tool_requests: Mutex::new(Vec::new()),
         }
     }
 
@@ -131,6 +134,12 @@ impl LlmBackend for MockBackend {
             .lock()
             .unwrap()
             .push(messages.len());
+        if let Some(last) = messages.last() {
+            self.tool_requests
+                .lock()
+                .unwrap()
+                .push(last.content.to_string());
+        }
         let names: Vec<String> = tools
             .as_array()
             .into_iter()
@@ -4014,4 +4023,52 @@ async fn the_tool_model_catches_schedule_questions_the_keywords_miss() {
     *backend.tool_calls.lock().unwrap() = vec![read()];
     model.prompt("am i slammed later").await.unwrap();
     assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_time_without_a_day_resolves_to_the_next_one() {
+    use chrono::{Duration, Local, Timelike};
+    use fern::tools::productivity::dayless_time;
+    let (phrase, when) = dayless_time("add piano practice at 6:30 pm to work").unwrap();
+    assert_eq!(phrase, "6:30 pm");
+    assert_eq!((when.hour(), when.minute()), (18, 30));
+    let now = Local::now().naive_local();
+    assert!(when >= now - Duration::minutes(1) && when <= now + Duration::days(1));
+    assert_eq!(dayless_time("lunch at 1pm?").unwrap().0, "1pm");
+    // A named day, or no clear time, gives nothing.
+    assert!(dayless_time("add piano friday at 6:30 pm").is_none());
+    assert!(dayless_time("add piano tomorrow at 6pm").is_none());
+    assert!(dayless_time("call mom at 6").is_none());
+    assert!(dayless_time("in 2 days").is_none());
+}
+
+#[tokio::test]
+async fn the_tool_picker_is_told_which_day_a_dayless_time_means() {
+    let backend = Arc::new(MockBackend::new("ok"));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    );
+    // Described the way the real calendar tool is, so it's offered for "add".
+    model.register_tool(FnTool::new(
+        "calendar",
+        ToolSchema::new(
+            "calendar",
+            "Add, check, move, or delete calendar events.",
+            json!({
+                "type": "object",
+                "properties": { "action": { "type": "string" } },
+                "required": ["action"]
+            }),
+        ),
+        |_| Ok(ToolOutput::Direct("ok".into())),
+    ));
+    model
+        .prompt("add piano practice at 6:30 pm to work")
+        .await
+        .unwrap();
+    let request = backend.tool_requests.lock().unwrap()[0].clone();
+    assert!(request.contains("[\"6:30 pm\" = "), "{request}");
+    assert!(request.contains("no need to ask which day"), "{request}");
 }

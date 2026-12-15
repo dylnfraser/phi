@@ -606,6 +606,41 @@ fn looks_like_clock(word: &str) -> bool {
     }
 }
 
+/// The clock time in a message that names no day, and when it falls: its
+/// next occurrence ("6:30 pm" at 9 PM is tomorrow's). Only clear times count
+/// (with am/pm or a colon: "6:30 pm", "6pm", "18:30"), not a bare "6".
+pub fn dayless_time(text: &str) -> Option<(String, NaiveDateTime)> {
+    if names_a_day(text) {
+        return None;
+    }
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| matches!(c, ',' | '.' | '?' | '!' | '"' | '\'')))
+        .filter(|w| !w.is_empty())
+        .collect();
+    for (i, first) in words.iter().enumerate() {
+        if !looks_like_clock(first) {
+            continue;
+        }
+        // "6:30 pm" (two words) before "6:30pm" / "18:30" (one).
+        for len in [2, 1] {
+            let Some(window) = words.get(i..i + len) else {
+                continue;
+            };
+            let phrase = window.join(" ");
+            let clear = phrase.contains(':') || phrase.ends_with("am") || phrase.ends_with("pm");
+            if clear
+                && has_clock_time(&phrase)
+                && let Ok(when) = parse_datetime_input(&phrase)
+            {
+                return Some((phrase.clone(), upcoming(when, &phrase)));
+            }
+        }
+    }
+    None
+}
+
 /// A start time the user gave without a day is the next one coming up: "6:30
 /// pm" at 9 PM means tomorrow, not earlier today.
 pub fn upcoming(when: NaiveDateTime, raw: &str) -> NaiveDateTime {

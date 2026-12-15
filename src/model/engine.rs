@@ -716,6 +716,15 @@ impl Model {
         if self.last_item.is_some() && self.item_age <= 2 {
             let _ = write!(request, "\n[\"it\"/\"that\" = {}]", self.last_item_desc);
         }
+        // A time with no day: spell out which day it is, so the model calls
+        // the tool instead of asking (it tends to, once the time has passed).
+        if let Some((phrase, when)) = crate::tools::productivity::dayless_time(req) {
+            let _ = write!(
+                request,
+                "\n[\"{phrase}\" = {}, the next one; no need to ask which day]",
+                when.format("%A %b %-d at %-I:%M %p")
+            );
+        }
         let messages = self.assemble_recent(TOOL_ROUTER_PROMPT, Cow::Owned(request), TOOL_HISTORY);
         let picker = self.tool_backend.as_ref().unwrap_or(&self.backend);
         let calls = match picker.complete_with_tools(&messages, &tools).await {
