@@ -15,7 +15,7 @@ use fern::{
     tools::{
         Undo, UndoSlot,
         fast_router::resolve_time_range,
-        productivity::{parse_datetime_input, resolve_time_near, with_day},
+        productivity::{parse_datetime_input, resolve_time_near, upcoming, with_day},
     },
 };
 use serde_json::{Value, json};
@@ -96,7 +96,8 @@ impl StandInCalendar {
             "create" => {
                 let title = args["title"].as_str().ok_or("missing title")?.to_owned();
                 let start_raw = with_day(args["start"].as_str().ok_or("missing start")?, date);
-                let start = parse_datetime_input(&start_raw)?;
+                // Like the real tools: a time with no day is the next one.
+                let start = upcoming(parse_datetime_input(&start_raw)?, &start_raw);
                 let minutes = args["duration_minutes"].as_i64().unwrap_or(60);
                 let calendar = args["calendar"]
                     .as_str()
