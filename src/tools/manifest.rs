@@ -127,6 +127,12 @@ pub struct Manifest {
     /// Kind of value each parameter holds.
     #[serde(default)]
     pub kinds: BTreeMap<String, ParamKind>,
+    /// Requests that clearly match the tool's examples, with every required
+    /// argument found, may run without asking the LLM (see
+    /// [`Needle::confident_call`](super::Needle::confident_call)). Turned on
+    /// per tool once the routing bench shows it makes no wrong calls.
+    #[serde(default)]
+    pub direct: bool,
     /// The parameters each action uses, most important first; `!` marks a
     /// required one ("title!"). Tools without actions use the key "".
     #[serde(default)]
@@ -188,6 +194,7 @@ impl Manifest {
         }
         merged.kinds.extend(self.kinds.clone());
         merged.params.extend(self.params.clone());
+        merged.direct |= self.direct;
         merged
     }
 }

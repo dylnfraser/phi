@@ -37,6 +37,7 @@
   },
   "timer": {
     "effect": "change",
+    "direct": true,
     "params": {"set": ["seconds!", "label"]},
     "actions": { "list": "read" },
     "kinds": { "seconds": "duration", "label": "free_text", "id": "id" },
@@ -131,6 +132,7 @@
   },
   "media_control": {
     "effect": "change",
+    "direct": true,
     "params": {"play": ["query", "app"], "pause": ["app"], "next": ["app"], "previous": ["app"]},
     "actions": { "current": "read" },
     "kinds": { "app": "app", "query": "song" },
@@ -152,6 +154,7 @@
   },
   "system_state": {
     "effect": "change",
+    "direct": true,
     "examples": [
       ["lock the computer", "lock_screen"], ["lock my mac", "lock_screen"], ["lock up", "lock_screen"],
       ["i'm leaving, lock the screen", "lock_screen"],
@@ -162,6 +165,7 @@
   },
   "app_control": {
     "effect": "change",
+    "direct": true,
     "params": {"open": ["app!"], "quit": ["app!"], "dark_mode": ["mode"]},
     "kinds": { "app": "app", "mode": "enum" },
     "examples": [
@@ -194,6 +198,7 @@
   },
   "shortcuts": {
     "effect": "change",
+    "direct": true,
     "params": {"run": ["name!"]},
     "actions": { "list": "read" },
     "kinds": { "name": "free_text" },

@@ -914,6 +914,20 @@ impl Model {
                 return Ok((executions, None));
             }
         }
+        // A request that clearly matches one tool's examples, with everything
+        // it needs said: no need to ask the LLM (see `Needle::confident_call`).
+        let prev_tool = self
+            .stats
+            .last_turn
+            .as_ref()
+            .and_then(|t| t.tools_invoked.first().cloned());
+        if let Some(call) = self.needle.confident_call(req, prev_tool.as_deref()) {
+            let executions = self.needle.execute_calls(vec![call]).await?;
+            if !executions.is_empty() {
+                self.set_router("direct");
+                return Ok((executions, None));
+            }
+        }
         // Requests to do something, and questions some tool could answer: see
         // `pick_action_calls`. Needle alone handles them when tool calling is
         // off or the router is set to `needle`.

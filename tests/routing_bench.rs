@@ -533,3 +533,119 @@ async fn report() {
         println!();
     }
 }
+
+/// How the generic fast path (`Needle::confident_call`) would do at a few
+/// thresholds, for every tool: calls made, right, and wrong (a wrong change is
+/// one that changes something). The defaults are picked on train for no wrong
+/// calls; each tool's `direct` flag is turned on only if it's never wrong.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs weights/potion-base-8M; run with --ignored --nocapture"]
+async fn direct_calls() {
+    use fern::tools::needle::DirectThresholds;
+    let tools = tools();
+    let mut needle = fern::Needle::without_engine()
+        .with_embedder(load_embedder("weights/potion-base-8M").unwrap());
+    for t in &tools {
+        needle.register_tool_arc(Arc::clone(t));
+    }
+    let by_id: BTreeMap<&str, &Arc<dyn Tool>> = tools.iter().map(|t| (t.id(), t)).collect();
+    let rows = rows();
+    let judge = |row: &Row, call: &fern::ToolCall| -> bool {
+        row.expect.len() == 1
+            && call_matches(&row.expect[0], &call.name, &call.arguments)
+            && by_id
+                .get(call.name.as_str())
+                .is_some_and(|t| args_match(t.as_ref(), &row.args, &call.arguments).is_empty())
+    };
+    let run_with = |split: &str, th: DirectThresholds, only_direct: bool| {
+        let (mut made, mut right, mut wrong, mut wrong_changes) = (0, 0, 0, 0);
+        let mut per_tool: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        let mut misses = Vec::new();
+        for row in rows.iter().filter(|r| r.split == split) {
+            let Some(call) =
+                needle.confident_call_for(&row.request, row.prev_tool.as_deref(), only_direct, th)
+            else {
+                continue;
+            };
+            made += 1;
+            // Only calls the instant router wouldn't already make save an LLM call.
+            let instant = match &row.prev_tool {
+                Some(prev) => fern::tools::follow_up_route(&row.request, prev).is_some(),
+                None => try_fast_route(&row.request).is_some(),
+            };
+            let ok = judge(row, &call);
+            if ok && !instant {
+                misses.push(format!(
+                    "NEW {:?} -> {}{}",
+                    row.request, call.name, call.arguments
+                ));
+            }
+            let entry = per_tool.entry(call.name.clone()).or_default();
+            entry.0 += 1;
+            if ok {
+                right += 1;
+                entry.1 += 1;
+            } else {
+                wrong += 1;
+                let changes = by_id
+                    .get(call.name.as_str())
+                    .is_some_and(|t| manifest::effect_of(t.as_ref(), &call.arguments).changes());
+                wrong_changes += usize::from(changes);
+                misses.push(format!(
+                    "{:?} -> {}{} (want {:?})",
+                    row.request, call.name, call.arguments, row.expect
+                ));
+            }
+        }
+        (made, right, wrong, wrong_changes, per_tool, misses)
+    };
+    let run = |split: &str, th: DirectThresholds| run_with(split, th, false);
+    // What Fern does: only tools whose manifest says `direct`.
+    for split in ["train", "test"] {
+        let (made, right, wrong, wrong_changes, per_tool, _) =
+            run_with(split, DirectThresholds::default(), true);
+        println!(
+            "fern {split}: made {made} without the LLM, right {right}, wrong {wrong} ({wrong_changes} changes) {per_tool:?}"
+        );
+    }
+    let mut grid = Vec::new();
+    for score in [0.5f32, 0.55, 0.6, 0.65, 0.7] {
+        for margin in [0.0f32, 0.05, 0.1, 0.15, 0.2] {
+            for action in [0.0f32, 0.03, 0.05, 0.1] {
+                grid.push(DirectThresholds {
+                    min_score: score,
+                    min_margin: margin,
+                    min_action_margin: action,
+                });
+            }
+        }
+    }
+    // On train: the most right calls with none wrong.
+    let best = grid
+        .iter()
+        .copied()
+        .filter(|th| run("train", *th).2 == 0)
+        .max_by_key(|th| run("train", *th).1);
+    println!("best on train with no wrong calls: {best:?}");
+    println!("default: {:?}", DirectThresholds::default());
+    for (name, th) in [("default", DirectThresholds::default())]
+        .into_iter()
+        .chain(best.map(|b| ("best", b)))
+    {
+        for split in ["train", "test"] {
+            let (made, right, wrong, wrong_changes, per_tool, misses) = run(split, th);
+            let n = rows.iter().filter(|r| r.split == split).count();
+            println!(
+                "{name} {split}: made {made} of {n} without the LLM, right {right}, wrong {wrong} ({wrong_changes} changes)"
+            );
+            println!("   per tool (made, right): {per_tool:?}");
+            for m in misses {
+                if m.starts_with("NEW") {
+                    println!("   {m}");
+                } else {
+                    println!("   WRONG {m}");
+                }
+            }
+        }
+    }
+}

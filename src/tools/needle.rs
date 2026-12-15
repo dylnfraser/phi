@@ -150,6 +150,29 @@ fn store_index(slot: &RwLock<IndexSlot>, generation: u64, index: &Arc<ToolIndex>
     }
 }
 
+/// How clearly a request must match a tool, and its action, to run without
+/// the LLM (see [`Needle::confident_call`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DirectThresholds {
+    /// The tool's score.
+    pub min_score: f32,
+    /// How far ahead of the next tool it is.
+    pub min_margin: f32,
+    /// How far the action's closest example is ahead of other actions'.
+    pub min_action_margin: f32,
+}
+
+impl Default for DirectThresholds {
+    /// Tuned on the routing bench's training split for no wrong calls.
+    fn default() -> Self {
+        Self {
+            min_score: 0.6,
+            min_margin: 0.1,
+            min_action_margin: 0.05,
+        }
+    }
+}
+
 /// How much the conversation around a request counts, next to the request
 /// itself, when ranking tools by meaning.
 const CONTEXT_WEIGHT: f32 = 0.85;
@@ -798,6 +821,70 @@ impl Needle {
             }
             None => shares_words,
         }
+    }
+
+    /// A call to make without the LLM, when the request clearly matches one
+    /// tool's examples: the tool and the action each stand out from the
+    /// alternatives, every required argument is in the request (see
+    /// [`slots::fill`](super::slots::fill)), and the call passes the argument
+    /// checks. Only for tools whose manifest allows it (`direct`), and never
+    /// for actions that delete or run arbitrary things.
+    pub fn confident_call(&self, request: &str, prev_tool: Option<&str>) -> Option<ToolCall> {
+        self.confident_call_for(request, prev_tool, true, DirectThresholds::default())
+    }
+
+    /// [`confident_call`](Self::confident_call) with other thresholds,
+    /// optionally for any tool (`only_direct: false`), to measure which tools
+    /// could use it.
+    pub fn confident_call_for(
+        &self,
+        request: &str,
+        prev_tool: Option<&str>,
+        only_direct: bool,
+        thresholds: DirectThresholds,
+    ) -> Option<ToolCall> {
+        use super::manifest::{self, Effect};
+        // Two things at once go to the LLM, which can make both calls.
+        if is_trivial_query(request) || super::fast_router::is_compound(request) {
+            return None;
+        }
+        let index = self.tool_index()?;
+        let query = index.embed(request);
+        if !index.looks_like_tool_request(&query, prev_tool) {
+            return None;
+        }
+        let ranked = index.rank_embedded(&query, prev_tool);
+        let top = ranked.first()?;
+        let runner_up = ranked.get(1).map_or(0.0, |m| m.score);
+        if top.score < thresholds.min_score
+            || top.score - runner_up < thresholds.min_margin
+            || top.action_margin < thresholds.min_action_margin
+        {
+            return None;
+        }
+        let tool = self.tools.get(&top.tool)?;
+        let manifest = manifest::for_tool(tool.as_ref());
+        if (only_direct && !manifest.direct)
+            || manifest.effect_of_action(top.action.as_deref()) == Effect::Destructive
+        {
+            return None;
+        }
+        let filled = super::slots::fill(tool.as_ref(), top.action.as_deref(), request);
+        if !filled.missing.is_empty() {
+            return None;
+        }
+        let mut arguments = filled.args;
+        if let Some(action) = &top.action {
+            arguments.insert(
+                "action".to_owned(),
+                serde_json::Value::String(action.clone()),
+            );
+        }
+        let call = ToolCall {
+            name: top.tool.clone(),
+            arguments: serde_json::Value::Object(arguments),
+        };
+        (self.check_call(&call, request) == Some(true)).then_some(call)
     }
 
     /// `call` without optional arguments the user didn't say (see

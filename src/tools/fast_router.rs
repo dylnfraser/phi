@@ -56,6 +56,12 @@ pub fn try_fast_route(query: &str) -> Option<FastRoute> {
     route_single_clause(trimmed)
 }
 
+/// Whether `query` asks for two or more things ("pause the music and set a
+/// timer"), as the instant router splits them.
+pub fn is_compound(query: &str) -> bool {
+    split_compound_clauses(query.trim()).is_some()
+}
+
 fn split_compound_clauses(query: &str) -> Option<Vec<&str>> {
     // Avoid splitting inside math ("2 and 3") or reminder titles ("buy bread and milk").
     let lower = query.to_ascii_lowercase();

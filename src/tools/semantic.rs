@@ -112,6 +112,9 @@ pub struct ToolMatch {
     pub score: f32,
     /// The action of the closest example, when it has one.
     pub action: Option<String>,
+    /// How much closer the closest example of `action` is than the closest
+    /// example of any other action of the tool (1 when there's no other).
+    pub action_margin: f32,
 }
 
 /// Example requests and descriptions of every tool, embedded once.
@@ -281,6 +284,8 @@ impl ToolIndex {
     /// [`rank`](Self::rank) for a request already embedded with [`embed`](Self::embed).
     pub fn rank_embedded(&self, query: &[f32], prev_tool: Option<&str>) -> Vec<ToolMatch> {
         let mut best: BTreeMap<&str, (f32, Option<&str>)> = BTreeMap::new();
+        // Per tool, the closest example of each action.
+        let mut by_action: BTreeMap<&str, BTreeMap<Option<&str>, f32>> = BTreeMap::new();
         for e in &self.examples {
             let mut sim = dot(query, &e.vector);
             if let Some(after) = e.prev_tool.as_deref()
@@ -292,6 +297,12 @@ impl ToolIndex {
             if sim > slot.0 {
                 *slot = (sim, e.action.as_deref());
             }
+            let per = by_action
+                .entry(e.tool.as_str())
+                .or_default()
+                .entry(e.action.as_deref())
+                .or_insert(f32::MIN);
+            *per = per.max(sim);
         }
         let mut counter: BTreeMap<&str, f32> = BTreeMap::new();
         for c in &self.counters {
@@ -310,10 +321,20 @@ impl ToolIndex {
                 if counter.get(tool.as_str()).is_some_and(|&c| c > example) {
                     score -= COUNTER_PENALTY;
                 }
+                let action_margin = by_action
+                    .get(tool.as_str())
+                    .and_then(|per| {
+                        per.iter()
+                            .filter(|(a, _)| **a != action)
+                            .map(|(_, sim)| *sim)
+                            .fold(None, |m: Option<f32>, s| Some(m.map_or(s, |m| m.max(s))))
+                    })
+                    .map_or(1.0, |other| example - other.max(0.0));
                 ToolMatch {
                     tool: tool.clone(),
                     score,
                     action: action.map(str::to_owned),
+                    action_margin,
                 }
             })
             .collect();
