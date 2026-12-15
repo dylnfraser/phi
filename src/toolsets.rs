@@ -178,10 +178,12 @@ fn toolset_tools(
                 return Vec::new();
             };
             let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
-            if caldav.calendar_url.is_some() {
+            // With just a server, both: their collections are found on it.
+            let server = caldav.server.is_some();
+            if caldav.calendar_url.is_some() || server {
                 tools.push(Arc::new(CalDavCalendarTool::new(caldav.clone())));
             }
-            if caldav.tasks_url.is_some() {
+            if caldav.tasks_url.is_some() || server {
                 tools.push(Arc::new(CalDavRemindersTool::new(caldav)));
             }
             tools

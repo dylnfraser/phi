@@ -293,6 +293,13 @@ pub const SETTINGS: &[SettingSpec] = &[
         "macOS reminders access: EventKit (native) or AppleScript.",
     ),
     spec(
+        "caldav_server",
+        "Tools",
+        Text,
+        false,
+        "CalDAV server (e.g. caldav.fastmail.com): your calendar and task list are found on it.",
+    ),
+    spec(
         "caldav_calendar_url",
         "Tools",
         Text,
@@ -429,6 +436,7 @@ impl FernConfig {
             "ocr_backend" => lower(format!("{:?}", self.ocr_backend)),
             "calendar_backend" => lower(format!("{:?}", self.calendar_backend)),
             "reminders_backend" => lower(format!("{:?}", self.reminders_backend)),
+            "caldav_server" => opt(&self.caldav_server),
             "caldav_calendar_url" => opt(&self.caldav_calendar_url),
             "caldav_tasks_url" => opt(&self.caldav_tasks_url),
             "caldav_username" => self.caldav_username.clone(),

@@ -43,6 +43,9 @@ pub struct CalDavConfig {
     pub calendar_url: Option<String>,
     /// Collection URL for tasks (VTODO).
     pub tasks_url: Option<String>,
+    /// The server, when the collection URLs aren't given: they're found on
+    /// it (`.well-known/caldav`, then the user's calendar home) on first use.
+    pub server: Option<String>,
     pub username: String,
     pub password: String,
 }
@@ -52,6 +55,7 @@ impl fmt::Debug for CalDavConfig {
         f.debug_struct("CalDavConfig")
             .field("calendar_url", &self.calendar_url)
             .field("tasks_url", &self.tasks_url)
+            .field("server", &self.server)
             .field("username", &self.username)
             .field(
                 "password",
@@ -869,6 +873,98 @@ pub fn resolve_href(collection_url: &str, href: &str) -> String {
 struct DavClient {
     http: Client,
     config: CalDavConfig,
+    /// Collections found on `config.server`, once looked up.
+    discovered: tokio::sync::Mutex<Option<Vec<Collection>>>,
+}
+
+/// A calendar collection on a CalDAV server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Collection {
+    pub url: String,
+    pub name: String,
+    /// It holds events (VEVENT).
+    pub events: bool,
+    /// It holds tasks (VTODO).
+    pub tasks: bool,
+}
+
+/// `server` as a base URL: "caldav.fastmail.com" -> "https://caldav.fastmail.com".
+pub fn server_url(server: &str) -> String {
+    let s = server.trim().trim_end_matches('/');
+    if s.contains("://") {
+        s.to_owned()
+    } else {
+        format!("https://{s}")
+    }
+}
+
+/// The `href` inside `property` (`current-user-principal`, `calendar-home-set`)
+/// in a PROPFIND reply.
+pub fn href_in(xml: &str, property: &str) -> Option<String> {
+    find_elements(xml, property).into_iter().find_map(|inner| {
+        find_elements(inner, "href")
+            .first()
+            .map(|h| element_text(h))
+            .filter(|h| !h.is_empty())
+    })
+}
+
+/// The calendar collections in a Depth 1 PROPFIND of a calendar home,
+/// with absolute URLs.
+pub fn parse_collections(xml: &str, base: &str) -> Vec<Collection> {
+    find_elements(xml, "response")
+        .into_iter()
+        .filter_map(|resp| {
+            let href = find_elements(resp, "href")
+                .first()
+                .map(|h| element_text(h))?;
+            let kinds = find_elements(resp, "resourcetype")
+                .first()
+                .copied()
+                .unwrap_or("");
+            if find_elements(kinds, "calendar").is_empty() {
+                return None;
+            }
+            let name = find_elements(resp, "displayname")
+                .first()
+                .map(|n| element_text(n))
+                .unwrap_or_default();
+            // Which components it holds; without the property, events and tasks.
+            let comps: Vec<String> = find_elements(resp, "supported-calendar-component-set")
+                .first()
+                .map(|set| {
+                    let mut names = Vec::new();
+                    let mut rest = *set;
+                    while let Some(at) = rest.find("name=") {
+                        rest = &rest[at + 5..];
+                        let quote = rest.chars().next().unwrap_or('"');
+                        let value: String = rest[1..].chars().take_while(|c| *c != quote).collect();
+                        names.push(value.to_uppercase());
+                    }
+                    names
+                })
+                .unwrap_or_default();
+            let any = comps.is_empty();
+            Some(Collection {
+                url: resolve_href(base, &href),
+                name,
+                events: any || comps.iter().any(|c| c == "VEVENT"),
+                tasks: any || comps.iter().any(|c| c == "VTODO"),
+            })
+        })
+        .collect()
+}
+
+/// The collection to use for events (or tasks): the first that holds them,
+/// preferring one that holds only them.
+pub fn pick_collection(collections: &[Collection], tasks: bool) -> Option<&Collection> {
+    let holds = |c: &&Collection| if tasks { c.tasks } else { c.events };
+    let only = |c: &&Collection| if tasks { !c.events } else { !c.tasks };
+    collections
+        .iter()
+        .filter(holds)
+        .find(only)
+        .or_else(|| collections.iter().find(holds))
 }
 
 /// A fetched resource and the components of the requested kind inside it.
@@ -888,7 +984,114 @@ impl DavClient {
             .user_agent("fern-assistant/0.1")
             .build()
             .unwrap_or_else(|_| Client::new());
-        Self { http, config }
+        Self {
+            http,
+            config,
+            discovered: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// A PROPFIND, following redirects itself (some clients turn them into
+    /// GETs). Returns the reply and the URL that answered.
+    async fn propfind(
+        &self,
+        url: &str,
+        depth: &str,
+        body: &str,
+    ) -> Result<(String, String), String> {
+        let method = Method::from_bytes(b"PROPFIND").map_err(|e| e.to_string())?;
+        let mut url = url.to_owned();
+        for _ in 0..5 {
+            let resp = self
+                .request(method.clone(), &url)
+                .header("Depth", depth)
+                .header("Content-Type", "application/xml; charset=utf-8")
+                .body(body.to_owned())
+                .send()
+                .await
+                .map_err(|e| format!("couldn't reach {url}: {e}"))?;
+            let status = resp.status();
+            if status.is_redirection() {
+                let location = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| format!("{url} redirected nowhere"))?;
+                url = resolve_href(&url, location);
+                continue;
+            }
+            if status == StatusCode::UNAUTHORIZED {
+                return Err("the CalDAV server refused the username or password".to_owned());
+            }
+            if !status.is_success() {
+                return Err(format!("{url} returned {status}"));
+            }
+            let text = resp.text().await.map_err(|e| e.to_string())?;
+            return Ok((text, url));
+        }
+        Err(format!("too many redirects from {url}"))
+    }
+
+    /// The calendar collections on `server`: `.well-known/caldav` (or the
+    /// server itself), the user's principal, their calendar home, and what's
+    /// in it (RFC 6764 and RFC 4791).
+    async fn discover(&self, server: &str) -> Result<Vec<Collection>, String> {
+        const PRINCIPAL: &str = r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>"#;
+        const HOME: &str = r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><c:calendar-home-set/></d:prop></d:propfind>"#;
+        const LIST: &str = r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:resourcetype/><d:displayname/><c:supported-calendar-component-set/></d:prop></d:propfind>"#;
+        let base = server_url(server);
+        let (reply, answered) = match self
+            .propfind(&format!("{base}/.well-known/caldav"), "0", PRINCIPAL)
+            .await
+        {
+            Ok(found) if href_in(&found.0, "current-user-principal").is_some() => found,
+            _ => self.propfind(&base, "0", PRINCIPAL).await?,
+        };
+        let principal = href_in(&reply, "current-user-principal")
+            .map(|h| resolve_href(&answered, &h))
+            .ok_or_else(|| format!("{base} didn't say where your calendars are"))?;
+        let (reply, answered) = self.propfind(&principal, "0", HOME).await?;
+        let home = href_in(&reply, "calendar-home-set")
+            .map(|h| resolve_href(&answered, &h))
+            .ok_or_else(|| format!("{base} didn't give a calendar home"))?;
+        let (reply, answered) = self.propfind(&home, "1", LIST).await?;
+        let collections = parse_collections(&reply, &answered);
+        if collections.is_empty() {
+            return Err(format!("no calendars found on {base}"));
+        }
+        Ok(collections)
+    }
+
+    /// The configured collection URL for events (or tasks), or one found on
+    /// the configured server.
+    async fn collection_for(&self, tasks: bool) -> Result<String, String> {
+        let given = if tasks {
+            &self.config.tasks_url
+        } else {
+            &self.config.calendar_url
+        };
+        if let Some(url) = given.clone().filter(|u| !u.trim().is_empty()) {
+            return Ok(url);
+        }
+        let setting = if tasks {
+            "caldav_tasks_url"
+        } else {
+            "caldav_calendar_url"
+        };
+        let Some(server) = self.config.server.clone().filter(|s| !s.trim().is_empty()) else {
+            return Err(format!("set {setting} or caldav_server in fern.toml"));
+        };
+        let mut discovered = self.discovered.lock().await;
+        if discovered.is_none() {
+            *discovered = Some(self.discover(&server).await?);
+        }
+        let collections = discovered.as_deref().unwrap_or_default();
+        pick_collection(collections, tasks)
+            .map(|c| c.url.clone())
+            .ok_or_else(|| {
+                let kind = if tasks { "task lists" } else { "calendars" };
+                format!("no {kind} found on {server}; set {setting} in fern.toml")
+            })
     }
 
     fn request(&self, method: Method, url: &str) -> reqwest::RequestBuilder {
@@ -1197,13 +1400,8 @@ impl CalDavCalendarTool {
             .await
     }
 
-    fn collection(&self) -> Result<String, String> {
-        self.client
-            .config
-            .calendar_url
-            .clone()
-            .filter(|u| !u.trim().is_empty())
-            .ok_or_else(|| "set caldav_calendar_url in fern.toml".to_owned())
+    async fn collection(&self) -> Result<String, String> {
+        self.client.collection_for(false).await
     }
 
     /// The stored event with `uid` (not expanded, so it can be edited and put
@@ -1423,7 +1621,7 @@ impl Tool for CalDavCalendarTool {
             match action.as_str() {
                 "check" => {
                     let id = id.ok_or("calendar check needs the event's 'id'")?;
-                    let collection = self.collection()?;
+                    let collection = self.collection().await?;
                     let found = self
                         .find_by_uid(&collection, &id)
                         .await?
@@ -1450,7 +1648,7 @@ impl Tool for CalDavCalendarTool {
                         .as_deref()
                         .map(crate::tools::productivity::parse_narrowing)
                         .transpose()?;
-                    let collection = self.collection()?;
+                    let collection = self.collection().await?;
                     let found = self.target(&collection, id.as_deref(), &title, at).await?;
                     let (uid, stored) = self.stored(&collection, &found).await?;
                     let old_start = stored
@@ -1511,7 +1709,7 @@ impl Tool for CalDavCalendarTool {
                         .as_deref()
                         .map(crate::tools::productivity::parse_narrowing)
                         .transpose()?;
-                    let collection = self.collection()?;
+                    let collection = self.collection().await?;
                     let found = self.target(&collection, id.as_deref(), &title, at).await?;
                     let (uid, stored) = self.stored(&collection, &found).await?;
                     let old_title = stored.event.summary();
@@ -1549,7 +1747,7 @@ impl Tool for CalDavCalendarTool {
                         }
                         _ => (0, days, format!("next {days} days")),
                     };
-                    let collection = self.collection()?;
+                    let collection = self.collection().await?;
                     let midnight = today.and_hms_opt(0, 0, 0).ok_or("invalid date")?;
                     let from = to_utc(midnight)? + chrono::Duration::days(offset);
                     let to = from + chrono::Duration::days(span);
@@ -1576,7 +1774,7 @@ impl Tool for CalDavCalendarTool {
                         parse_datetime_input(&start_raw)?,
                         &start_raw,
                     );
-                    let collection = self.collection()?;
+                    let collection = self.collection().await?;
                     let start_utc = to_utc(start_dt)?;
                     let end_utc = start_utc + chrono::Duration::minutes(duration_minutes);
                     let uid = new_uid();
@@ -1617,7 +1815,7 @@ impl Tool for CalDavCalendarTool {
                         .as_deref()
                         .map(crate::tools::productivity::parse_narrowing)
                         .transpose()?;
-                    let collection = self.collection()?;
+                    let collection = self.collection().await?;
                     let found = self.target(&collection, id.as_deref(), &title, at).await?;
                     let component = &found.event;
                     self.client
@@ -1713,13 +1911,8 @@ impl CalDavRemindersTool {
         }
     }
 
-    fn collection(&self) -> Result<String, String> {
-        self.client
-            .config
-            .tasks_url
-            .clone()
-            .filter(|u| !u.trim().is_empty())
-            .ok_or_else(|| "set caldav_tasks_url in fern.toml".to_owned())
+    async fn collection(&self) -> Result<String, String> {
+        self.client.collection_for(true).await
     }
 }
 
@@ -1760,7 +1953,7 @@ impl Tool for CalDavRemindersTool {
                         ))?),
                         None => None,
                     };
-                    let collection = self.collection()?;
+                    let collection = self.collection().await?;
                     let uid = new_uid();
                     let body = build_vtodo(&uid, &title, due_utc, notes.as_deref(), Utc::now());
                     self.client
@@ -1787,7 +1980,7 @@ impl Tool for CalDavRemindersTool {
                     Ok(self.wrap(format!("added reminder '{}'{suffix}", saved.summary())))
                 }
                 "list" => {
-                    let collection = self.collection()?;
+                    let collection = self.collection().await?;
                     let resources = self.client.report(&collection, "VTODO", None).await?;
                     let open: Vec<String> = resources
                         .iter()
@@ -1805,7 +1998,7 @@ impl Tool for CalDavRemindersTool {
                     if title.is_empty() {
                         return Err("missing reminder 'title' to complete".to_owned());
                     }
-                    let collection = self.collection()?;
+                    let collection = self.collection().await?;
                     let resources = self.client.report(&collection, "VTODO", None).await?;
                     match best_match(&title, &resources, |c| !c.is_completed()) {
                         Some((resource, matched)) => {
@@ -1819,7 +2012,7 @@ impl Tool for CalDavRemindersTool {
                     }
                 }
                 "delete" => {
-                    let collection = self.collection()?;
+                    let collection = self.collection().await?;
                     let resources = self.client.report(&collection, "VTODO", None).await?;
                     if let Some(id) = &id {
                         let resource = resources

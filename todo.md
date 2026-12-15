@@ -110,4 +110,4 @@ This checklist tracks concrete tasks and incremental milestones towards turning 
 - [x] Wait for llama-server while it loads the model (503 retry) and retry streams cut off before output.
 - [x] Real web results (DuckDuckGo HTML + Instant Answers) with an optional SearXNG backend.
 - [x] v2 Needle intent gating to stop unrelated side-effecting tool calls.
-- [ ] CalDAV collection auto-discovery (`.well-known/caldav`, principal lookup).
+- [x] CalDAV collection auto-discovery (`.well-known/caldav`, principal lookup): `caldav_server`.

@@ -83,10 +83,11 @@ Run `fern --doctor` to see the effective toolsets, backends, and hotkey.
 
 ### CalDAV (`caldav` toolset)
 
-Point Fern at CalDAV *collection* URLs (no auto-discovery). Use an app password where your provider offers one, and prefer the environment variable for it.
+Give Fern your CalDAV server and it finds your calendar and task list: it follows `.well-known/caldav` to your account, then your calendar home, and uses the first collection that holds events and the first that holds tasks (one that holds only them, when there is one). To pick specific collections, set their URLs instead. Use an app password where your provider offers one, and prefer the environment variable for it.
 
 | Key | Env | Description |
 |---|---|---|
+| `caldav_server` | `FERN_CALDAV_SERVER` | Server to find your collections on, e.g. `caldav.fastmail.com`, `caldav.icloud.com`, or `https://cloud.example.com/remote.php/dav` (enables `calendar` and `reminders`). |
 | `caldav_calendar_url` | `FERN_CALDAV_CALENDAR_URL` | Calendar collection (enables `calendar`), e.g. `https://caldav.fastmail.com/dav/calendars/user/you@fastmail.com/<id>/` or Nextcloud's `https://cloud.example.com/remote.php/dav/calendars/<user>/personal/`. |
 | `caldav_tasks_url` | `FERN_CALDAV_TASKS_URL` | Task-list (VTODO) collection (enables `reminders`). |
 | `caldav_username` | `FERN_CALDAV_USERNAME` | |

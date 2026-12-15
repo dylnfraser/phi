@@ -73,7 +73,10 @@ ocr_backend = "auto"
 search_backend = "duckduckgo"
 # searxng_url = "http://localhost:8888"
 
-# CalDAV collection URLs (Fastmail, Nextcloud, iCloud, ...). Set the password via FERN_CALDAV_PASSWORD.
+# CalDAV (Fastmail, Nextcloud, iCloud, ...). Set the password via FERN_CALDAV_PASSWORD.
+# Just the server: your calendar and task list are found on it.
+# caldav_server = "caldav.fastmail.com"
+# Or the collection URLs themselves:
 # caldav_calendar_url = "https://caldav.fastmail.com/dav/calendars/user/you@fastmail.com/<calendar-id>/"
 # caldav_tasks_url = ""
 # caldav_username = "you@fastmail.com"

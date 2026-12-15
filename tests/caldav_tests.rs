@@ -4,11 +4,11 @@ use chrono::{Local, NaiveDate, TimeZone, Timelike, Utc};
 use fern::{
     Tool,
     tools::caldav::{
-        CalDavCalendarTool, CalDavConfig, CalDavRemindersTool, build_vevent, build_vtodo,
-        escape_text, format_event_list, mark_todo_completed, match_events, move_vevent,
-        move_vevent_to, parse_ical_components, parse_ical_datetime, parse_multistatus,
-        parse_property, resolve_href, retitle_vevent, single_event, unescape_text, unfold_lines,
-        xml_unescape,
+        CalDavCalendarTool, CalDavConfig, CalDavRemindersTool, Collection, build_vevent,
+        build_vtodo, escape_text, format_event_list, href_in, mark_todo_completed, match_events,
+        move_vevent, move_vevent_to, parse_collections, parse_ical_components, parse_ical_datetime,
+        parse_multistatus, parse_property, pick_collection, resolve_href, retitle_vevent,
+        server_url, single_event, unescape_text, unfold_lines, xml_unescape,
     },
 };
 use serde_json::json;
@@ -245,6 +245,7 @@ fn config_debug_redacts_password() {
     let cfg = CalDavConfig {
         calendar_url: Some("https://dav.example.com/cal/".to_owned()),
         tasks_url: None,
+        server: None,
         username: "me".to_owned(),
         password: "hunter2".to_owned(),
     };
@@ -282,7 +283,7 @@ async fn tools_validate_arguments_and_missing_urls() {
             .execute(json!({ "action": "today" }))
             .await
             .unwrap_err(),
-        "set caldav_calendar_url in fern.toml"
+        "set caldav_calendar_url or caldav_server in fern.toml"
     );
     for action in ["delete", "move", "rename"] {
         assert_eq!(
@@ -314,7 +315,7 @@ async fn tools_validate_arguments_and_missing_urls() {
             .execute(json!({ "action": "move", "title": "Standup", "shift_minutes": -30 }))
             .await
             .unwrap_err(),
-        "set caldav_calendar_url in fern.toml"
+        "set caldav_calendar_url or caldav_server in fern.toml"
     );
     assert_eq!(
         calendar
@@ -328,7 +329,7 @@ async fn tools_validate_arguments_and_missing_urls() {
             .execute(json!({ "action": "rename", "start": "today at 3pm", "new_title": "Sync" }))
             .await
             .unwrap_err(),
-        "set caldav_calendar_url in fern.toml"
+        "set caldav_calendar_url or caldav_server in fern.toml"
     );
     assert_eq!(
         calendar
@@ -342,7 +343,7 @@ async fn tools_validate_arguments_and_missing_urls() {
             .execute(json!({ "action": "check", "id": "a1" }))
             .await
             .unwrap_err(),
-        "set caldav_calendar_url in fern.toml"
+        "set caldav_calendar_url or caldav_server in fern.toml"
     );
     assert!(
         calendar
@@ -372,14 +373,14 @@ async fn tools_validate_arguments_and_missing_urls() {
             .execute(json!({ "action": "list" }))
             .await
             .unwrap_err(),
-        "set caldav_tasks_url in fern.toml"
+        "set caldav_tasks_url or caldav_server in fern.toml"
     );
     assert_eq!(
         reminders
             .execute(json!({ "action": "create", "title": "Pay rent" }))
             .await
             .unwrap_err(),
-        "set caldav_tasks_url in fern.toml"
+        "set caldav_tasks_url or caldav_server in fern.toml"
     );
 
     // Same ids and actions as the Apple tools.
@@ -643,4 +644,147 @@ fn moves_with_a_new_end_change_the_length() {
     assert_eq!(end, new_end);
     // An end before the start is refused.
     assert!(move_vevent_to(EDITABLE, "utc-1", new_start, Some(old_local)).is_err());
+}
+
+const HOME_LISTING: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav">
+  <d:response><d:href>/dav/calendars/user/me/</d:href>
+    <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+  <d:response><d:href>/dav/calendars/user/me/personal/</d:href>
+    <d:propstat><d:prop><d:resourcetype><d:collection/><cal:calendar/></d:resourcetype>
+      <d:displayname>Personal</d:displayname>
+      <cal:supported-calendar-component-set><cal:comp name="VEVENT"/></cal:supported-calendar-component-set>
+    </d:prop></d:propstat></d:response>
+  <d:response><d:href>/dav/calendars/user/me/todo/</d:href>
+    <d:propstat><d:prop><d:resourcetype><d:collection/><cal:calendar/></d:resourcetype>
+      <d:displayname>Tasks</d:displayname>
+      <cal:supported-calendar-component-set><cal:comp name="VTODO"/></cal:supported-calendar-component-set>
+    </d:prop></d:propstat></d:response>
+</d:multistatus>"#;
+
+#[test]
+fn finds_calendars_and_task_lists_in_a_calendar_home() {
+    assert_eq!(
+        server_url("caldav.fastmail.com/"),
+        "https://caldav.fastmail.com"
+    );
+    assert_eq!(server_url("http://localhost:5232"), "http://localhost:5232");
+    let principal = r#"<multistatus xmlns="DAV:"><response><href>/</href><propstat><prop>
+        <current-user-principal><href>/principals/me/</href></current-user-principal></prop></propstat></response></multistatus>"#;
+    assert_eq!(
+        href_in(principal, "current-user-principal").as_deref(),
+        Some("/principals/me/")
+    );
+    let found = parse_collections(
+        HOME_LISTING,
+        "https://dav.example.com/dav/calendars/user/me/",
+    );
+    assert_eq!(
+        found,
+        vec![
+            Collection {
+                url: "https://dav.example.com/dav/calendars/user/me/personal/".into(),
+                name: "Personal".into(),
+                events: true,
+                tasks: false,
+            },
+            Collection {
+                url: "https://dav.example.com/dav/calendars/user/me/todo/".into(),
+                name: "Tasks".into(),
+                events: false,
+                tasks: true,
+            },
+        ]
+    );
+    assert_eq!(pick_collection(&found, false).unwrap().name, "Personal");
+    assert_eq!(pick_collection(&found, true).unwrap().name, "Tasks");
+}
+
+/// A tiny CalDAV server on localhost: `.well-known` redirects to the
+/// principal, which points to a calendar home with one calendar and one task
+/// list (and a small event in the calendar).
+async fn fake_caldav_server() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16384];
+                let mut got = 0;
+                // Read the head and any body.
+                loop {
+                    let n = sock.read(&mut buf[got..]).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    got += n;
+                    let text = String::from_utf8_lossy(&buf[..got]).to_string();
+                    if let Some(head_end) = text.find("\r\n\r\n") {
+                        let len = text[..head_end]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if got >= head_end + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf[..got]).to_string();
+                let line = req.lines().next().unwrap_or("");
+                let path = line.split_whitespace().nth(1).unwrap_or("/");
+                let method = line.split_whitespace().next().unwrap_or("");
+                let (status, extra, body) = match (method, path) {
+                    (_, "/.well-known/caldav") => ("301 Moved Permanently", "Location: /dav/\r\n".to_owned(), String::new()),
+                    ("PROPFIND", "/dav/") => ("207 Multi-Status", String::new(), r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:current-user-principal><d:href>/dav/principals/me/</d:href></d:current-user-principal></d:prop></d:propstat></d:response></d:multistatus>"#.to_owned()),
+                    ("PROPFIND", "/dav/principals/me/") => ("207 Multi-Status", String::new(), r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/principals/me/</d:href><d:propstat><d:prop><c:calendar-home-set><d:href>/dav/calendars/user/me/</d:href></c:calendar-home-set></d:prop></d:propstat></d:response></d:multistatus>"#.to_owned()),
+                    ("PROPFIND", "/dav/calendars/user/me/") => ("207 Multi-Status", String::new(), HOME_LISTING.to_owned()),
+                    ("REPORT", "/dav/calendars/user/me/personal/") => ("207 Multi-Status", String::new(), r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"></d:multistatus>"#.to_owned()),
+                    _ => ("404 Not Found", String::new(), String::new()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\n{extra}Content-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn finds_the_calendar_on_a_server_by_itself() {
+    let server = fake_caldav_server().await;
+    let tool = CalDavCalendarTool::new(CalDavConfig {
+        calendar_url: None,
+        tasks_url: None,
+        server: Some(server),
+        username: "me".into(),
+        password: "secret".into(),
+    });
+    // An empty calendar today: the lookup worked end to end.
+    let out = tool.execute(json!({ "action": "today" })).await.unwrap();
+    assert_eq!(out.as_str(), "no calendar events for today");
+
+    // Without a server or URL, the error says what to set.
+    let unset = CalDavCalendarTool::new(CalDavConfig {
+        calendar_url: None,
+        tasks_url: None,
+        server: None,
+        username: String::new(),
+        password: String::new(),
+    });
+    let err = unset
+        .execute(json!({ "action": "today" }))
+        .await
+        .unwrap_err();
+    assert!(err.contains("caldav_server"), "{err}");
 }

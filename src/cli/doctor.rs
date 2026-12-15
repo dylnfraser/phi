@@ -229,8 +229,14 @@ fn capabilities(config: &FernConfig, out: &mut String) {
         let _ = writeln!(out, "  ok {}{sep}{actions}{note}", tool.id());
     }
     for (id, how) in [
-        ("calendar", "macOS, or set caldav_calendar_url"),
-        ("reminders", "macOS, or set caldav_tasks_url"),
+        (
+            "calendar",
+            "macOS, or set caldav_server or caldav_calendar_url",
+        ),
+        (
+            "reminders",
+            "macOS, or set caldav_server or caldav_tasks_url",
+        ),
         ("notes", "macOS only"),
     ] {
         if !tools.iter().any(|t| t.id() == id) {

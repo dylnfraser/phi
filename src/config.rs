@@ -60,6 +60,8 @@ pub struct FernConfig {
     pub caldav_calendar_url: Option<String>,
     /// CalDAV task-list (VTODO) collection URL (enables the `caldav` `reminders` tool).
     pub caldav_tasks_url: Option<String>,
+    /// CalDAV server to find the collections on, when their URLs aren't set.
+    pub caldav_server: Option<String>,
     pub caldav_username: String,
     /// CalDAV password or app password. Prefer `FERN_CALDAV_PASSWORD` over the config file.
     pub caldav_password: String,
@@ -138,6 +140,7 @@ impl Default for FernConfig {
             searxng_url: None,
             caldav_calendar_url: None,
             caldav_tasks_url: None,
+            caldav_server: None,
             caldav_username: String::new(),
             caldav_password: String::new(),
             media_player: None,
@@ -388,6 +391,7 @@ impl FernConfig {
             "searxng_url" => self.searxng_url = (!val.is_empty()).then_some(val),
             "caldav_calendar_url" => self.caldav_calendar_url = (!val.is_empty()).then_some(val),
             "caldav_tasks_url" => self.caldav_tasks_url = (!val.is_empty()).then_some(val),
+            "caldav_server" => self.caldav_server = (!val.is_empty()).then_some(val),
             "caldav_username" => self.caldav_username = val,
             "caldav_password" => self.caldav_password = val,
             "media_player" => self.media_player = (!val.is_empty()).then_some(val),
@@ -463,15 +467,18 @@ impl FernConfig {
             .unwrap_or_default()
     }
 
-    /// CalDAV settings, if a calendar or task-list URL is configured.
+    /// CalDAV settings, if a calendar or task-list URL, or a server to find
+    /// them on, is configured.
     pub fn caldav_config(&self) -> Option<crate::tools::CalDavConfig> {
-        (self.caldav_calendar_url.is_some() || self.caldav_tasks_url.is_some()).then(|| {
-            crate::tools::CalDavConfig {
-                calendar_url: self.caldav_calendar_url.clone(),
-                tasks_url: self.caldav_tasks_url.clone(),
-                username: self.caldav_username.clone(),
-                password: self.caldav_password.clone(),
-            }
+        (self.caldav_calendar_url.is_some()
+            || self.caldav_tasks_url.is_some()
+            || self.caldav_server.is_some())
+        .then(|| crate::tools::CalDavConfig {
+            calendar_url: self.caldav_calendar_url.clone(),
+            tasks_url: self.caldav_tasks_url.clone(),
+            server: self.caldav_server.clone(),
+            username: self.caldav_username.clone(),
+            password: self.caldav_password.clone(),
         })
     }
 
@@ -587,6 +594,9 @@ impl FernConfig {
         }
         if let Ok(v) = env::var("FERN_CALDAV_CALENDAR_URL") {
             self.caldav_calendar_url = (!v.trim().is_empty()).then_some(v);
+        }
+        if let Ok(v) = env::var("FERN_CALDAV_SERVER") {
+            self.caldav_server = (!v.trim().is_empty()).then_some(v);
         }
         if let Ok(v) = env::var("FERN_CALDAV_TASKS_URL") {
             self.caldav_tasks_url = (!v.trim().is_empty()).then_some(v);
