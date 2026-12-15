@@ -2416,6 +2416,29 @@ pub fn resolve_time_range(
         .ok_or(after)
 }
 
+/// A follow-up asking for the same thing as it is now: "how about now?",
+/// "and right now", "what about currently".
+pub fn asks_for_now(query: &str) -> bool {
+    let norm = query
+        .trim()
+        .trim_end_matches(['?', '!', '.'])
+        .to_ascii_lowercase();
+    let rest = [
+        "what about ",
+        "how about ",
+        "and ",
+        "what's it like ",
+        "how is it ",
+    ]
+    .iter()
+    .find_map(|p| norm.strip_prefix(p))
+    .unwrap_or(&norm);
+    matches!(
+        rest.trim(),
+        "now" | "right now" | "currently" | "at the moment"
+    )
+}
+
 /// Texting shorthand spelled out and common typos fixed, word by word:
 /// "what do i have tn" -> "what do i have tonight", "pls add it tmr" ->
 /// "please add it tomorrow", "wendesday at 6" -> "wednesday at 6".

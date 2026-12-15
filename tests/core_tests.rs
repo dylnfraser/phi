@@ -4387,3 +4387,35 @@ fn reminders_split_title_and_time_at_the_longest_time() {
         (Some("check in with sam"), Some("5pm"))
     );
 }
+
+#[tokio::test]
+async fn how_about_now_repeats_the_last_weather_lookup() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let backend = Arc::new(MockBackend::new("ok"));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    );
+    let log = Arc::clone(&seen);
+    model.register_tool(FnTool::new(
+        "weather",
+        ToolSchema::new(
+            "weather",
+            "Get the current weather.",
+            json!({ "type": "object" }),
+        ),
+        move |args| {
+            log.lock().unwrap().push(args.clone());
+            Ok(ToolOutput::Context("Tokyo: clear, 55°F".into()))
+        },
+    ));
+    model.prompt("what's the weather in tokyo").await.unwrap();
+    model.prompt("how about now?").await.unwrap();
+    // The same lookup again (answered from the 10-minute result cache here).
+    let last = model.stats().last_turn.clone().unwrap();
+    assert_eq!(last.tools_invoked, vec!["weather".to_owned()]);
+    assert_eq!(seen.lock().unwrap().len(), 1, "cached, not fetched again");
+    assert!(fern::tools::fast_router::asks_for_now("and right now"));
+    assert!(!fern::tools::fast_router::asks_for_now("and tomorrow?"));
+}

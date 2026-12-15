@@ -295,6 +295,8 @@ pub struct Model {
     /// How that item was last confirmed ("added 'piano' on Work, ..."), for
     /// telling the LLM what "it" is.
     last_item_desc: String,
+    /// The previous turn's read-only lookups, for "how about now" follow-ups.
+    last_reads: Vec<ToolCall>,
     /// Turns since the item was last changed; "it" stays in play for a few.
     item_age: u8,
     /// Where every tool call is logged (JSON lines), if anywhere.
@@ -355,6 +357,7 @@ impl Model {
             pending_action: 0,
             last_item: None,
             last_item_desc: String::new(),
+            last_reads: Vec::new(),
             item_age: u8::MAX,
             tool_log: None,
             action_router: ActionRouter::Auto,
@@ -1273,6 +1276,14 @@ impl Model {
 
     /// Records this turn's confirmed changes, returning the previous turn's.
     fn note_changes(&mut self, request: &str, executions: &[ToolExecution]) -> Vec<String> {
+        self.last_reads = executions
+            .iter()
+            .filter(|e| !e.changed && !e.arguments.is_null())
+            .map(|e| ToolCall {
+                name: e.tool.clone(),
+                arguments: e.arguments.clone(),
+            })
+            .collect();
         // Remember the calendar event or reminder just touched, for "it".
         self.item_age = self.item_age.saturating_add(1);
         for exec in executions.iter().filter(|e| e.changed) {
@@ -1564,6 +1575,17 @@ impl Model {
             .rev()
             .filter(|tool| tool.as_str() != "instant")
             .find_map(|tool| follow_up_route(req, tool))
+            .or_else(|| {
+                // "how about now?" after the weather: the same lookup again.
+                crate::tools::fast_router::asks_for_now(req)
+                    .then(|| {
+                        self.last_reads
+                            .iter()
+                            .find(|c| c.name == "weather")
+                            .cloned()
+                    })
+                    .flatten()
+            })
     }
 
     /// For a retry ("try again", "it isn't added") right after a turn in which
