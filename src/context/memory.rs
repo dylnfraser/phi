@@ -1,8 +1,8 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
 };
 
 use chrono::{Local, TimeZone};
@@ -13,7 +13,10 @@ use crate::{
     BoxFuture,
     context::Ambient,
     error::FernError,
-    tools::{Tool, ToolOutput, ToolSchema, Undo, UndoSlot, productivity::parse_datetime_input},
+    tools::{
+        Tool, ToolOutput, ToolSchema, Undo, UndoSlot, productivity::parse_datetime_input,
+        semantic::Embed,
+    },
 };
 
 /// Default number of days without access before a non-core memory is considered stale.
@@ -218,6 +221,18 @@ impl MemoryStore {
             .clone()
     }
 
+    /// Marks `keys` as just used (for recency and frequency in retrieval).
+    pub fn touch(&self, keys: &[String]) {
+        let now = now_unix();
+        let mut guard = self.entries.write().unwrap_or_else(|p| p.into_inner());
+        for key in keys {
+            if let Some(entry) = guard.get_mut(key) {
+                entry.last_accessed_at = now;
+                entry.access_count = entry.access_count.saturating_add(1);
+            }
+        }
+    }
+
     /// Removes all expired entries and persists if any were removed.
     pub fn prune_expired(&self) -> Result<usize, FernError> {
         let now = now_unix();
@@ -389,6 +404,140 @@ fn score_entry(q_tokens: &[String], key: &str, entry: &MemoryEntry, now: i64) ->
     let recency = 0.5_f64.powf(age_days / RECENCY_HALF_LIFE_DAYS);
     let freq_boost = 1.0 + (1.0 + f64::from(entry.access_count)).ln() * 0.25;
     relevance * recency * freq_boost
+}
+
+/// Finds memories by meaning rather than shared words: "what's the wifi
+/// password" finds `router password: hunter2`. Each memory is embedded once
+/// (cached by its text), so a lookup costs one embedding of the request.
+pub struct MemoryIndex {
+    embedder: Arc<dyn Embed>,
+    cache: Mutex<HashMap<String, Vec<f32>>>,
+}
+
+/// How close a memory must be to a request to be recalled. Tuned on the
+/// memory bench (`tests/memory_bench.rs`).
+pub const RECALL_MIN_SIMILARITY: f32 = 0.25;
+/// How close a memory's name must be to a reference ("home", "my sister")
+/// to stand in for it.
+pub const RESOLVE_MIN_SIMILARITY: f32 = 0.75;
+
+impl MemoryIndex {
+    pub fn new(embedder: Arc<dyn Embed>) -> Self {
+        Self {
+            embedder,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn vector(&self, text: &str) -> Vec<f32> {
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(v) = cache.get(text) {
+            return v.clone();
+        }
+        let v = self.embedder.embed(text);
+        // Memories change rarely; a bound keeps a long session's cache small.
+        if cache.len() > 2_000 {
+            cache.clear();
+        }
+        cache.insert(text.to_owned(), v.clone());
+        v
+    }
+
+    fn embed_query(&self, query: &str) -> Vec<f32> {
+        self.embedder.embed(&crate::tools::semantic::prepare(query))
+    }
+
+    /// Non-core, unexpired memories at least `min_similarity` close to
+    /// `query`, best first, with their similarity. Marks them as used.
+    pub fn recall(
+        &self,
+        store: &MemoryStore,
+        query: &str,
+        top_k: usize,
+        min_similarity: f32,
+    ) -> Vec<(String, String, f32)> {
+        if top_k == 0 || query.trim().is_empty() {
+            return Vec::new();
+        }
+        let now = now_unix();
+        let q = self.embed_query(query);
+        let mut scored: Vec<(String, String, f32)> = store
+            .entries_snapshot()
+            .into_iter()
+            .filter(|(_, e)| e.tier != MemoryTier::Core && !e.is_expired_at(now))
+            .map(|(k, e)| {
+                let text = crate::tools::semantic::prepare(&format!(
+                    "{}: {}",
+                    k.replace('_', " "),
+                    e.value
+                ));
+                let sim = dot(&q, &self.vector(&text));
+                (k, e.value, sim)
+            })
+            .filter(|(_, _, sim)| *sim >= min_similarity)
+            .collect();
+        scored.sort_by(|a, b| b.2.total_cmp(&a.2));
+        scored.truncate(top_k);
+        let keys: Vec<String> = scored.iter().map(|(k, _, _)| k.clone()).collect();
+        store.touch(&keys);
+        scored
+    }
+
+    /// The memory a reference means ("home" -> `home city: denver`, "my
+    /// sister" -> `sister: maya`), matched by the memory's name. Only
+    /// references count: "my ..."/"our ..." phrases and a few words that
+    /// name the user's own places, so "paris" stays "paris" even with a
+    /// memory called "paris trip".
+    pub fn resolve(&self, store: &MemoryStore, phrase: &str) -> Option<(String, String)> {
+        const OWN_PLACES: &[&str] = &["home", "work", "school", "the office", "office"];
+        let phrase = phrase.trim().to_lowercase();
+        let reference = phrase
+            .strip_prefix("my ")
+            .or_else(|| phrase.strip_prefix("our "))
+            .or_else(|| {
+                OWN_PLACES
+                    .contains(&phrase.as_str())
+                    .then_some(phrase.as_str())
+            })?
+            .trim_start_matches("the ")
+            .trim();
+        if reference.is_empty() {
+            return None;
+        }
+        let now = now_unix();
+        let entries: Vec<(String, String)> = store
+            .entries_snapshot()
+            .into_iter()
+            .filter(|(_, e)| !e.is_expired_at(now))
+            .map(|(k, e)| (k, e.value))
+            .collect();
+        let name = |k: &str| k.replace('_', " ").to_lowercase();
+        // By name: "home" -> "home city", "sister" -> "sister".
+        if let Some(found) = entries.iter().find(|(k, _)| {
+            let n = name(k);
+            n == reference || n.starts_with(&format!("{reference} "))
+        }) {
+            return Some(found.clone());
+        }
+        // By meaning, for other wordings ("my physician" -> "doctor").
+        let q = self.embed_query(reference);
+        entries
+            .into_iter()
+            .map(|(k, v)| {
+                let sim = dot(
+                    &q,
+                    &self.vector(&crate::tools::semantic::prepare(&name(&k))),
+                );
+                (k, v, sim)
+            })
+            .filter(|(_, _, sim)| *sim >= RESOLVE_MIN_SIMILARITY)
+            .max_by(|a, b| a.2.total_cmp(&b.2))
+            .map(|(k, v, _)| (k, v))
+    }
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 /// Built-in tool that lets Fern dynamically save, list, delete, or prune

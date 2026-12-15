@@ -4777,3 +4777,35 @@ fn a_leading_its_reads_as_it_is() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn calls_use_saved_memories_for_home_and_people() {
+    struct Flat;
+    impl fern::tools::semantic::Embed for Flat {
+        fn embed(&self, _: &str) -> Vec<f32> {
+            vec![1.0]
+        }
+    }
+    let path = std::env::temp_dir().join(format!("fern-refs-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let store = MemoryStore::load(&path).unwrap();
+    store.set("home city", "denver").unwrap();
+    store.set("paris trip", "march 3").unwrap();
+    let mut needle = Needle::without_engine().with_embedder(Arc::new(Flat));
+    needle.register_tool(fern::WeatherTool::new());
+    needle.set_memory(store);
+    let weather = |location: &str| ToolCall {
+        name: "weather".to_owned(),
+        arguments: json!({ "location": location }),
+    };
+    assert_eq!(
+        needle.with_memory_references(weather("home")).arguments,
+        json!({ "location": "denver" })
+    );
+    // A real place stays itself, even with a memory named after it.
+    assert_eq!(
+        needle.with_memory_references(weather("paris")).arguments,
+        json!({ "location": "paris" })
+    );
+    let _ = std::fs::remove_file(&path);
+}

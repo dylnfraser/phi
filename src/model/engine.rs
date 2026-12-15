@@ -629,6 +629,7 @@ impl Model {
         for core_fact in store.core_ambient(DEFAULT_MAX_CORE_MEMORIES) {
             self.add_ambient(core_fact);
         }
+        self.needle.set_memory(store.clone());
         self.memory_store = Some(store);
         self
     }
@@ -2005,11 +2006,19 @@ impl Model {
             .map(str::to_owned)
     }
 
+    /// Memories that bear on `req`: by meaning first ("what's the wifi code"
+    /// finds `wifi password`), then by shared words.
     fn retrieve_memories(&self, req: &str) -> Vec<(String, String)> {
-        self.memory_store
-            .as_ref()
-            .map(|store| store.retrieve_relevant(req, DEFAULT_RETRIEVED_MEMORIES))
-            .unwrap_or_default()
+        let mut found = self.needle.recall_memories(req, DEFAULT_RETRIEVED_MEMORIES);
+        if let Some(store) = &self.memory_store {
+            for (k, v) in store.retrieve_relevant(req, DEFAULT_RETRIEVED_MEMORIES) {
+                if !found.iter().any(|(fk, _)| *fk == k) {
+                    found.push((k, v));
+                }
+            }
+        }
+        found.truncate(DEFAULT_RETRIEVED_MEMORIES);
+        found
     }
 
     fn last_turn_hint(&self) -> Option<String> {

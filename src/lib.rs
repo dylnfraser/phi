@@ -27,8 +27,8 @@ pub use cli::{
 };
 pub use config::FernConfig;
 pub use context::{
-    Ambient, ContextProvider, DEFAULT_STALE_DAYS, Dynamic, MemoryEntry, MemoryStore, MemoryTier,
-    MemoryTool,
+    Ambient, ContextProvider, DEFAULT_STALE_DAYS, Dynamic, MemoryEntry, MemoryIndex, MemoryStore,
+    MemoryTier, MemoryTool,
 };
 pub use error::FernError;
 pub use model::{

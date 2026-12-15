@@ -122,6 +122,12 @@ pub struct Needle {
     config: NeedleConfig,
     /// Embeds requests for ranking tools by meaning; `None`: by keywords.
     embedder: Option<Arc<dyn Embed>>,
+    /// Saved memories, for references in calls ("weather at home").
+    memory: Option<(
+        crate::context::MemoryStore,
+        Arc<crate::context::MemoryIndex>,
+    )>,
+    memory_store: Option<crate::context::MemoryStore>,
     /// Built from the registered tools on first use after a change, or ahead
     /// of time with [`prepare_tool_index`](Needle::prepare_tool_index).
     tool_index: Arc<RwLock<IndexSlot>>,
@@ -240,6 +246,8 @@ impl Needle {
             config,
             embedder: None,
             tool_index: Arc::default(),
+            memory: None,
+            memory_store: None,
         })
     }
 
@@ -267,13 +275,75 @@ impl Needle {
             config: NeedleConfig::default(),
             embedder: None,
             tool_index: Arc::default(),
+            memory: None,
+            memory_store: None,
         }
+    }
+
+    /// Uses saved memories: references in calls ("weather at home", "text my
+    /// sister") become what the memory says, when ranking by meaning.
+    pub fn set_memory(&mut self, store: crate::context::MemoryStore) {
+        self.memory_store = Some(store);
+        self.link_memory();
+    }
+
+    fn link_memory(&mut self) {
+        self.memory = match (&self.memory_store, &self.embedder) {
+            (Some(store), Some(embedder)) => Some((
+                store.clone(),
+                Arc::new(crate::context::MemoryIndex::new(Arc::clone(embedder))),
+            )),
+            _ => None,
+        };
+    }
+
+    /// Memories that mean something close to `query`, best first, as
+    /// `(key, value)` (empty without an embedder or memory store).
+    pub fn recall_memories(&self, query: &str, top_k: usize) -> Vec<(String, String)> {
+        let Some((store, index)) = &self.memory else {
+            return Vec::new();
+        };
+        index
+            .recall(
+                store,
+                query,
+                top_k,
+                crate::context::memory::RECALL_MIN_SIMILARITY,
+            )
+            .into_iter()
+            .map(|(k, v, _)| (k, v))
+            .collect()
+    }
+
+    /// `call` with places and people that name a saved memory ("home", "my
+    /// sister") replaced by what the memory says.
+    pub fn with_memory_references(&self, mut call: ToolCall) -> ToolCall {
+        use super::manifest::{self, ParamKind};
+        let (Some((store, index)), Some(tool)) = (&self.memory, self.tools.get(&call.name)) else {
+            return call;
+        };
+        let m = manifest::for_tool(tool.as_ref());
+        let Some(args) = call.arguments.as_object_mut() else {
+            return call;
+        };
+        for (name, kind) in &m.kinds {
+            if !matches!(kind, ParamKind::Place | ParamKind::Person) {
+                continue;
+            }
+            if let Some(value) = args.get(name).and_then(serde_json::Value::as_str)
+                && let Some((_, remembered)) = index.resolve(store, value)
+            {
+                args.insert(name.clone(), serde_json::Value::String(remembered));
+            }
+        }
+        call
     }
 
     /// Ranks tools by meaning with `embedder` (see [`semantic`](super::semantic))
     /// instead of by shared keywords.
     pub fn with_embedder(mut self, embedder: Arc<dyn Embed>) -> Self {
         self.embedder = Some(embedder);
+        self.link_memory();
         self.tool_index
             .write()
             .unwrap_or_else(|p| p.into_inner())
@@ -955,6 +1025,10 @@ impl Needle {
             .cache_tool_results
             .then(|| Arc::clone(&self.results));
 
+        let calls: Vec<ToolCall> = calls
+            .into_iter()
+            .map(|call| self.with_memory_references(call))
+            .collect();
         for call in &calls {
             report_activity(call);
         }

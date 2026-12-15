@@ -509,8 +509,23 @@ fn session() -> Session {
     needle.register_tool(
         VolumeTool::new().with_backend(Arc::clone(&system) as Arc<dyn SystemBackend>),
     );
+    // A few saved facts, for questions that don't share their words.
+    static SESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let memory_path =
+        std::env::temp_dir().join(format!("fern-eval-memory-{}-{n}.json", std::process::id()));
+    let _ = std::fs::remove_file(&memory_path);
+    let memory = fern::MemoryStore::load(&memory_path).unwrap();
+    for (k, v) in [
+        ("allergies", "peanuts and shellfish"),
+        ("dog", "a beagle named biscuit"),
+        ("locker number", "214"),
+    ] {
+        memory.set(k, v).unwrap();
+    }
     let model = Model::with_components(backend, SYSTEM_PROMPT, needle)
-        .with_conversational_replies(config.conversational_replies);
+        .with_conversational_replies(config.conversational_replies)
+        .with_memory_store(memory);
     Session {
         model,
         calendar,
@@ -1163,6 +1178,14 @@ async fn real_sessions_end_in_the_right_state() {
                 // Reading the calendar to suggest how to use a free afternoon
                 // is reasonable too.
                 ("any tips for a free afternoon", any()),
+            ],
+        ),
+        (
+            "memories found by meaning",
+            vec![
+                ("what am i allergic to", reply_says(&["peanut"], &[])),
+                ("what's my pup's name", reply_says(&["biscuit"], &[])),
+                ("which locker is mine at the gym", reply_says(&["214"], &[])),
             ],
         ),
         (
