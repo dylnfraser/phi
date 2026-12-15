@@ -151,40 +151,35 @@ fn reading_client_builder() -> reqwest::ClientBuilder {
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(12))
         .user_agent("Mozilla/5.0 (compatible; fern-assistant/0.1)")
-        // Each hop is checked like the first address.
-        .redirect(redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 5 {
-                attempt.error("too many redirects")
-            } else if let Some(why) = refuse_url(attempt.url()) {
-                attempt.error(why)
-            } else {
-                attempt.follow()
-            }
-        }))
+        // Redirects are followed by `fetch_text`, which checks and pins
+        // each hop like the first address.
+        .redirect(redirect::Policy::none())
 }
 
+/// How many redirects a fetch follows.
+const MAX_REDIRECTS: usize = 5;
+
 async fn fetch_text(_shared: &Client, url: &Url) -> Result<(String, String), String> {
-    // Looked up once, off the async threads, and the connection made only to
-    // the addresses checked (a name can't answer the check with a public
-    // address and the connection with a local one).
-    let checked = url.clone();
-    let addrs = tokio::task::spawn_blocking(move || vet_url(&checked))
-        .await
-        .map_err(|e| e.to_string())??;
-    let host = url.host_str().unwrap_or("").to_owned();
-    let client = if host.parse::<IpAddr>().is_ok() || host.starts_with('[') {
-        reading_client()
-    } else {
-        reading_client_builder()
-            .resolve_to_addrs(&host, &addrs)
-            .build()
-            .map_err(|e| e.to_string())?
+    let mut current = url.clone();
+    let mut hops = 0;
+    let resp = loop {
+        let resp = fetch_pinned(&current).await?;
+        if !resp.status().is_redirection() {
+            break resp;
+        }
+        hops += 1;
+        if hops > MAX_REDIRECTS {
+            return Err(format!("couldn't open {url}: too many redirects"));
+        }
+        let next = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|loc| current.join(loc).ok())
+            .ok_or_else(|| format!("{url} redirected nowhere"))?;
+        current = next;
     };
-    let resp = client
-        .get(url.clone())
-        .send()
-        .await
-        .map_err(|e| format!("couldn't open {url}: {e}"))?;
+    let url = &current;
     if !resp.status().is_success() {
         return Err(format!("{url} returned {}", resp.status()));
     }
@@ -201,7 +196,7 @@ async fn fetch_text(_shared: &Client, url: &Url) -> Result<(String, String), Str
     {
         return Err(format!("{url} isn't a web page ({content_type})"));
     }
-    let final_url = resp.url().to_string();
+    let final_url = url.to_string();
     let bytes = resp
         .bytes()
         .await
@@ -210,6 +205,31 @@ async fn fetch_text(_shared: &Client, url: &Url) -> Result<(String, String), Str
         return Err(format!("{url} is too big to read"));
     }
     Ok((String::from_utf8_lossy(&bytes).into_owned(), final_url))
+}
+
+/// One GET of `url`, without following redirects. The name is looked up
+/// once, off the async threads, and the connection made only to the
+/// addresses checked (a name can't answer the check with a public address
+/// and the connection with a local one).
+async fn fetch_pinned(url: &Url) -> Result<reqwest::Response, String> {
+    let checked = url.clone();
+    let addrs = tokio::task::spawn_blocking(move || vet_url(&checked))
+        .await
+        .map_err(|e| e.to_string())??;
+    let host = url.host_str().unwrap_or("").to_owned();
+    let client = if host.parse::<IpAddr>().is_ok() || host.starts_with('[') {
+        reading_client()
+    } else {
+        reading_client_builder()
+            .resolve_to_addrs(&host, &addrs)
+            .build()
+            .map_err(|e| e.to_string())?
+    };
+    client
+        .get(url.clone())
+        .send()
+        .await
+        .map_err(|e| format!("couldn't open {url}: {e}"))
 }
 
 /// Where an HTML redirect page sends the reader (`<meta http-equiv="refresh"
