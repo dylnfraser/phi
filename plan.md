@@ -20,7 +20,8 @@
 | 12c–d. Short research | Done | `research` tool: one search, up to 4 pages from different sites read at once (15 s limit), the 3 passages per page sharing the most words with the question, numbered by source, with "answer only from these passages, citing sources like [1]; if they disagree or don't answer, say so". Checked live: four review sites read and cited. When every call in a turn fails and the reply doesn't say so (small models sometimes answer from memory), Fern adds "(couldn't use <tool>: <reason>)". The tool ranking now offers the top 4 tools whenever the best one scores under 0.4 (the phrasing audit's "opne safari" lost the app tool when research joined). Not done: one refinement search; claim-by-claim checks. |
 | 6. Small tool-calling models | Done (one model) | Qwen3-1.7B as the tool picker: 65 of 69 on the phrasing audit and slower than Gemma 4 E2B (69 of 69); results in `docs/routing-bench.md`. Not tried: xLAM-2, Hammer, LFM2, a fine-tuned FunctionGemma; giving the picker the filled-in arguments as fixed values. |
 | 10g. Reviewing what was learned | Done | Memories saved without being asked are marked with the message they came from; `/memory review` lists them, `/memory list` tags them "(learned)". |
-| 7–9, 10e–f, 11a | Not started | |
+| 10f. Remembering past conversations | Done | `Model::summarize_session`, run on `/reset` and when Fern quits (TUI waits up to 8 s): with 3+ user turns and `memory_autosave` not off, the LLM writes 1–3 lines worth recalling or "nothing"; saved as "conversation on <date>" for 90 days, marked learned (shows in `/memory review`), found later by meaning. Live: 3 of 3 runs noted the plan ("Luigi's for Friday with Maya"), small talk saved nothing; one run added an invented line. |
+| 7–9, 10e, 11a | Not started | |
 
 Known failure, before and after these changes: the conversation eval's "push the plants reminder to the evening" (Fern asks for a time instead of moving it).
 

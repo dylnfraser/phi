@@ -686,6 +686,73 @@ impl Model {
         self.history.clear();
     }
 
+    /// Before a conversation ends (reset or quit): if it had something worth
+    /// recalling later (a decision, a plan, a recommendation, a name), saves
+    /// a short summary as a memory for 90 days, marked as learned, so "what
+    /// was that restaurant we talked about?" finds it next time. Nothing is
+    /// saved for short or idle conversations, or with `memory_autosave` off.
+    /// Returns the summary saved.
+    pub async fn summarize_session(&mut self) -> Result<Option<String>, FernError> {
+        const PROMPT: &str = "you keep notes for a personal assistant. from the conversation \
+            below, write down only what would help in a later conversation: decisions, plans, \
+            recommendations, names, places, or things the user said they'd do. one to three \
+            short lines, no greeting. if there's nothing like that, reply exactly: nothing";
+        let user_turns = self.history.iter().filter(|m| m.role == Role::User).count();
+        let Some(store) = self.memory_store.clone() else {
+            return Ok(None);
+        };
+        if self.autosave == crate::context::facts::Autosave::Off || user_turns < 3 {
+            return Ok(None);
+        }
+        let transcript: String = self
+            .history
+            .iter()
+            .rev()
+            .take(24)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|m| {
+                let who = if m.role == Role::User {
+                    "user"
+                } else {
+                    "assistant"
+                };
+                format!(
+                    "{who}: {}\n",
+                    m.content.chars().take(400).collect::<String>()
+                )
+            })
+            .collect();
+        let messages = [
+            MessageRef {
+                role: Role::System,
+                content: Cow::Borrowed(PROMPT),
+            },
+            MessageRef {
+                role: Role::User,
+                content: Cow::Owned(transcript),
+            },
+        ];
+        let summary = self.backend.complete(&messages).await?;
+        let summary = summary.trim().trim_matches('"').trim();
+        let lower = summary.to_lowercase();
+        if summary.is_empty() || lower.trim_end_matches('.') == "nothing" || summary.len() > 600 {
+            return Ok(None);
+        }
+        let now = chrono::Local::now();
+        let key = format!("conversation on {}", now.format("%b %-d at %-I:%M %p")).to_lowercase();
+        let expires = now.timestamp() + 90 * 86_400;
+        store.set_with_options(
+            key.clone(),
+            summary.to_owned(),
+            crate::context::MemoryTier::Normal,
+            Some(expires),
+        )?;
+        let _ = store.mark_learned(&key, "a summary of the conversation");
+        Ok(Some(summary.to_owned()))
+    }
+
     /// Returns a read-only view of the current conversation history.
     pub fn history(&self) -> &[Message] {
         &self.history

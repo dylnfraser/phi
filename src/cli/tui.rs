@@ -135,6 +135,7 @@ pub async fn run_tui(
     app.smooth = true;
     app.warmer = Some(warmer);
     app.load_history(history_path);
+    let shutdown = cmd_tx.clone();
     let result = app
         .run(&mut terminal, input_rx, ev_rx, cmd_tx, cancel_tx)
         .await;
@@ -143,6 +144,10 @@ pub async fn run_tui(
     let _ = terminal.clear();
     let _ = execute!(io::stdout(), DisableBracketedPaste);
     ratatui::restore();
+    // A moment to note anything worth recalling from the conversation.
+    let mut worker = worker;
+    let _ = shutdown.send(Cmd::Shutdown);
+    let _ = tokio::time::timeout(Duration::from_secs(8), &mut worker).await;
     worker.abort();
     crate::tools::dev::set_confirm_handler(None);
     crate::tools::needle::set_activity_handler(None);
@@ -165,6 +170,8 @@ struct Session {
 enum Cmd {
     Prompt(String),
     Slash(SlashCommand),
+    /// Fern is closing: note anything worth recalling, then stop.
+    Shutdown,
 }
 
 enum Ev {
@@ -221,6 +228,16 @@ async fn worker(
         match cmd {
             Cmd::Prompt(text) => {
                 run_turn(&mut s.model, &text, &s.tts, s.speak, &mut cancel, &ev).await;
+            }
+            Cmd::Shutdown => {
+                let _ = s.model.summarize_session().await;
+                break;
+            }
+            Cmd::Slash(SlashCommand::Reset) => {
+                // Anything worth recalling is noted before it's cleared.
+                let _ = s.model.summarize_session().await;
+                s.model.clear_history();
+                let _ = ev.send(Ev::Notice(vec!["conversation history cleared".to_owned()]));
             }
             Cmd::Slash(SlashCommand::Speak) => {
                 s.speak = !s.speak;

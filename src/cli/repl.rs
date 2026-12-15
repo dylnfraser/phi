@@ -626,6 +626,10 @@ pub async fn run_repl(
         input.remember(trimmed);
 
         if let Some(cmd) = parse_slash_command(trimmed) {
+            // Anything worth recalling is noted before the conversation ends.
+            if matches!(cmd, SlashCommand::Reset | SlashCommand::Exit) {
+                let _ = model.summarize_session().await;
+            }
             if let Some(result) = apply_command(model, memory, config, &cmd) {
                 for line in result? {
                     println!("{line}");

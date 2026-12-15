@@ -5009,3 +5009,50 @@ async fn this_means_the_page_on_screen() {
     );
     assert_eq!(seen[2], json!({ "action": "create", "title": "call mom" }));
 }
+
+#[tokio::test]
+async fn conversations_worth_recalling_are_summarized_when_they_end() {
+    use fern::context::facts::Autosave;
+    let path = std::env::temp_dir().join(format!("fern-summary-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let store = MemoryStore::load(&path).unwrap();
+    let session = |reply: &str, mode: Autosave| {
+        Model::with_components(
+            Arc::new(MockBackend::new(reply)) as Arc<dyn LlmBackend>,
+            "sys",
+            Needle::without_engine(),
+        )
+        .with_memory_store(store.clone())
+        .with_memory_autosave(mode)
+    };
+    let summary = "decided on luigi's for friday dinner with maya";
+    let mut model = session(summary, Autosave::Ask);
+    // Too short to bother.
+    model.prompt("any good pizza places").await.unwrap();
+    assert_eq!(model.summarize_session().await.unwrap(), None);
+    model.prompt("luigi's or tony's?").await.unwrap();
+    model
+        .prompt("ok luigi's it is, friday with maya")
+        .await
+        .unwrap();
+    assert_eq!(
+        model.summarize_session().await.unwrap().as_deref(),
+        Some(summary)
+    );
+    let learned = store.learned();
+    assert_eq!(learned.len(), 1);
+    assert!(learned[0].0.starts_with("conversation on "));
+    assert_eq!(learned[0].1.value, summary);
+    assert!(learned[0].1.expires_at.is_some());
+
+    // Nothing worth keeping, or autosave off: nothing saved.
+    for (reply, mode) in [("nothing", Autosave::Ask), (summary, Autosave::Off)] {
+        let mut other = session(reply, mode);
+        for q in ["hi", "how are you", "tell me a joke"] {
+            other.prompt(q).await.unwrap();
+        }
+        assert_eq!(other.summarize_session().await.unwrap(), None);
+    }
+    assert_eq!(store.learned().len(), 1);
+    let _ = std::fs::remove_file(&path);
+}

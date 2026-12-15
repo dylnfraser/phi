@@ -1384,3 +1384,33 @@ async fn real_sessions_end_in_the_right_state() {
     );
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+/// When a conversation ends, what's worth recalling is noted, and small talk
+/// isn't.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the LLM server"]
+async fn conversation_summaries_note_what_matters() {
+    let mut s = session();
+    for said in [
+        "what's a good pizza place for friday",
+        "luigi's or tony's?",
+        "ok let's do luigi's on friday with maya",
+    ] {
+        s.model.prompt(said).await.unwrap();
+    }
+    let summary = s.model.summarize_session().await.unwrap();
+    println!("summary: {summary:?}");
+    assert!(
+        summary
+            .as_deref()
+            .is_some_and(|t| t.to_lowercase().contains("luigi"))
+    );
+
+    let mut idle = session();
+    for said in ["hi", "how's it going", "lol ok"] {
+        idle.model.prompt(said).await.unwrap();
+    }
+    let summary = idle.model.summarize_session().await.unwrap();
+    println!("small talk: {summary:?}");
+    assert!(summary.is_none(), "{summary:?}");
+}
