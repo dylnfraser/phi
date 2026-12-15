@@ -892,7 +892,21 @@ impl Model {
                 .output
                 .as_str()
                 .starts_with(&format!("tool '{}' error:", exec.tool));
-            let retry = failed
+            // "No such event" or "which one?": trying another action would
+            // only do something else (like creating it).
+            let reported = exec.output.as_str().to_lowercase();
+            let unretryable = [
+                "not found",
+                "no calendar event",
+                "no open reminder",
+                "no longer",
+                "which one",
+                "several",
+                "doesn't exist",
+            ]
+            .iter()
+            .any(|w| reported.contains(w));
+            let retry = (failed && !unretryable)
                 .then(|| {
                     let call = ToolCall {
                         name: exec.tool.clone(),

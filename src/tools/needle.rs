@@ -1071,8 +1071,10 @@ impl Needle {
             .get("action")
             .and_then(serde_json::Value::as_str);
         let manifest = manifest::for_tool(tool.as_ref());
+        // Never something else in kind: a failed edit doesn't become a create.
         if failed_action == Some(action.as_str())
             || manifest.effect_of_action(Some(&action)) == Effect::Destructive
+            || (action == "create" && failed_action.is_some())
         {
             return None;
         }
