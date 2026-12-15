@@ -49,6 +49,9 @@ thursday one\"). if so, call the edit function with what they said, in their ter
 leaving out whatever stays the same. if the message isn't about changing an existing item, \
 or asks to add something new, call no_change";
 
+/// How many recently changed items are remembered for mentions by name.
+const RECENT_ITEMS: usize = 8;
+
 /// Messages longer than this aren't quick edits to the item in play.
 const ITEM_EDIT_MAX_WORDS: usize = 12;
 
@@ -71,6 +74,7 @@ fn item_edit_spec(named: bool) -> serde_json::Value {
                     "title": { "type": "string", "description": "the item's name if they name one, e.g. gym for \"make the gym one 8\"" },
                     "which_day": { "type": "string", "description": "the day of the existing one they mean, if they say, e.g. thursday for \"the thursday one\"" },
                     "reminder": { "type": "boolean", "description": "true if it's a reminder or task, not a calendar event" },
+                    "done": { "type": "boolean", "description": "true if they've done it (\"i already paid rent\", \"mark it done\")" },
                     "new_title": { "type": "string", "description": "a new name, e.g. piano lesson for \"call it piano lesson\"" },
                     "delete": { "type": "boolean", "description": "true to remove it" }
                 }
@@ -210,7 +214,10 @@ fn item_edit_call(
         ("move", "new_start")
     };
     let is_half = |v: &str| matches!(v.to_lowercase().replace('.', "").as_str(), "am" | "pm");
-    let arguments = if args.get("delete").and_then(serde_json::Value::as_bool) == Some(true) {
+    let done = args.get("done").and_then(serde_json::Value::as_bool) == Some(true);
+    let arguments = if done && reminder {
+        with_target(json!({ "action": "complete" }), &target)
+    } else if args.get("delete").and_then(serde_json::Value::as_bool) == Some(true) {
         with_target(json!({ "action": "delete" }), &target)
     } else if let Some(title) = text("new_title") {
         with_target(json!({ "action": "rename", "new_title": title }), &target)
@@ -411,6 +418,9 @@ pub struct Model {
     /// An edit waiting for the user to say which item ("several match"):
     /// the tool and what was understood so far, merged with their answer.
     pending_edit: std::sync::Mutex<Option<(String, serde_json::Value)>>,
+    /// Events and reminders created or changed in this conversation, newest
+    /// last: (tool, title), so "i already paid rent" can find "pay rent".
+    recent_items: Vec<(String, String)>,
     /// Turns since the item was last changed; "it" stays in play for a few.
     item_age: u8,
     /// Where every tool call is logged (JSON lines), if anywhere.
@@ -473,6 +483,7 @@ impl Model {
             last_item_desc: String::new(),
             last_reads: Vec::new(),
             pending_edit: std::sync::Mutex::new(None),
+            recent_items: Vec::new(),
             item_age: u8::MAX,
             tool_log: None,
             action_router: ActionRouter::Auto,
@@ -1038,7 +1049,12 @@ impl Model {
             .filter(|(tool, _)| self.item_just_changed(tool));
         // Without an item in play or a pending question, only a clear request
         // to change a named item ("move the gym to 8am", "cancel the yoga").
-        if in_play.is_none() && pending.is_none() && !crate::tools::fast_router::asks_to_edit(req) {
+        let mentioned = self.mentioned_item(req);
+        if in_play.is_none()
+            && pending.is_none()
+            && mentioned.is_none()
+            && !crate::tools::fast_router::asks_to_edit(req)
+        {
             return None;
         }
         let context = match (&pending, &in_play) {
@@ -1088,9 +1104,20 @@ impl Model {
             args = merge_edit(understood, args);
             tool = Some(pending_tool);
         }
+        // Which store: what the model said, else the words ("the plants
+        // reminder"), else the recent item the message names.
+        let says_reminder =
+            crate::tools::needle::intent_keywords("reminders").is_some_and(|words| {
+                let lower = req.to_lowercase();
+                words.iter().any(|w| lower.contains(w))
+            });
         let tool = tool.unwrap_or_else(|| {
             let reminder = args.get("reminder").and_then(serde_json::Value::as_bool) == Some(true);
-            if reminder { "reminders" } else { "calendar" }.to_owned()
+            if reminder || says_reminder {
+                "reminders".to_owned()
+            } else {
+                mentioned.map_or_else(|| "calendar".to_owned(), |(tool, _)| tool)
+            }
         });
         if !self.needle.tool_names().contains(&tool) {
             return None;
@@ -1121,6 +1148,28 @@ impl Model {
         };
         let call = item_edit_call(&tool, target, &args)?;
         Some((call, args))
+    }
+
+    /// A recent event or reminder the message mentions by a word of its
+    /// title ("i already paid rent" -> "pay rent"), newest first.
+    fn mentioned_item(&self, req: &str) -> Option<(String, String)> {
+        let words: Vec<String> = req
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 4)
+            .map(str::to_owned)
+            .collect();
+        self.recent_items
+            .iter()
+            .rev()
+            .find(|(_, title)| {
+                title
+                    .to_lowercase()
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| w.len() >= 4)
+                    .any(|t| words.iter().any(|w| w == t))
+            })
+            .cloned()
     }
 
     /// Asks the tool model whether `req` is about the user's schedule, offering
@@ -1534,6 +1583,13 @@ impl Model {
             if exec.tool == "calendar" || exec.tool == "reminders" {
                 self.item_age = 0;
                 self.last_item_desc = exec.output.as_str().to_owned();
+                let title = item_title(&self.last_item_desc).to_owned();
+                if !title.is_empty() {
+                    self.recent_items.retain(|(_, t)| *t != title);
+                    self.recent_items.push((exec.tool.clone(), title));
+                    let excess = self.recent_items.len().saturating_sub(RECENT_ITEMS);
+                    self.recent_items.drain(..excess);
+                }
                 self.last_item = exec
                     .undo
                     .as_ref()
