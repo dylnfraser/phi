@@ -1027,7 +1027,11 @@ impl App {
         if self.live_active() || self.editor.is_some() || self.confirm.is_some() {
             return;
         }
-        if let Some(next) = self.queued.pop_front() {
+        // Some commands ("/help") don't start a turn: keep going until one does.
+        while !self.live_active() && self.editor.is_none() && self.confirm.is_none() {
+            let Some(next) = self.queued.pop_front() else {
+                break;
+            };
             self.dispatch(next, cmds);
         }
     }

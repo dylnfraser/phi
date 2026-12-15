@@ -145,7 +145,10 @@ const CASES: &[(&str, &[&str])] = &[
         &["research|web_search"],
     ),
     ("summarize this page", &["read_page"]),
-    ("read https://example.com/guide and tell me the gist", &["read_page"]),
+    (
+        "read https://example.com/guide and tell me the gist",
+        &["read_page"],
+    ),
     // math
     ("whats 15% of 84", &["calculator"]),
     ("convert 5 miles to km", &["calculator"]),
