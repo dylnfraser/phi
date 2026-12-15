@@ -378,6 +378,30 @@ fn event_on(
     })
 }
 
+/// An event titled `title` (among any others) starts at `start` on `day`.
+fn has_event(title: &'static str, day: fn() -> chrono::NaiveDate, start: (u32, u32)) -> Check {
+    Box::new(move |s| {
+        let events = s.calendar.events.lock().unwrap();
+        let want = day().and_hms_opt(start.0, start.1, 0).unwrap();
+        match events.iter().find(|e| e.title.eq_ignore_ascii_case(title)) {
+            Some(e) if e.start == want => Ok(()),
+            _ => Err(format!("want '{title}' at {want}, have {events:?}")),
+        }
+    })
+}
+
+/// No event is titled `title`.
+fn no_event(title: &'static str) -> Check {
+    Box::new(move |s| {
+        let events = s.calendar.events.lock().unwrap();
+        if events.iter().any(|e| e.title.eq_ignore_ascii_case(title)) {
+            Err(format!("'{title}' should be gone, have {events:?}"))
+        } else {
+            Ok(())
+        }
+    })
+}
+
 fn today() -> chrono::NaiveDate {
     Local::now().date_naive()
 }
@@ -561,6 +585,51 @@ async fn real_sessions_end_in_the_right_state() {
                     event_is("piano lesson", "work", (20, 0), (21, 0)),
                 ),
                 ("remove it", no_events()),
+            ],
+        ),
+        (
+            "editing events by name",
+            vec![
+                (
+                    "add dentist to my calendar friday at 2pm",
+                    has_event("dentist", next_friday, (14, 0)),
+                ),
+                (
+                    "add gym to my calendar tomorrow at 7 in the morning",
+                    has_event("gym", tomorrow, (7, 0)),
+                ),
+                (
+                    "move my dentist appointment to 4",
+                    has_event("dentist", next_friday, (16, 0)),
+                ),
+                (
+                    "can u push the dentist thing back an hour",
+                    has_event("dentist", next_friday, (17, 0)),
+                ),
+                (
+                    "actually make the gym one 8",
+                    has_event("gym", tomorrow, (8, 0)),
+                ),
+                (
+                    "rename the dentist one to dentist checkup",
+                    has_event("dentist checkup", next_friday, (17, 0)),
+                ),
+                ("cancel the gym", no_event("gym")),
+            ],
+        ),
+        (
+            "a correction a few turns later",
+            vec![
+                (
+                    "add lunch with sam tomorrow at noon to my calendar",
+                    has_event("lunch with sam", tomorrow, (12, 0)),
+                ),
+                ("what time is it", any()),
+                ("thanks!", any()),
+                (
+                    "oh wait make lunch 12:30",
+                    has_event("lunch with sam", tomorrow, (12, 30)),
+                ),
             ],
         ),
         (
