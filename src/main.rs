@@ -126,6 +126,7 @@ async fn run() -> Result<(), FernError> {
     for tool in tools {
         model.register_tool_arc(tool);
     }
+    model.prepare_tool_index();
 
     let tts = TtsEngine::new(config.tts_voice.clone());
     // Prefer persistent whisper-server when FERN_WHISPER_URL is set (eliminates cold model reloads).

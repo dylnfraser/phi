@@ -740,6 +740,12 @@ impl Model {
         self.needle.warmer()
     }
 
+    /// Builds the index that ranks tools by meaning in the background (see
+    /// [`Needle::prepare_tool_index`]). Call once tools are registered.
+    pub fn prepare_tool_index(&self) {
+        self.needle.prepare_tool_index();
+    }
+
     /// Number of registered tools.
     pub fn tool_count(&self) -> usize {
         self.needle.tool_count()

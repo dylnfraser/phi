@@ -122,8 +122,32 @@ pub struct Needle {
     config: NeedleConfig,
     /// Embeds requests for ranking tools by meaning; `None`: by keywords.
     embedder: Option<Arc<dyn Embed>>,
-    /// Built from the registered tools on first use after a change.
-    tool_index: RwLock<Option<Arc<ToolIndex>>>,
+    /// Built from the registered tools on first use after a change, or ahead
+    /// of time with [`prepare_tool_index`](Needle::prepare_tool_index).
+    tool_index: Arc<RwLock<IndexSlot>>,
+}
+
+/// The tool index, and which set of registered tools it was built for.
+#[derive(Default)]
+struct IndexSlot {
+    /// Bumped whenever the tools or the embedder change.
+    generation: u64,
+    index: Option<Arc<ToolIndex>>,
+}
+
+impl IndexSlot {
+    fn clear(&mut self) {
+        self.generation += 1;
+        self.index = None;
+    }
+}
+
+/// Stores `index` unless the tools changed since `generation` (then it's stale).
+fn store_index(slot: &RwLock<IndexSlot>, generation: u64, index: &Arc<ToolIndex>) {
+    let mut slot = slot.write().unwrap_or_else(|p| p.into_inner());
+    if slot.generation == generation && slot.index.is_none() {
+        slot.index = Some(Arc::clone(index));
+    }
 }
 
 /// How much the conversation around a request counts, next to the request
@@ -192,7 +216,7 @@ impl Needle {
             backend: Some(Arc::new(backend)),
             config,
             embedder: None,
-            tool_index: RwLock::new(None),
+            tool_index: Arc::default(),
         })
     }
 
@@ -219,7 +243,7 @@ impl Needle {
             backend: None,
             config: NeedleConfig::default(),
             embedder: None,
-            tool_index: RwLock::new(None),
+            tool_index: Arc::default(),
         }
     }
 
@@ -227,7 +251,10 @@ impl Needle {
     /// instead of by shared keywords.
     pub fn with_embedder(mut self, embedder: Arc<dyn Embed>) -> Self {
         self.embedder = Some(embedder);
-        *self.tool_index.get_mut().unwrap_or_else(|p| p.into_inner()) = None;
+        self.tool_index
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         self
     }
 
@@ -239,17 +266,38 @@ impl Needle {
     /// The index of the registered tools' examples, built on first use.
     fn tool_index(&self) -> Option<Arc<ToolIndex>> {
         let embedder = self.embedder.as_ref()?;
-        if let Some(index) = self
-            .tool_index
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-        {
-            return Some(Arc::clone(index));
-        }
+        let generation = {
+            let slot = self.tool_index.read().unwrap_or_else(|p| p.into_inner());
+            if let Some(index) = &slot.index {
+                return Some(Arc::clone(index));
+            }
+            slot.generation
+        };
         let index = Arc::new(ToolIndex::build(Arc::clone(embedder), self.tools.values()));
-        *self.tool_index.write().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&index));
+        store_index(&self.tool_index, generation, &index);
         Some(index)
+    }
+
+    /// Builds the tool index on a background thread (about 150 ms), so the
+    /// first request doesn't wait for it. Call after registering tools; a
+    /// request that comes first builds it itself.
+    pub fn prepare_tool_index(&self) {
+        let Some(embedder) = self.embedder.clone() else {
+            return;
+        };
+        let generation = {
+            let slot = self.tool_index.read().unwrap_or_else(|p| p.into_inner());
+            if slot.index.is_some() {
+                return;
+            }
+            slot.generation
+        };
+        let tools: Vec<Arc<dyn Tool>> = self.tools.values().cloned().collect();
+        let slot = Arc::clone(&self.tool_index);
+        std::thread::spawn(move || {
+            let index = Arc::new(ToolIndex::build(embedder, tools.iter()));
+            store_index(&slot, generation, &index);
+        });
     }
 
     /// Registered tool ids, best fit for `request` first. By meaning when an
@@ -330,7 +378,10 @@ impl Needle {
     /// Registers a pre-wrapped `Arc<dyn Tool>` and invalidates caches.
     pub fn register_tool_arc(&mut self, tool: Arc<dyn Tool>) {
         self.tools.insert(tool.id().to_owned(), tool);
-        *self.tool_index.get_mut().unwrap_or_else(|p| p.into_inner()) = None;
+        self.tool_index
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         self.decisions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
