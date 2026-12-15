@@ -419,6 +419,11 @@ impl Needle {
         self
     }
 
+    /// The registered tool called `id`.
+    pub fn tool(&self, id: &str) -> Option<&Arc<dyn Tool>> {
+        self.tools.get(id)
+    }
+
     /// Whether tools are ranked by meaning (an embedder is loaded).
     pub fn ranks_by_meaning(&self) -> bool {
         self.embedder.is_some()

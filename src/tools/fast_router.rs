@@ -124,6 +124,10 @@ pub fn strip_politeness(query: &str) -> &str {
 
 fn route_single_clause(query: &str) -> Option<FastRoute> {
     let query = strip_politeness(query);
+    // "20 minutes before the dentist" needs the calendar first: not instant.
+    if super::relative::mentions_relative_time(query) {
+        return None;
+    }
     let norm = query
         .trim()
         .trim_end_matches(['?', '!', '.'])

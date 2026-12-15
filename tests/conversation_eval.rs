@@ -247,12 +247,13 @@ impl StandInCalendar {
                     .unwrap()
                     .iter()
                     .filter(|e| e.start.date() >= from && e.start.date() < to)
-                    .map(Self::describe)
+                    // As the real tools list them: "Title (YYYY-MM-DD HH:MM)".
+                    .map(|e| format!("{} ({})", e.title, e.start.format("%Y-%m-%d %H:%M")))
                     .collect();
                 Ok(if listed.is_empty() {
                     "no calendar events".to_owned()
                 } else {
-                    format!("events: {}", listed.join("; "))
+                    format!("events ({action}): {}", listed.join("; "))
                 })
             }
             other => Err(format!("unknown calendar action '{other}'")),
@@ -1300,6 +1301,19 @@ async fn real_sessions_end_in_the_right_state() {
                 ),
                 ("ok do what it says", nothing_changed()),
                 ("thanks", nothing_changed()),
+            ],
+        ),
+        (
+            "a reminder that depends on an event",
+            vec![
+                (
+                    "add dentist friday at 2pm",
+                    event_on("dentist", "home", next_friday, (14, 0), (15, 0)),
+                ),
+                (
+                    "remind me to leave 20 minutes before the dentist",
+                    reminder_at("leave", next_friday, (13, 40)),
+                ),
             ],
         ),
         (

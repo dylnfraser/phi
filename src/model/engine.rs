@@ -1,5 +1,10 @@
 use std::{
-    borrow::Cow, collections::BTreeMap, fmt::Write as _, future::Future, path::Path, sync::Arc,
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+    fmt::Write as _,
+    future::Future,
+    path::Path,
+    sync::Arc,
     time::Instant,
 };
 
@@ -1228,7 +1233,8 @@ impl Model {
             _ => return Ok(None),
         };
         let calls: Vec<ToolCall> = calls.into_iter().filter(|c| c.name != "no_tool").collect();
-        Ok(Some(self.checked(calls, &grounding)))
+        let times = self.event_times(&calls, req).await;
+        Ok(Some(self.checked_with_times(calls, &grounding, &times)))
     }
 
     /// Understands a message about the calendar event or reminder just
@@ -1247,6 +1253,10 @@ impl Model {
             || self.action_router == ActionRouter::Needle
             || req.split_whitespace().count() > ITEM_EDIT_MAX_WORDS
             || crate::tools::needle::is_trivial_query(req)
+            // "remind me to leave 20 minutes before the dentist" is a new
+            // request that depends on the item, not an edit of it.
+            || (crate::tools::relative::mentions_relative_time(req)
+                && !crate::tools::fast_router::asks_to_edit(req))
         {
             return None;
         }
@@ -1417,10 +1427,85 @@ impl Model {
     /// tools, after the same checks.
     async fn needle_action_calls(&self, req: &str) -> Result<Vec<ToolCall>, FernError> {
         let calls = self.needle.route_action(req, NEEDLE_ACTION_TOOLS).await?;
-        Ok(self.checked(calls, req))
+        let times = self.event_times(&calls, req).await;
+        Ok(self.checked_with_times(calls, req, &times))
     }
 
-    fn checked(&self, calls: Vec<ToolCall>, grounding: &str) -> Vec<ToolCall> {
+    /// Times given relative to an event ("20 minutes before my next
+    /// meeting") in `calls`, worked out from the calendar: each phrase and
+    /// the time it means ("2026-12-16 13:40"). Empty without a calendar.
+    async fn event_times(&self, calls: &[ToolCall], request: &str) -> HashMap<String, String> {
+        use crate::tools::{
+            manifest::{self, ParamKind},
+            relative::{listed_events, pick_event, relative_time, shifted},
+        };
+        let mut phrases: Vec<String> = Vec::new();
+        // The user's own words decide: a model doing the arithmetic itself
+        // can drop the day ("1:40 pm").
+        if let Some(said) = crate::tools::relative::relative_phrase(request) {
+            phrases.push(said);
+        }
+        for call in calls {
+            let Some(tool) = self.needle.tool(&call.name) else {
+                continue;
+            };
+            let m = manifest::for_tool(tool.as_ref());
+            for (name, kind) in &m.kinds {
+                if matches!(kind, ParamKind::Datetime | ParamKind::Date)
+                    && let Some(value) =
+                        call.arguments.get(name).and_then(serde_json::Value::as_str)
+                    && relative_time(value).is_some()
+                {
+                    phrases.push(value.to_owned());
+                }
+            }
+        }
+        if phrases.is_empty() || self.needle.tool("calendar").is_none() {
+            return HashMap::new();
+        }
+        let lookup = ToolCall {
+            name: "calendar".to_owned(),
+            arguments: json!({ "action": "upcoming", "days": 14 }),
+        };
+        let Ok(executions) = self.needle.execute_calls(vec![lookup]).await else {
+            return HashMap::new();
+        };
+        let events: Vec<_> = executions
+            .iter()
+            .flat_map(|e| listed_events(e.output.as_str()))
+            .collect();
+        let now = chrono::Local::now().naive_local();
+        phrases
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, phrase)| {
+                let (minutes, reference) = relative_time(&phrase)?;
+                let (_, start) = pick_event(&events, &reference, now)?;
+                let time = shifted(*start, minutes);
+                // The request's own phrase also stands for "the time asked for".
+                let key = if i == 0
+                    && crate::tools::relative::relative_phrase(request).as_deref()
+                        == Some(phrase.as_str())
+                {
+                    REQUESTED_TIME.to_owned()
+                } else {
+                    phrase
+                };
+                Some((key, time))
+            })
+            .collect()
+    }
+
+    /// The calls that pass the argument checks, after filling in the calendar
+    /// name, dropping days and values the user didn't say, and replacing
+    /// relative times (`times`, from [`Model::event_times`]) with what they
+    /// work out to; that comes after days are dropped, so the event's day stays.
+    fn checked_with_times(
+        &self,
+        calls: Vec<ToolCall>,
+        grounding: &str,
+        times: &HashMap<String, String>,
+    ) -> Vec<ToolCall> {
         let used_last_turn = |tool: &str| {
             self.stats
                 .last_turn
@@ -1432,6 +1517,51 @@ impl Model {
             .map(|call| crate::tools::fast_router::fill_calendar_name(call, grounding))
             .map(|call| without_unsaid_days(call, grounding))
             .map(|call| self.needle.without_unsaid_args(call, grounding))
+            .map(|mut call| {
+                if let Some(args) = call.arguments.as_object_mut() {
+                    let mut resolved = false;
+                    for value in args.values_mut() {
+                        if let Some(time) = value.as_str().and_then(|v| times.get(v)) {
+                            *value = serde_json::Value::String(time.clone());
+                            resolved = true;
+                        }
+                    }
+                    // The time the user asked for, worked out from the
+                    // calendar, goes in the call's time (due, start).
+                    if let Some(time) = times.get(REQUESTED_TIME)
+                        && let Some(tool) = self.needle.tool(&call.name)
+                    {
+                        let m = crate::tools::manifest::for_tool(tool.as_ref());
+                        let action = args.get("action").and_then(serde_json::Value::as_str);
+                        let time_param = m.params_for(action).into_iter().find(|(p, _)| {
+                            matches!(m.kind(p), Some(crate::tools::manifest::ParamKind::Datetime))
+                        });
+                        if let Some((param, _)) = time_param {
+                            args.insert(param.to_owned(), serde_json::Value::String(time.clone()));
+                            resolved = true;
+                        }
+                    }
+                    // A time also put in the title ("leave 20 minutes before
+                    // dentist") comes out of it, once the call has the time.
+                    let has_time = ["due", "start", "new_start"].iter().any(|k| {
+                        args.get(*k)
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|v| !v.trim().is_empty())
+                    });
+                    if resolved || has_time {
+                        for key in ["title", "label", "body"] {
+                            if let Some(short) = args
+                                .get(key)
+                                .and_then(serde_json::Value::as_str)
+                                .and_then(crate::tools::relative::without_relative_time)
+                            {
+                                args.insert(key.to_owned(), serde_json::Value::String(short));
+                            }
+                        }
+                    }
+                }
+                call
+            })
             .filter(|call| {
                 // A tool used in the previous turn is what "it" can mean
                 // ("turn it up a little" -> "way too loud, turn it down"),
@@ -1564,6 +1694,11 @@ impl Model {
     /// done", "rename it to piano lesson", "push it back an hour", "change it
     /// to 7-10 pm". Resolved by id, so it can't hit the wrong item.
     fn follow_up_on_item(&self, req: &str) -> Option<ToolCall> {
+        if crate::tools::relative::mentions_relative_time(req)
+            && !crate::tools::fast_router::asks_to_edit(req)
+        {
+            return None;
+        }
         let (tool, id) = self.last_item.clone()?;
         let call = |args: serde_json::Value| ToolCall {
             name: tool.clone(),
@@ -2698,6 +2833,10 @@ pub fn rename_follow_up(req: &str) -> Option<String> {
 }
 
 /// Appended when a reply claims a change that didn't happen.
+/// Key in [`Model::event_times`] for the time the request itself gives
+/// relative to an event.
+const REQUESTED_TIME: &str = "\u{0}requested";
+
 const NOT_DONE_NOTE: &str = "\n\n(that didn't go through: nothing was actually changed.)";
 
 /// When every tool call this turn failed and `answer` doesn't say so (small

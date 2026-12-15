@@ -7,6 +7,7 @@ pub mod manifest;
 pub mod needle;
 pub mod productivity;
 pub mod reading;
+pub mod relative;
 pub mod semantic;
 pub mod slots;
 pub mod system;

@@ -21,7 +21,8 @@
 | 6. Small tool-calling models | Done (one model) | Qwen3-1.7B as the tool picker: 65 of 69 on the phrasing audit and slower than Gemma 4 E2B (69 of 69); results in `docs/routing-bench.md`. Not tried: xLAM-2, Hammer, LFM2, a fine-tuned FunctionGemma; giving the picker the filled-in arguments as fixed values. |
 | 10g. Reviewing what was learned | Done | Memories saved without being asked are marked with the message they came from; `/memory review` lists them, `/memory list` tags them "(learned)". |
 | 10f. Remembering past conversations | Done | `Model::summarize_session`, run on `/reset` and when Fern quits (TUI waits up to 8 s): with 3+ user turns and `memory_autosave` not off, the LLM writes 1–3 lines worth recalling or "nothing"; saved as "conversation on <date>" for 90 days, marked learned (shows in `/memory review`), found later by meaning. Live: 3 of 3 runs noted the plan ("Luigi's for Friday with Maya"), small talk saved nothing; one run added an invented line. |
-| 7–9, 10e, 11a | Not started | |
+| 11a. Requests that depend on another | Done for times relative to events | `src/tools/relative.rs`: "20 minutes before my next meeting", "an hour before the dentist", "when the standup starts". Before the argument checks, Fern reads the calendar (next 14 days), finds the event (by title words, or simply the next one for "my next meeting"), and sets the call's time from its start (Fern's date code, not the model's arithmetic); the phrase is taken out of the title. The instant router and item edits leave these requests alone. Live: 4 of 4 runs gave "leave" due 20 minutes before Friday's dentist. Not done: "after" an event (listings give start times only), other chains ("weather where my 3pm is"), a general planner. |
+| 7–9, 10e | Not started | |
 
 Known failure, before and after these changes: the conversation eval's "push the plants reminder to the evening" (Fern asks for a time instead of moving it).
 
