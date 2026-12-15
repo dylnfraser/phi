@@ -102,7 +102,7 @@ impl RemindersTool {
                         },
                         "due": {
                             "type": "string",
-                            "description": "Due date/time ('YYYY-MM-DD HH:MM', 'tomorrow at 3pm', 'in 20 minutes'); the new one for reschedule"
+                            "description": "Due date/time ('YYYY-MM-DD HH:MM', 'tomorrow at 3pm', 'in 20 minutes'); the new one for reschedule, where a part of the day alone ('the evening') keeps the day"
                         },
                         "shift_minutes": {
                             "type": "integer",
@@ -491,7 +491,7 @@ impl CalendarTool {
                         },
                         "new_start": {
                             "type": "string",
-                            "description": "New start date/time for 'move' ('7pm', 'friday at 10am')"
+                            "description": "New start date/time for 'move' ('7pm', 'friday at 10am'; a part of the day alone, 'the evening', keeps the day)"
                         },
                         "new_end": {
                             "type": "string",
