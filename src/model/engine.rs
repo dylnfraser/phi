@@ -643,14 +643,17 @@ impl Model {
         self.asks_for_action(req) || (self.pending_action > 0 && looks_like_details(req))
     }
 
-    /// The message itself asks for something, or answers Fern's question.
+    /// The message itself asks for something, or answers Fern's question
+    /// about a request still open ("add an event" -> "what time?" -> "6").
+    /// A question in small talk ("what's up?") doesn't count: treating the
+    /// answer as a request would consult the tool model for nothing.
     fn asks_for_action(&self, req: &str) -> bool {
         is_action_request(req)
             || mentions_action(req)
-            || self
-                .history
-                .last()
-                .is_some_and(|m| m.role == Role::Assistant && m.content.trim_end().ends_with('?'))
+            || (self.pending_action > 0
+                && self.history.last().is_some_and(|m| {
+                    m.role == Role::Assistant && m.content.trim_end().ends_with('?')
+                }))
     }
 
     /// Keeps an unfinished request open for two more turns ("add an event" ->

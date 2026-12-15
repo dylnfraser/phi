@@ -4072,3 +4072,34 @@ async fn the_tool_picker_is_told_which_day_a_dayless_time_means() {
     assert!(request.contains("[\"6:30 pm\" = "), "{request}");
     assert!(request.contains("no need to ask which day"), "{request}");
 }
+
+#[tokio::test]
+async fn small_talk_after_a_question_does_not_consult_the_tool_model() {
+    let weather = || {
+        FnTool::new(
+            "weather",
+            ToolSchema::new(
+                "weather",
+                "Get the weather forecast.",
+                json!({ "type": "object", "properties": {} }),
+            ),
+            |_| Ok(ToolOutput::Direct("sunny".into())),
+        )
+    };
+    // Fern ends small talk with a question that shares a word with a tool.
+    let backend = Arc::new(MockBackend::new("nice. want to hear the weather?"));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    );
+    model.register_tool(weather());
+    model.prompt("i just got back from a walk").await.unwrap();
+    let before = backend.tool_offers.lock().unwrap().len();
+    model.prompt("nah i'm good").await.unwrap();
+    assert_eq!(
+        backend.tool_offers.lock().unwrap().len(),
+        before,
+        "no open request, so the answer isn't treated as one"
+    );
+}
