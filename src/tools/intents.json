@@ -1,0 +1,24 @@
+{
+  "chat": [
+    "hey there", "hi fern", "yo", "good evening", "morning!", "what's up", "how's it going", "how are you doing today",
+    "thank you", "thanks so much", "appreciate it", "cheers", "perfect, thanks", "great", "nice", "cool cool", "got it",
+    "okay", "sure", "yep", "nope", "no", "never mind", "forget it", "sorry about that", "my bad", "lol", "haha",
+    "that's funny", "you're the best", "you're useless", "bye", "see you later", "talk later", "goodnight fern",
+    "tell me something interesting", "make me laugh", "tell me a fun fact", "say something nice",
+    "write a poem about the ocean", "write a limerick about cats", "help me write a birthday message", "draft a text to my boss",
+    "summarize this paragraph for me", "rephrase that more politely", "translate hello into spanish",
+    "explain how vaccines work", "what is the theory of relativity", "how does a car engine work", "why do cats purr",
+    "what's the difference between a virus and bacteria", "how do i cook rice", "how long do i boil an egg",
+    "what's a good name for a dog", "give me ideas for a date night", "what should i watch tonight", "suggest a hobby",
+    "should i learn python or javascript", "how do i get better at sleeping", "any advice for a job interview",
+    "i'm stressed", "i feel sad today", "i'm excited", "today was great", "work was rough", "i'm hungry", "i can't sleep",
+    "my head hurts", "exhausted today", "long week", "what a day", "i just got promoted",
+    "what can you do", "who made you", "are you an ai", "do you have feelings", "what's your favorite color",
+    "do you like music", "what do you think of me", "let's chat", "i'm back", "are you there",
+    "what did you just say", "say that again", "can you repeat that", "what do you mean", "that's wrong",
+    "you misunderstood me", "that's not what i asked", "do you remember what we talked about",
+    "what's the best pizza topping", "is a hot dog a sandwich", "would you rather fly or be invisible",
+    "what year did world war two end", "how many continents are there", "what's the tallest mountain",
+    "who wrote romeo and juliet", "what's the speed of light", "how far is the moon"
+  ]
+}

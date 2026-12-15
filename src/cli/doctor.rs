@@ -166,6 +166,15 @@ pub fn doctor_report(config: &FernConfig, llm_reachable: Option<bool>) -> String
             "missing"
         }
     );
+    let _ = writeln!(
+        out,
+        "tool ranking: {}",
+        match config.semantic_embedder() {
+            None => "by keywords (semantic_routing is off)".to_owned(),
+            Some(Ok(_)) => format!("by meaning ({})", config.semantic_model.display()),
+            Some(Err(e)) => format!("by keywords ({e})"),
+        }
+    );
     out
 }
 

@@ -970,14 +970,24 @@ impl Model {
         if crate::tools::fast_router::asks_to_change(req) {
             include.extend(["calendar".to_owned(), "reminders".to_owned()]);
         }
+        // The tool the previous turn used, so "make it 7" ranks it first.
+        let prev_tool = self
+            .stats
+            .last_turn
+            .as_ref()
+            .and_then(|t| t.tools_invoked.first().cloned());
         let last_tools = include;
         let rank_text = match self.history.last() {
             Some(m) if m.role == Role::Assistant => format!("{grounding}\n{}", m.content),
             _ => grounding.clone(),
         };
-        let specs = self
-            .needle
-            .llm_tool_specs(&rank_text, LLM_TOOL_COUNT, &last_tools);
+        let specs = self.needle.llm_tool_specs_for(
+            req,
+            prev_tool.as_deref(),
+            Some(&rank_text),
+            LLM_TOOL_COUNT,
+            &last_tools,
+        );
         if specs.is_empty() {
             return Ok(None);
         }

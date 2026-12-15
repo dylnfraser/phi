@@ -16,6 +16,7 @@ use crate::{
     error::FernError,
     tools::{
         fast_router::{FastRoute, instant_execution, try_fast_route},
+        semantic::{Embed, ToolIndex},
         tool::{Tool, ToolCall, ToolExecution, ToolOutput, ToolSchema},
     },
 };
@@ -119,7 +120,23 @@ pub struct Needle {
     cached_embeddings: Arc<EmbeddingCache>,
     backend: Option<Arc<NeedleBackend>>,
     config: NeedleConfig,
+    /// Embeds requests for ranking tools by meaning; `None`: by keywords.
+    embedder: Option<Arc<dyn Embed>>,
+    /// Built from the registered tools on first use after a change.
+    tool_index: RwLock<Option<Arc<ToolIndex>>>,
 }
+
+/// How much the conversation around a request counts, next to the request
+/// itself, when ranking tools by meaning.
+const CONTEXT_WEIGHT: f32 = 0.85;
+/// When ranking by meaning, tools are offered to the LLM only if they score
+/// at least this share of the best tool's score, and at least
+/// [`OFFER_MIN_SCORE`]: a tool that clearly doesn't fit makes the prompt longer
+/// and gives a small model more ways to go wrong. On the routing bench's
+/// held-out requests this offers 2.2 tools on average (instead of 4) and still
+/// includes the right one 95% of the time.
+const OFFER_SHARE_OF_BEST: f32 = 0.6;
+const OFFER_MIN_SCORE: f32 = 0.25;
 
 impl Needle {
     /// Loads Needle 3 weights (or falls back to Needle 2 if given a v2 `.cact` file)
@@ -174,6 +191,8 @@ impl Needle {
             cached_embeddings: Arc::new(RwLock::new(None)),
             backend: Some(Arc::new(backend)),
             config,
+            embedder: None,
+            tool_index: RwLock::new(None),
         })
     }
 
@@ -199,7 +218,89 @@ impl Needle {
             cached_embeddings: Arc::new(RwLock::new(None)),
             backend: None,
             config: NeedleConfig::default(),
+            embedder: None,
+            tool_index: RwLock::new(None),
         }
+    }
+
+    /// Ranks tools by meaning with `embedder` (see [`semantic`](super::semantic))
+    /// instead of by shared keywords.
+    pub fn with_embedder(mut self, embedder: Arc<dyn Embed>) -> Self {
+        self.embedder = Some(embedder);
+        *self.tool_index.get_mut().unwrap_or_else(|p| p.into_inner()) = None;
+        self
+    }
+
+    /// Whether tools are ranked by meaning (an embedder is loaded).
+    pub fn ranks_by_meaning(&self) -> bool {
+        self.embedder.is_some()
+    }
+
+    /// The index of the registered tools' examples, built on first use.
+    fn tool_index(&self) -> Option<Arc<ToolIndex>> {
+        let embedder = self.embedder.as_ref()?;
+        if let Some(index) = self
+            .tool_index
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            return Some(Arc::clone(index));
+        }
+        let index = Arc::new(ToolIndex::build(Arc::clone(embedder), self.tools.values()));
+        *self.tool_index.write().unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&index));
+        Some(index)
+    }
+
+    /// Registered tool ids, best fit for `request` first. By meaning when an
+    /// embedder is loaded: the request itself, then the conversation around it
+    /// (`context`, counting a little less), with `prev_tool` (the last turn's
+    /// tool) letting follow-ups like "make it 7" count toward it. Otherwise by
+    /// keywords in `request` and `context`; tools sharing no words are left out.
+    pub fn rank_tool_ids(
+        &self,
+        request: &str,
+        prev_tool: Option<&str>,
+        context: Option<&str>,
+    ) -> Vec<String> {
+        match self.rank_tools_by_meaning(request, prev_tool, context) {
+            Some(ranked) => ranked.into_iter().map(|(id, _)| id).collect(),
+            None => {
+                let text = match context {
+                    Some(c) if !c.is_empty() => format!("{c}\n{request}"),
+                    _ => request.to_owned(),
+                };
+                rank_tools_lexical(&text, self.tools.values())
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect()
+            }
+        }
+    }
+
+    /// Every tool with its score, best first (see [`rank_tool_ids`](Self::rank_tool_ids));
+    /// `None` without an embedder.
+    fn rank_tools_by_meaning(
+        &self,
+        request: &str,
+        prev_tool: Option<&str>,
+        context: Option<&str>,
+    ) -> Option<Vec<(String, f32)>> {
+        let index = self.tool_index()?;
+        let mut best: BTreeMap<String, f32> = index
+            .rank(request, prev_tool)
+            .into_iter()
+            .map(|m| (m.tool, m.score))
+            .collect();
+        if let Some(context) = context.filter(|c| !c.trim().is_empty() && *c != request) {
+            for m in index.rank(context, prev_tool) {
+                let score = best.entry(m.tool).or_insert(f32::MIN);
+                *score = score.max(CONTEXT_WEIGHT * m.score);
+            }
+        }
+        let mut ranked: Vec<(String, f32)> = best.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Some(ranked)
     }
 
     /// Updates the [`NeedleConfig`] for this router.
@@ -229,6 +330,7 @@ impl Needle {
     /// Registers a pre-wrapped `Arc<dyn Tool>` and invalidates caches.
     pub fn register_tool_arc(&mut self, tool: Arc<dyn Tool>) {
         self.tools.insert(tool.id().to_owned(), tool);
+        *self.tool_index.get_mut().unwrap_or_else(|p| p.into_inner()) = None;
         self.decisions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -394,16 +496,23 @@ impl Needle {
         // its confidence head less hesitant.
         let fallback_schema = match backend.as_ref() {
             NeedleBackend::V3(_) => {
-                let ranked = rank_tools_lexical(&owned_query, self.tools.values());
-                if ranked.is_empty() && config.skip_unmatched_queries {
+                let lexical = rank_tools_lexical(&owned_query, self.tools.values());
+                if lexical.is_empty() && config.skip_unmatched_queries {
                     return Ok(Vec::new());
                 }
+                // Which tools Needle sees: by meaning when an embedder is
+                // loaded, else by keywords.
+                let ranked: Vec<String> = if self.ranks_by_meaning() {
+                    self.rank_tool_ids(&owned_query, None, None)
+                } else {
+                    lexical.into_iter().map(|(id, _)| id).collect()
+                };
                 match config.top_k_tools {
                     Some(k) if k > 0 && self.tools.len() > k && !ranked.is_empty() => {
                         let subset: Vec<serde_json::Value> = ranked
                             .iter()
                             .take(k)
-                            .filter_map(|(id, _)| self.tools.get(id))
+                            .filter_map(|id| self.tools.get(id))
                             .map(|t| needle_schema(t.schema(), config.compact_schemas))
                             .collect();
                         Arc::from(
@@ -562,11 +671,37 @@ impl Needle {
         k: usize,
         include: &[String],
     ) -> Vec<serde_json::Value> {
-        let mut ids: Vec<String> = rank_tools_lexical(text, self.tools.values())
-            .into_iter()
-            .take(k)
-            .map(|(id, _)| id)
-            .collect();
+        self.llm_tool_specs_for(text, None, None, k, include)
+    }
+
+    /// Like [`llm_tool_specs`](Self::llm_tool_specs), ranking tools for
+    /// `request` with the conversation around it (see [`rank_tool_ids`](Self::rank_tool_ids)).
+    pub fn llm_tool_specs_for(
+        &self,
+        request: &str,
+        prev_tool: Option<&str>,
+        context: Option<&str>,
+        k: usize,
+        include: &[String],
+    ) -> Vec<serde_json::Value> {
+        let mut ids: Vec<String> = match self.rank_tools_by_meaning(request, prev_tool, context) {
+            Some(ranked) => {
+                let best = ranked.first().map_or(0.0, |(_, s)| *s);
+                ranked
+                    .into_iter()
+                    .take(k)
+                    .filter(|(_, s)| {
+                        *s >= best * OFFER_SHARE_OF_BEST && *s >= OFFER_MIN_SCORE.min(best)
+                    })
+                    .map(|(id, _)| id)
+                    .collect()
+            }
+            None => self
+                .rank_tool_ids(request, prev_tool, context)
+                .into_iter()
+                .take(k)
+                .collect(),
+        };
         for id in include {
             if self.tools.contains_key(id) && !ids.contains(id) {
                 ids.push(id.clone());

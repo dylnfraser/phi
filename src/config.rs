@@ -24,6 +24,10 @@ pub struct FernConfig {
     /// Bearer token for `tool_endpoint` (defaults to `api_key`).
     pub tool_api_key: Option<String>,
     pub weights_path: PathBuf,
+    /// Folder of the static embedding model that ranks tools by meaning.
+    pub semantic_model: PathBuf,
+    /// Rank tools by meaning (needs `semantic_model`); off: by keywords.
+    pub semantic_routing: bool,
     pub memory_path: PathBuf,
     pub connect_timeout_secs: u64,
     pub request_timeout_secs: u64,
@@ -104,6 +108,8 @@ impl Default for FernConfig {
             tool_model: None,
             tool_api_key: None,
             weights_path: default_weights_path(),
+            semantic_model: PathBuf::from("weights/potion-base-8M"),
+            semantic_routing: true,
             memory_path: base_dir.join("memory.json"),
             connect_timeout_secs: 5,
             request_timeout_secs: 60,
@@ -289,6 +295,12 @@ impl FernConfig {
             "tool_model" => self.tool_model = (!val.is_empty()).then_some(val),
             "tool_api_key" => self.tool_api_key = (!val.is_empty()).then_some(val),
             "weights_path" => self.weights_path = PathBuf::from(val),
+            "semantic_model" => self.semantic_model = PathBuf::from(val),
+            "semantic_routing" => {
+                if let Ok(v) = val.parse() {
+                    self.semantic_routing = v;
+                }
+            }
             "memory_path" => self.memory_path = PathBuf::from(val),
             "connect_timeout_secs" => {
                 if let Ok(v) = val.parse() {
@@ -494,6 +506,16 @@ impl FernConfig {
         {
             self.weights_path = PathBuf::from(v);
         }
+        if let Ok(v) = env::var("FERN_SEMANTIC_MODEL")
+            && !v.trim().is_empty()
+        {
+            self.semantic_model = PathBuf::from(v);
+        }
+        if let Ok(v) = env::var("FERN_SEMANTIC_ROUTING")
+            && let Ok(on) = v.trim().parse()
+        {
+            self.semantic_routing = on;
+        }
         if let Ok(v) = env::var("FERN_MEMORY_PATH")
             && !v.trim().is_empty()
         {
@@ -647,6 +669,15 @@ impl FernConfig {
             cfg = cfg.with_api_key(key);
         }
         Some(cfg)
+    }
+
+    /// The embedding model that ranks tools by meaning: `None` when
+    /// `semantic_routing` is off, else the model or why it couldn't load.
+    pub fn semantic_embedder(
+        &self,
+    ) -> Option<Result<std::sync::Arc<dyn crate::tools::semantic::Embed>, String>> {
+        self.semantic_routing
+            .then(|| crate::tools::semantic::load_embedder(&self.semantic_model))
     }
 
     /// Converts Needle settings into a [`NeedleConfig`].

@@ -72,7 +72,16 @@ async fn run() -> Result<(), FernError> {
         Some(cfg) => Some(Arc::new(OpenAiCompatBackend::new(cfg)?)),
         None => None,
     };
-    let needle = Needle::load_with_config(&config.weights_path, config.to_needle_config())?;
+    let mut needle = Needle::load_with_config(&config.weights_path, config.to_needle_config())?;
+    match config.semantic_embedder() {
+        Some(Ok(embedder)) => needle = needle.with_embedder(embedder),
+        // Keyword ranking still works; say why meaning-based ranking is off.
+        Some(Err(e)) => eprintln!(
+            "{}",
+            theme::paint_err(&format!("ranking tools by keywords: {e}"), muted())
+        ),
+        None => {}
+    }
 
     let mut model = Model::with_components(Arc::new(backend), SYSTEM_PROMPT, needle)
         .with_max_history(config.max_history_messages)

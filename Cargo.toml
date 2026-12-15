@@ -24,6 +24,8 @@ abacus = { git = "https://github.com/SimplyPickles/abacus", branch = "main", def
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "layout-cache", "scrolling-regions"], optional = true }
 unicode-width = { version = "0.2", optional = true }
 rustyline = { version = "19.0.0", default-features = false }
+# Static embeddings for routing by meaning (the `semantic` feature).
+model2vec-rs = { version = "0.6", default-features = false, features = ["fancy-regex"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # Reading the terminal's reply to the background-color query (theme detection).
@@ -46,13 +48,15 @@ global-hotkey = { version = "0.11", optional = true }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"], optional = true }
 
 [features]
-default = ["macos", "eventkit", "vision", "hotkey", "tui"]
+default = ["macos", "eventkit", "vision", "hotkey", "tui", "semantic"]
 # Apple toolset (Shortcuts, Calendar, Reminders, Notes). No-op on other OSes.
 macos = []
 # Native Calendar & Reminders via EventKit (eventkit-rs).
 eventkit = ["macos", "dep:eventkit-rs", "dep:embed_plist"]
 # On-device screen OCR via Apple Vision (objc2-vision).
 vision = ["macos", "dep:objc2", "dep:objc2-foundation", "dep:objc2-vision"]
+# Route by meaning with a small static embedding model (Model2Vec).
+semantic = ["dep:model2vec-rs"]
 # Full-screen terminal UI (chat view, input box, status bar). Off: plain line REPL.
 tui = ["dep:ratatui", "dep:unicode-width"]
 # Global push-to-talk hotkey on Linux (X11) and Windows. macOS always uses CGEventTap.

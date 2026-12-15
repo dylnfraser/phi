@@ -194,6 +194,20 @@ pub const SETTINGS: &[SettingSpec] = &[
         "Needle router weights (.cact).",
     ),
     spec(
+        "semantic_routing",
+        "Routing",
+        Bool,
+        false,
+        "Rank tools by meaning with a small embedding model (off: by keywords).",
+    ),
+    spec(
+        "semantic_model",
+        "Routing",
+        Text,
+        false,
+        "Folder of the embedding model used to rank tools by meaning.",
+    ),
+    spec(
         "needle_confidence_threshold",
         "Routing",
         Number,
@@ -381,6 +395,8 @@ impl FernConfig {
             "max_tokens" => self.max_tokens.map(|n| n.to_string()).unwrap_or_default(),
             "loading_wait_secs" => self.loading_wait_secs.to_string(),
             "weights_path" => self.weights_path.display().to_string(),
+            "semantic_routing" => self.semantic_routing.to_string(),
+            "semantic_model" => self.semantic_model.display().to_string(),
             "needle_confidence_threshold" => self
                 .needle_confidence_threshold
                 .map(|v| v.to_string())
