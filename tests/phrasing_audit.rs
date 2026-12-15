@@ -137,6 +137,15 @@ const CASES: &[(&str, &[&str])] = &[
     ("search for cheap flights to boston", &["web_search"]),
     ("whats the latest news", &["news|web_search"]),
     ("look up the population of japan", &["web_search|wikipedia"]),
+    // reading the web
+    ("catch me up on the news", &["news|web_search"]),
+    ("any headlines about the election", &["news|web_search"]),
+    (
+        "what do reviewers say about standing desks vs sitting",
+        &["research|web_search"],
+    ),
+    ("summarize this page", &["read_page"]),
+    ("read https://example.com/guide and tell me the gist", &["read_page"]),
     // math
     ("whats 15% of 84", &["calculator"]),
     ("convert 5 miles to km", &["calculator"]),
