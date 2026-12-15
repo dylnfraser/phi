@@ -40,6 +40,52 @@ struct Row {
     split: String,
     #[serde(default)]
     prev_tool: Option<String>,
+    /// Expected arguments: key (alternatives split by `|`) to value
+    /// (alternatives split by `|`; `""` means the argument must be absent).
+    #[serde(default)]
+    args: serde_json::Map<String, Value>,
+}
+
+/// Whether `got` has the arguments `want` describes, for `tool`.
+fn args_match(tool: &dyn Tool, want: &serde_json::Map<String, Value>, got: &Value) -> Vec<String> {
+    use fern::tools::{manifest::ParamKind, productivity::parse_datetime_input};
+    let m = manifest::for_tool(tool);
+    let mut wrong = Vec::new();
+    for (keys, expected) in want {
+        let ok = keys.split('|').any(|key| {
+            let value = got.get(key).filter(|v| !v.is_null() && *v != "");
+            let alts: Vec<Value> = match expected {
+                Value::String(s) => s.split('|').map(|a| Value::String(a.to_owned())).collect(),
+                other => vec![other.clone()],
+            };
+            alts.iter().any(|alt| match (alt, value) {
+                (Value::String(a), None) => a.is_empty(),
+                (_, None) => false,
+                (Value::Number(a), Some(v)) => v.as_f64() == a.as_f64(),
+                (Value::String(a), Some(v)) => {
+                    let v = v.as_str().map_or_else(|| v.to_string(), str::to_owned);
+                    match m.kind(key) {
+                        Some(ParamKind::Datetime | ParamKind::Date) => {
+                            match (parse_datetime_input(a), parse_datetime_input(&v)) {
+                                (Ok(x), Ok(y)) => x == y,
+                                _ => words(a) == words(&v),
+                            }
+                        }
+                        _ => !a.is_empty() && words(a) == words(&v),
+                    }
+                }
+                _ => false,
+            })
+        });
+        if !ok {
+            wrong.push(format!(
+                "{keys}={}",
+                got.get(keys.split('|').next().unwrap())
+                    .unwrap_or(&Value::Null)
+            ));
+        }
+    }
+    wrong
 }
 
 fn rows() -> Vec<Row> {
@@ -439,6 +485,46 @@ async fn report() {
             lex_ns as f64 / rows.len() as f64 / 1000.0,
             sem_ns as f64 / rows.len() as f64 / 1000.0
         );
+        // Arguments, with the right tool and action given: the slot filler,
+        // and the instant router (which fills them when it handles a request).
+        let (mut slot_ok, mut instant_ok, mut labeled) = (0, 0, 0);
+        let mut slot_misses = Vec::new();
+        for row in rows
+            .iter()
+            .filter(|r| !r.args.is_empty() && r.expect.len() == 1)
+        {
+            let alts = alternatives(&row.expect[0]);
+            let (t, action) = alts[0];
+            let Some(tool) = by_id.get(t) else { continue };
+            labeled += 1;
+            let filled = fern::tools::slots::fill(tool.as_ref(), action, &row.request);
+            let got = Value::Object(filled.args.clone());
+            let wrong = args_match(tool.as_ref(), &row.args, &got);
+            if wrong.is_empty() {
+                slot_ok += 1;
+            } else {
+                slot_misses.push(format!(
+                    "{:<44} {}",
+                    format!("{:?}", row.request),
+                    wrong.join(", ")
+                ));
+            }
+            if let Some(FastRoute::ToolCalls(calls)) = try_fast_route(&row.request)
+                && calls.len() == 1
+                && calls[0].name == t
+                && args_match(tool.as_ref(), &row.args, &calls[0].arguments).is_empty()
+            {
+                instant_ok += 1;
+            }
+        }
+        println!(
+            "  arguments right (tool and action given): slots {slot_ok}/{labeled}, instant router {instant_ok}/{labeled}"
+        );
+        if split == "test" || std::env::var("BENCH_SHOW_TRAIN_MISSES").is_ok() {
+            for miss in &slot_misses {
+                println!("  SLOTS {miss}");
+            }
+        }
         if split == "test" || std::env::var("BENCH_SHOW_TRAIN_MISSES").is_ok() {
             for miss in &misses {
                 println!("  MISS {miss}");

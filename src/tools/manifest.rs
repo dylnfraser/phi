@@ -127,6 +127,10 @@ pub struct Manifest {
     /// Kind of value each parameter holds.
     #[serde(default)]
     pub kinds: BTreeMap<String, ParamKind>,
+    /// The parameters each action uses, most important first; `!` marks a
+    /// required one ("title!"). Tools without actions use the key "".
+    #[serde(default)]
+    pub params: BTreeMap<String, Vec<String>>,
 }
 
 impl Manifest {
@@ -143,6 +147,20 @@ impl Manifest {
         action
             .and_then(|a| self.action_effects.get(a).copied())
             .unwrap_or(self.effect)
+    }
+
+    /// The parameters `action` uses, with whether each is required. Empty
+    /// when the manifest doesn't say.
+    pub fn params_for(&self, action: Option<&str>) -> Vec<(&str, bool)> {
+        self.params
+            .get(action.unwrap_or(""))
+            .into_iter()
+            .flatten()
+            .map(|p| match p.strip_suffix('!') {
+                Some(name) => (name, true),
+                None => (p.as_str(), false),
+            })
+            .collect()
     }
 
     /// The kind of value parameter `name` holds, if declared.
@@ -169,6 +187,7 @@ impl Manifest {
             merged.action_effects = self.action_effects.clone();
         }
         merged.kinds.extend(self.kinds.clone());
+        merged.params.extend(self.params.clone());
         merged
     }
 }

@@ -1,6 +1,7 @@
 {
   "calculator": {
     "effect": "read",
+    "params": {"": ["expression!"]},
     "kinds": { "expression": "expression" },
     "examples": [
       "what's 48 divided by 6", "7 times 8", "what is 2 to the power of 10", "12 plus 19 minus 4",
@@ -16,6 +17,7 @@
   },
   "memory": {
     "effect": "change",
+    "params": {"save": ["key!", "value!"], "delete": ["key!"]},
     "actions": { "list": "read", "stale": "read", "delete": "destructive", "prune": "destructive" },
     "kinds": { "key": "free_text", "value": "free_text", "expires": "datetime", "tier": "enum" },
     "examples": [
@@ -35,6 +37,7 @@
   },
   "timer": {
     "effect": "change",
+    "params": {"set": ["seconds!", "label"]},
     "actions": { "list": "read" },
     "kinds": { "seconds": "duration", "label": "free_text", "id": "id" },
     "examples": [
@@ -50,6 +53,7 @@
   },
   "weather": {
     "effect": "read",
+    "params": {"": ["location"]},
     "kinds": { "location": "place" },
     "examples": [
       "what's the weather like today", "is it going to snow", "will it rain this afternoon", "how warm is it out",
@@ -65,6 +69,7 @@
   },
   "wikipedia": {
     "effect": "read",
+    "params": {"": ["topic!"]},
     "kinds": { "topic": "query" },
     "examples": [
       "who was marie curie", "tell me about the roman empire", "what is photosynthesis",
@@ -75,6 +80,7 @@
   },
   "web_search": {
     "effect": "read",
+    "params": {"": ["query!"]},
     "kinds": { "query": "query" },
     "examples": [
       "search for best running shoes 2026", "look up flights to denver", "google the nearest pharmacy",
@@ -95,6 +101,7 @@
   },
   "shell": {
     "effect": "destructive",
+    "params": {"": ["command!"]},
     "kinds": { "command": "free_text" },
     "examples": [
       "run ls in the terminal", "execute npm install", "run the command make test", "list files in my downloads folder with ls",
@@ -104,6 +111,7 @@
   },
   "volume": {
     "effect": "change",
+    "params": {"set": ["level!"]},
     "actions": { "get": "read" },
     "kinds": { "level": "number" },
     "examples": [
@@ -124,12 +132,14 @@
   },
   "media_control": {
     "effect": "change",
+    "params": {"play": ["query", "app"], "pause": ["app"], "next": ["app"], "previous": ["app"]},
     "actions": { "current": "read" },
     "kinds": { "app": "app", "query": "song" },
     "examples": [
       ["play music", "play"], ["start the music", "play"], ["play something", "play"], ["play bohemian rhapsody", "play"],
       ["play some radiohead", "play"], ["put on some jazz", "play"], ["play my workout playlist", "play"],
       ["play the new kendrick album", "play"], ["play hey jude by the beatles", "play"], ["keep playing", "play"],
+      ["throw on some house music", "play"], ["i want to listen to radiohead", "play"], ["i wanna hear some jazz", "play"],
       ["pause the music", "pause"], ["stop the music", "pause"], ["hold on, pause it", "pause"], ["pause spotify", "pause"],
       ["toggle play", "play_pause"],
       ["next song", "next"], ["skip this track", "next"], ["play the next one", "next"], ["skip ahead", "next"],
@@ -153,10 +163,12 @@
   },
   "app_control": {
     "effect": "change",
+    "params": {"open": ["app!"], "quit": ["app!"], "dark_mode": ["mode"]},
     "kinds": { "app": "app", "mode": "enum" },
     "examples": [
       ["open slack", "open"], ["launch terminal", "open"], ["start xcode", "open"], ["bring up notes", "open"],
       ["pull up chrome", "open"], ["can you open finder", "open"], ["get spotify going", "open"],
+      ["fire up spotify", "open"], ["get rid of chrome", "quit"],
       ["close spotify", "quit"], ["quit chrome", "quit"], ["exit zoom", "quit"], ["shut slack", "quit"],
       ["kill the music app", "quit"],
       ["enable dark mode", "dark_mode"], ["dark mode on", "dark_mode"], ["turn off dark mode", "dark_mode"],
@@ -166,6 +178,7 @@
   },
   "file_search": {
     "effect": "read",
+    "params": {"": ["query!"]},
     "kinds": { "query": "query", "limit": "number" },
     "examples": [
       "find my passport scan", "where's the budget spreadsheet", "search for files named invoice",
@@ -182,6 +195,7 @@
   },
   "shortcuts": {
     "effect": "change",
+    "params": {"run": ["name!"]},
     "actions": { "list": "read" },
     "kinds": { "name": "free_text" },
     "examples": [
@@ -191,6 +205,7 @@
   },
   "reminders": {
     "effect": "change",
+    "params": {"create": ["title!", "due"], "complete": ["title!"], "delete": ["title!"], "reschedule": ["title!", "due", "shift_minutes"], "rename": ["title!", "new_title!"]},
     "actions": { "list": "read", "delete": "destructive" },
     "kinds": {
       "title": "free_text", "due": "datetime", "list": "enum", "new_title": "free_text",
@@ -218,6 +233,7 @@
   },
   "calendar": {
     "effect": "change",
+    "params": {"day": ["date!"], "create": ["title!", "start!", "calendar"], "move": ["title", "new_start", "shift_minutes"], "rename": ["title!", "new_title!"], "delete": ["title", "start"]},
     "actions": { "today": "read", "tomorrow": "read", "day": "read", "upcoming": "read", "delete": "destructive" },
     "kinds": {
       "title": "free_text", "start": "datetime", "date": "date", "calendar": "calendar_name", "days": "number",
@@ -242,6 +258,7 @@
       ["rename the 3pm to design review", "rename"], ["call the yoga event hot yoga instead", "rename"],
       ["cancel the haircut", "delete"], ["delete my 10am", "delete"], ["remove coffee with tom from my calendar", "delete"],
       ["clear the dinner on friday", "delete"],
+      ["scrap my dentist appointment", "delete"],
       { "text": "what about the day after", "action": "day", "prev_tool": "calendar" },
       { "text": "make it 7 instead", "action": "move", "prev_tool": "calendar" },
       { "text": "half an hour earlier", "action": "move", "prev_tool": "calendar" },
@@ -254,12 +271,14 @@
   },
   "notes": {
     "effect": "change",
+    "params": {"create": ["body!"], "search": ["query!"], "read": ["query!"], "append": ["query!", "body!"]},
     "actions": { "search": "read", "read": "read" },
     "kinds": { "title": "free_text", "body": "free_text", "query": "query" },
     "examples": [
       ["write down that the plumber comes tuesday", "create"], ["new note: gift ideas for dad", "create"],
       ["make a note of the parking spot, 4b", "create"], ["note this: book club picks sapiens", "create"],
       ["start a note called packing list", "create"],
+      ["jot down the wifi code", "create"], ["note to self: pick up batteries", "create"], ["take a note: call the vet", "create"],
       ["add socks to my packing list note", "append"], ["append milk to the grocery note", "append"],
       ["find my note about the plumber", "search"], ["search notes for recipes", "search"], ["do i have a note about passwords", "search"],
       ["read my packing list note", "read"], ["open the gift ideas note", "read"], ["what's in my grocery note", "read"]

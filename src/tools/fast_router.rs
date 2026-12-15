@@ -1518,7 +1518,9 @@ fn split_title_and_when(words: &[&str]) -> Option<(String, String)> {
 
 /// The date/time as the parser accepts it, also trying the day first for
 /// "8 pm tomorrow" / "noon on friday" ("tomorrow at 8 pm").
-fn normalize_when(when: &str) -> Option<String> {
+/// `when` as text the date parser accepts ("6:30 pm friday" -> "friday at
+/// 6:30 pm"), or `None` if it isn't a date or time.
+pub fn normalize_when(when: &str) -> Option<String> {
     if parse_datetime_input(when).is_ok() {
         return Some(when.to_owned());
     }

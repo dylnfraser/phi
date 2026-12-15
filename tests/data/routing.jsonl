@@ -6,63 +6,63 @@
 {"request": "100 usd in euros", "expect": ["calculator"], "source": "audit", "split": "train"}
 {"request": "convert 100 km/h to mph", "expect": ["calculator"], "source": "audit", "split": "train"}
 {"request": "how many cups in a liter", "expect": ["calculator"], "source": "audit", "split": "train"}
-{"request": "set a timer for 10 minutes", "expect": ["timer:set"], "source": "audit", "split": "train"}
-{"request": "timer 5 min", "expect": ["timer:set"], "source": "audit", "split": "test"}
-{"request": "start a 20 second timer", "expect": ["timer:set"], "source": "audit", "split": "train"}
+{"request": "set a timer for 10 minutes", "expect": ["timer:set"], "source": "audit", "split": "train", "args": {"seconds": 600}}
+{"request": "timer 5 min", "expect": ["timer:set"], "source": "audit", "split": "test", "args": {"seconds": 300}}
+{"request": "start a 20 second timer", "expect": ["timer:set"], "source": "audit", "split": "train", "args": {"seconds": 20}}
 {"request": "how much time is left on my timer", "expect": ["timer:list"], "source": "audit", "split": "train"}
 {"request": "cancel my timer", "expect": ["timer:cancel"], "source": "audit", "split": "train"}
 {"request": "set an alarm for 7am", "expect": ["reminders:create"], "source": "audit", "split": "train"}
-{"request": "set a timer for 10 min", "expect": ["timer:set"], "source": "audit", "split": "test"}
+{"request": "set a timer for 10 min", "expect": ["timer:set"], "source": "audit", "split": "test", "args": {"seconds": 600}}
 {"request": "wake me up in 20 minutes", "expect": ["timer:set|reminders:create"], "source": "audit", "split": "train"}
 {"request": "what's the weather", "expect": ["weather"], "source": "audit", "split": "train"}
-{"request": "is it raining", "expect": ["weather"], "source": "audit", "split": "train"}
-{"request": "weather in chicago", "expect": ["weather"], "source": "audit", "split": "train"}
+{"request": "is it raining", "expect": ["weather"], "source": "audit", "split": "train", "args": {"location": ""}}
+{"request": "weather in chicago", "expect": ["weather"], "source": "audit", "split": "train", "args": {"location": "chicago"}}
 {"request": "do i need a jacket today", "expect": ["weather"], "source": "audit", "split": "test"}
 {"request": "how hot is it outside", "expect": ["weather"], "source": "audit", "split": "train"}
 {"request": "what's the forecast for tomorrow", "expect": ["weather"], "source": "audit", "split": "train"}
 {"request": "is it gonna rain today", "expect": ["weather"], "source": "audit", "split": "train"}
-{"request": "weather in paris", "expect": ["weather"], "source": "audit", "split": "train"}
-{"request": "what is the weather in toronto", "expect": ["weather"], "source": "audit", "split": "test"}
+{"request": "weather in paris", "expect": ["weather"], "source": "audit", "split": "train", "args": {"location": "paris"}}
+{"request": "what is the weather in toronto", "expect": ["weather"], "source": "audit", "split": "test", "args": {"location": "toronto"}}
 {"request": "what's on my calendar today", "expect": ["calendar:today|calendar:day"], "source": "audit", "split": "train"}
 {"request": "what meetings do i have tomorrow", "expect": ["calendar:tomorrow|calendar:day"], "source": "audit", "split": "train"}
 {"request": "am i free friday", "expect": ["calendar:day|calendar:upcoming"], "source": "audit", "split": "train"}
 {"request": "anything this weekend", "expect": ["calendar:upcoming|calendar:day"], "source": "audit", "split": "train"}
 {"request": "what's my next meeting", "expect": ["calendar:upcoming|calendar:today"], "source": "audit", "split": "test"}
-{"request": "add lunch with sam to my calendar tomorrow at noon", "expect": ["calendar:create"], "source": "audit", "split": "train"}
-{"request": "schedule a dentist appointment friday at 2pm", "expect": ["calendar:create"], "source": "audit", "split": "train"}
+{"request": "add lunch with sam to my calendar tomorrow at noon", "expect": ["calendar:create"], "source": "audit", "split": "train", "args": {"title": "lunch with sam", "start": "tomorrow at noon"}}
+{"request": "schedule a dentist appointment friday at 2pm", "expect": ["calendar:create"], "source": "audit", "split": "train", "args": {"title": "dentist appointment|dentist", "start": "friday at 2pm"}}
 {"request": "cancel my 3pm meeting", "expect": ["calendar:delete"], "source": "audit", "split": "train"}
 {"request": "what do i have going on this week", "expect": ["calendar:upcoming"], "source": "audit", "split": "train"}
-{"request": "put dentist on my cal for friday at 2", "expect": ["calendar:create"], "source": "audit", "split": "test"}
+{"request": "put dentist on my cal for friday at 2", "expect": ["calendar:create"], "source": "audit", "split": "test", "args": {"title": "dentist", "start": "friday at 2"}}
 {"request": "am i free thursday afternoon", "expect": ["calendar:day|calendar:upcoming"], "source": "audit", "split": "train"}
-{"request": "cancel tomorrow's meeting with sam", "expect": ["calendar:delete"], "source": "audit", "split": "train"}
-{"request": "move my dentist appointment to 4", "expect": ["calendar:move"], "source": "audit", "split": "train"}
-{"request": "book lunch with ana next tuesday at noon", "expect": ["calendar:create"], "source": "audit", "split": "train"}
+{"request": "cancel tomorrow's meeting with sam", "expect": ["calendar:delete"], "source": "audit", "split": "train", "args": {"title": "meeting with sam"}}
+{"request": "move my dentist appointment to 4", "expect": ["calendar:move"], "source": "audit", "split": "train", "args": {"title": "dentist appointment|dentist", "new_start": "4"}}
+{"request": "book lunch with ana next tuesday at noon", "expect": ["calendar:create"], "source": "audit", "split": "train", "args": {"title": "lunch with ana", "start": "next tuesday at noon"}}
 {"request": "whats my schedule look like this week", "expect": ["calendar:upcoming|calendar:day"], "source": "audit", "split": "test"}
 {"request": "what reminders do i have", "expect": ["reminders:list"], "source": "audit", "split": "train"}
 {"request": "show my reminders", "expect": ["reminders:list"], "source": "audit", "split": "train"}
 {"request": "any reminders", "expect": ["reminders:list"], "source": "audit", "split": "train"}
-{"request": "remind me to call mom at 5pm", "expect": ["reminders:create"], "source": "audit", "split": "train"}
-{"request": "remind me tomorrow to buy milk", "expect": ["reminders:create"], "source": "audit", "split": "test"}
-{"request": "add eggs to my reminders", "expect": ["reminders:create"], "source": "audit", "split": "train"}
+{"request": "remind me to call mom at 5pm", "expect": ["reminders:create"], "source": "audit", "split": "train", "args": {"title": "call mom", "due": "5pm"}}
+{"request": "remind me tomorrow to buy milk", "expect": ["reminders:create"], "source": "audit", "split": "test", "args": {"title": "buy milk", "due": "tomorrow"}}
+{"request": "add eggs to my reminders", "expect": ["reminders:create"], "source": "audit", "split": "train", "args": {"title": "eggs"}}
 {"request": "what's on my to do list", "expect": ["reminders:list"], "source": "audit", "split": "train"}
-{"request": "mark buy milk as done", "expect": ["reminders:complete"], "source": "audit", "split": "train"}
-{"request": "delete the reminder about milk", "expect": ["reminders:delete"], "source": "audit", "split": "train"}
-{"request": "remind me tmrw morning to take out the trash", "expect": ["reminders:create"], "source": "audit", "split": "test"}
-{"request": "mark call mom as done", "expect": ["reminders:complete"], "source": "audit", "split": "train"}
-{"request": "dont let me forget to water the plants tonight", "expect": ["reminders:create"], "source": "audit", "split": "train"}
-{"request": "push the trash reminder to friday", "expect": ["reminders:reschedule"], "source": "audit", "split": "train"}
-{"request": "remind me to buy milk tomorrow at 9am", "expect": ["reminders:create"], "source": "audit", "split": "train"}
+{"request": "mark buy milk as done", "expect": ["reminders:complete"], "source": "audit", "split": "train", "args": {"title": "buy milk"}}
+{"request": "delete the reminder about milk", "expect": ["reminders:delete"], "source": "audit", "split": "train", "args": {"title": "milk"}}
+{"request": "remind me tmrw morning to take out the trash", "expect": ["reminders:create"], "source": "audit", "split": "test", "args": {"title": "take out the trash", "due": "tomorrow morning"}}
+{"request": "mark call mom as done", "expect": ["reminders:complete"], "source": "audit", "split": "train", "args": {"title": "call mom"}}
+{"request": "dont let me forget to water the plants tonight", "expect": ["reminders:create"], "source": "audit", "split": "train", "args": {"title": "water the plants", "due": "tonight"}}
+{"request": "push the trash reminder to friday", "expect": ["reminders:reschedule"], "source": "audit", "split": "train", "args": {"title": "trash", "due": "friday"}}
+{"request": "remind me to buy milk tomorrow at 9am", "expect": ["reminders:create"], "source": "audit", "split": "train", "args": {"title": "buy milk", "due": "tomorrow at 9am"}}
 {"request": "make a note that the wifi password is hunter2", "expect": ["notes:create|memory:save"], "source": "audit", "split": "test"}
-{"request": "take a note: buy a new charger", "expect": ["notes:create"], "source": "audit", "split": "train"}
-{"request": "jot down call the plumber", "expect": ["notes:create"], "source": "audit", "split": "train"}
-{"request": "take a note: buy batteries", "expect": ["notes:create"], "source": "audit", "split": "train"}
+{"request": "take a note: buy a new charger", "expect": ["notes:create"], "source": "audit", "split": "train", "args": {"body|title": "buy a new charger"}}
+{"request": "jot down call the plumber", "expect": ["notes:create"], "source": "audit", "split": "train", "args": {"body|title": "call the plumber"}}
+{"request": "take a note: buy batteries", "expect": ["notes:create"], "source": "audit", "split": "train", "args": {"body|title": "buy batteries"}}
 {"request": "what did i write in my notes about wifi", "expect": ["notes:search|notes:read"], "source": "audit", "split": "train"}
 {"request": "remember that my favorite color is green", "expect": ["memory:save"], "source": "audit", "split": "test"}
 {"request": "what do you know about me", "expect": ["memory:list"], "source": "audit", "split": "train"}
 {"request": "forget my favorite color", "expect": ["memory:delete"], "source": "audit", "split": "train"}
 {"request": "remember that my sisters birthday is june 3", "expect": ["memory:save"], "source": "audit", "split": "train"}
 {"request": "forget my sisters birthday", "expect": ["memory:delete"], "source": "audit", "split": "train"}
-{"request": "play some music", "expect": ["media_control:play"], "source": "audit", "split": "test"}
+{"request": "play some music", "expect": ["media_control:play"], "source": "audit", "split": "test", "args": {"query": "|music"}}
 {"request": "pause", "expect": ["media_control:pause"], "source": "audit", "split": "train"}
 {"request": "skip this song", "expect": ["media_control:next"], "source": "audit", "split": "train"}
 {"request": "go back a song", "expect": ["media_control:previous"], "source": "audit", "split": "train"}
@@ -71,51 +71,51 @@
 {"request": "resume the music", "expect": ["media_control:play"], "source": "audit", "split": "train"}
 {"request": "skip", "expect": ["media_control:next"], "source": "audit", "split": "train"}
 {"request": "whats this song", "expect": ["media_control:current"], "source": "audit", "split": "train"}
-{"request": "play some jazz", "expect": ["media_control:play"], "source": "audit", "split": "train"}
-{"request": "put on my chill playlist", "expect": ["media_control:play"], "source": "audit", "split": "test"}
+{"request": "play some jazz", "expect": ["media_control:play"], "source": "audit", "split": "train", "args": {"query": "jazz"}}
+{"request": "put on my chill playlist", "expect": ["media_control:play"], "source": "audit", "split": "test", "args": {"query": "chill playlist|my chill playlist"}}
 {"request": "can you put some tunes on", "expect": ["media_control:play"], "source": "audit", "split": "train"}
-{"request": "i want to listen to taylor swift", "expect": ["media_control:play"], "source": "audit", "split": "train"}
+{"request": "i want to listen to taylor swift", "expect": ["media_control:play"], "source": "audit", "split": "train", "args": {"query": "taylor swift"}}
 {"request": "skip to the next song", "expect": ["media_control:next"], "source": "audit", "split": "train"}
 {"request": "turn it up", "expect": ["volume:up"], "source": "audit", "split": "train"}
-{"request": "set volume to 30", "expect": ["volume:set"], "source": "audit", "split": "test"}
+{"request": "set volume to 30", "expect": ["volume:set"], "source": "audit", "split": "test", "args": {"level": 30}}
 {"request": "mute", "expect": ["volume:mute"], "source": "audit", "split": "train"}
 {"request": "what's the volume", "expect": ["volume:get"], "source": "audit", "split": "train"}
 {"request": "turn the volume down a little", "expect": ["volume:down"], "source": "audit", "split": "train"}
-{"request": "volume to 30", "expect": ["volume:set"], "source": "audit", "split": "train"}
+{"request": "volume to 30", "expect": ["volume:set"], "source": "audit", "split": "train", "args": {"level": 30}}
 {"request": "louder", "expect": ["volume:up"], "source": "audit", "split": "test"}
 {"request": "turn it down a bit", "expect": ["volume:down"], "source": "audit", "split": "train"}
 {"request": "its too quiet", "expect": ["volume:up"], "source": "audit", "split": "train"}
 {"request": "can you make it quieter", "expect": ["volume:down"], "source": "audit", "split": "train"}
-{"request": "set volume to 50 percent", "expect": ["volume:set"], "source": "audit", "split": "train"}
+{"request": "set volume to 50 percent", "expect": ["volume:set"], "source": "audit", "split": "train", "args": {"level": 50}}
 {"request": "mute the audio", "expect": ["volume:mute"], "source": "audit", "split": "test"}
 {"request": "lock my screen", "expect": ["system_state:lock_screen"], "source": "audit", "split": "train"}
 {"request": "put the display to sleep", "expect": ["system_state:sleep_display"], "source": "audit", "split": "train"}
 {"request": "turn on dark mode", "expect": ["app_control:dark_mode"], "source": "audit", "split": "train"}
-{"request": "open spotify", "expect": ["app_control:open"], "source": "audit", "split": "train"}
-{"request": "quit slack", "expect": ["app_control:quit"], "source": "audit", "split": "test"}
-{"request": "launch safari", "expect": ["app_control:open"], "source": "audit", "split": "train"}
-{"request": "close chrome", "expect": ["app_control:quit"], "source": "audit", "split": "train"}
-{"request": "open safari", "expect": ["app_control:open"], "source": "audit", "split": "train"}
-{"request": "find my lease pdf", "expect": ["file_search"], "source": "audit", "split": "train"}
-{"request": "where is my resume", "expect": ["file_search"], "source": "audit", "split": "test"}
-{"request": "search my files for taxes", "expect": ["file_search"], "source": "audit", "split": "train"}
-{"request": "find my tax pdf", "expect": ["file_search"], "source": "audit", "split": "train"}
+{"request": "open spotify", "expect": ["app_control:open"], "source": "audit", "split": "train", "args": {"app": "spotify"}}
+{"request": "quit slack", "expect": ["app_control:quit"], "source": "audit", "split": "test", "args": {"app": "slack"}}
+{"request": "launch safari", "expect": ["app_control:open"], "source": "audit", "split": "train", "args": {"app": "safari"}}
+{"request": "close chrome", "expect": ["app_control:quit"], "source": "audit", "split": "train", "args": {"app": "chrome"}}
+{"request": "open safari", "expect": ["app_control:open"], "source": "audit", "split": "train", "args": {"app": "safari"}}
+{"request": "find my lease pdf", "expect": ["file_search"], "source": "audit", "split": "train", "args": {"query": "lease pdf|lease"}}
+{"request": "where is my resume", "expect": ["file_search"], "source": "audit", "split": "test", "args": {"query": "resume"}}
+{"request": "search my files for taxes", "expect": ["file_search"], "source": "audit", "split": "train", "args": {"query": "taxes"}}
+{"request": "find my tax pdf", "expect": ["file_search"], "source": "audit", "split": "train", "args": {"query": "tax pdf|tax"}}
 {"request": "what's on my screen", "expect": ["screen_ocr"], "source": "audit", "split": "train"}
 {"request": "read the error on my screen", "expect": ["screen_ocr"], "source": "audit", "split": "train"}
-{"request": "search the web for rust 2026 release notes", "expect": ["web_search"], "source": "audit", "split": "test"}
-{"request": "google best pizza near me", "expect": ["web_search"], "source": "audit", "split": "train"}
+{"request": "search the web for rust 2026 release notes", "expect": ["web_search"], "source": "audit", "split": "test", "args": {"query": "rust 2026 release notes"}}
+{"request": "google best pizza near me", "expect": ["web_search"], "source": "audit", "split": "train", "args": {"query": "best pizza near me"}}
 {"request": "what's in the news", "expect": ["web_search"], "source": "audit", "split": "train"}
-{"request": "look up ada lovelace on wikipedia", "expect": ["wikipedia"], "source": "audit", "split": "train"}
+{"request": "look up ada lovelace on wikipedia", "expect": ["wikipedia"], "source": "audit", "split": "train", "args": {"topic": "ada lovelace"}}
 {"request": "who was ada lovelace", "expect": ["wikipedia|web_search"], "source": "audit", "split": "train"}
 {"request": "who won the world series", "expect": ["web_search"], "source": "audit", "split": "test"}
 {"request": "who is the ceo of nvidia", "expect": ["web_search|wikipedia"], "source": "audit", "split": "train"}
-{"request": "search for cheap flights to boston", "expect": ["web_search"], "source": "audit", "split": "train"}
+{"request": "search for cheap flights to boston", "expect": ["web_search"], "source": "audit", "split": "train", "args": {"query": "cheap flights to boston"}}
 {"request": "whats the latest news", "expect": ["web_search"], "source": "audit", "split": "train"}
 {"request": "look up the population of japan", "expect": ["web_search|wikipedia"], "source": "audit", "split": "train"}
-{"request": "look up rust programming language on wikipedia", "expect": ["wikipedia"], "source": "audit", "split": "test"}
+{"request": "look up rust programming language on wikipedia", "expect": ["wikipedia"], "source": "audit", "split": "test", "args": {"topic": "rust programming language"}}
 {"request": "git status", "expect": ["git_status"], "source": "audit", "split": "train"}
 {"request": "what branch am i on", "expect": ["git_status"], "source": "audit", "split": "train"}
-{"request": "run shortcut morning routine", "expect": ["shortcuts:run"], "source": "audit", "split": "train"}
+{"request": "run shortcut morning routine", "expect": ["shortcuts:run"], "source": "audit", "split": "train", "args": {"name": "morning routine"}}
 {"request": "hi", "expect": [], "source": "audit", "split": "train"}
 {"request": "thanks", "expect": [], "source": "audit", "split": "test"}
 {"request": "how are you", "expect": [], "source": "audit", "split": "train"}
@@ -133,9 +133,9 @@
 {"request": "hello", "expect": [], "source": "audit", "split": "train"}
 {"request": "tell me a short joke", "expect": [], "source": "audit", "split": "train"}
 {"request": "im bored", "expect": [], "source": "audit", "split": "test"}
-{"request": "remnd me to stretch at 5", "expect": ["reminders:create"], "source": "audit", "split": "train"}
-{"request": "set a timr for 3 min", "expect": ["timer:set"], "source": "audit", "split": "train"}
-{"request": "opne safari", "expect": ["app_control:open"], "source": "audit", "split": "train"}
+{"request": "remnd me to stretch at 5", "expect": ["reminders:create"], "source": "audit", "split": "train", "args": {"title": "stretch", "due": "5"}}
+{"request": "set a timr for 3 min", "expect": ["timer:set"], "source": "audit", "split": "train", "args": {"seconds": 180}}
+{"request": "opne safari", "expect": ["app_control:open"], "source": "audit", "split": "train", "args": {"app": "safari"}}
 {"request": "whats the wether", "expect": ["weather"], "source": "audit", "split": "train"}
 {"request": "turn the volumn down", "expect": ["volume:down"], "source": "audit", "split": "test"}
 {"request": "add dentist friday at 2 and remind me thursday to confirm", "expect": ["calendar:create", "reminders:create"], "source": "audit", "split": "train"}
@@ -150,39 +150,39 @@
 {"request": "next one", "expect": ["media_control:next"], "source": "new", "split": "test"}
 {"request": "i don't like this song", "expect": ["media_control:next"], "source": "new", "split": "train"}
 {"request": "who sings this", "expect": ["media_control:current"], "source": "new", "split": "train"}
-{"request": "play not strong enough by boygenius", "expect": ["media_control:play"], "source": "new", "split": "train"}
-{"request": "throw on some lofi", "expect": ["media_control:play"], "source": "new", "split": "train"}
+{"request": "play not strong enough by boygenius", "expect": ["media_control:play"], "source": "new", "split": "train", "args": {"query": "not strong enough by boygenius"}}
+{"request": "throw on some lofi", "expect": ["media_control:play"], "source": "new", "split": "train", "args": {"query": "lofi"}}
 {"request": "i need to be up at 6 tomorrow", "expect": ["reminders:create|timer:set"], "source": "new", "split": "test"}
 {"request": "ping me in an hour to check the oven", "expect": ["reminders:create|timer:set"], "source": "new", "split": "train"}
-{"request": "give me 15 minutes", "expect": ["timer:set"], "source": "new", "split": "train"}
+{"request": "give me 15 minutes", "expect": ["timer:set"], "source": "new", "split": "train", "args": {"seconds": 900}}
 {"request": "how long until my timer goes off", "expect": ["timer:list"], "source": "new", "split": "train"}
 {"request": "am i busy tonight", "expect": ["calendar:today|calendar:day"], "source": "new", "split": "train"}
 {"request": "when's my next thing", "expect": ["calendar:upcoming"], "source": "new", "split": "test"}
 {"request": "block off friday afternoon for focus time", "expect": ["calendar:create"], "source": "new", "split": "train"}
-{"request": "push my 3pm back an hour", "expect": ["calendar:move"], "source": "new", "split": "train"}
-{"request": "rename the standup to team sync", "expect": ["calendar:rename"], "source": "new", "split": "train"}
-{"request": "scrap the gym session tomorrow", "expect": ["calendar:delete"], "source": "new", "split": "train"}
+{"request": "push my 3pm back an hour", "expect": ["calendar:move"], "source": "new", "split": "train", "args": {"shift_minutes": 60}}
+{"request": "rename the standup to team sync", "expect": ["calendar:rename"], "source": "new", "split": "train", "args": {"title": "standup", "new_title": "team sync"}}
+{"request": "scrap the gym session tomorrow", "expect": ["calendar:delete"], "source": "new", "split": "train", "args": {"title": "gym session|gym"}}
 {"request": "got it, the milk is bought", "expect": ["reminders:complete"], "source": "new", "split": "test"}
 {"request": "what's left on my list", "expect": ["reminders:list"], "source": "new", "split": "train"}
 {"request": "should i bring an umbrella", "expect": ["weather"], "source": "new", "split": "train"}
-{"request": "how cold will it be tonight", "expect": ["weather"], "source": "new", "split": "train"}
-{"request": "what's it like in tokyo right now", "expect": ["weather"], "source": "new", "split": "train"}
+{"request": "how cold will it be tonight", "expect": ["weather"], "source": "new", "split": "train", "args": {"location": ""}}
+{"request": "what's it like in tokyo right now", "expect": ["weather"], "source": "new", "split": "train", "args": {"location": "tokyo"}}
 {"request": "half of 37", "expect": ["calculator"], "source": "new", "split": "test"}
 {"request": "what's 20% tip on 68 dollars", "expect": ["calculator"], "source": "new", "split": "train"}
 {"request": "how many grams in 3 ounces", "expect": ["calculator"], "source": "new", "split": "train"}
-{"request": "fire up vs code", "expect": ["app_control:open"], "source": "new", "split": "train"}
-{"request": "get rid of zoom", "expect": ["app_control:quit"], "source": "new", "split": "train"}
+{"request": "fire up vs code", "expect": ["app_control:open"], "source": "new", "split": "train", "args": {"app": "vs code"}}
+{"request": "get rid of zoom", "expect": ["app_control:quit"], "source": "new", "split": "train", "args": {"app": "zoom"}}
 {"request": "switch to light mode", "expect": ["app_control:dark_mode"], "source": "new", "split": "test"}
-{"request": "where did i save the wedding photos", "expect": ["file_search"], "source": "new", "split": "train"}
+{"request": "where did i save the wedding photos", "expect": ["file_search"], "source": "new", "split": "train", "args": {"query": "wedding photos"}}
 {"request": "i'm stepping away, lock it", "expect": ["system_state:lock_screen"], "source": "new", "split": "train"}
 {"request": "what's this error say", "expect": ["screen_ocr"], "source": "new", "split": "train"}
 {"request": "tell me about the eiffel tower", "expect": ["wikipedia|web_search"], "source": "new", "split": "train"}
 {"request": "what's the score of the knicks game", "expect": ["web_search"], "source": "new", "split": "test"}
 {"request": "my wifi password is hunter2, keep that", "expect": ["memory:save"], "source": "new", "split": "train"}
 {"request": "what's my wifi password", "expect": ["memory:list"], "source": "new", "split": "train"}
-{"request": "note to self: call the landlord", "expect": ["notes:create"], "source": "new", "split": "train"}
-{"request": "any notes about the trip", "expect": ["notes:search"], "source": "new", "split": "train"}
-{"request": "run my morning shortcut", "expect": ["shortcuts:run"], "source": "new", "split": "test"}
+{"request": "note to self: call the landlord", "expect": ["notes:create"], "source": "new", "split": "train", "args": {"body|title": "call the landlord"}}
+{"request": "any notes about the trip", "expect": ["notes:search"], "source": "new", "split": "train", "args": {"query": "trip|the trip"}}
+{"request": "run my morning shortcut", "expect": ["shortcuts:run"], "source": "new", "split": "test", "args": {"name": "morning"}}
 {"request": "what shortcuts do i have", "expect": ["shortcuts:list"], "source": "new", "split": "train"}
 {"request": "what's changed in this repo", "expect": ["git_status"], "source": "new", "split": "train"}
 {"request": "i hate mondays", "expect": [], "source": "new", "split": "train"}
@@ -218,19 +218,19 @@
 {"request": "thanks!", "expect": [], "source": "follow-up", "prev_tool": "calendar", "split": "train"}
 {"request": "cool", "expect": [], "source": "follow-up", "prev_tool": "weather", "split": "train"}
 {"request": "ok that's all", "expect": [], "source": "follow-up", "prev_tool": "volume", "split": "test"}
-{"request": "add a calendar event for piano tmr at 6 pm to my work calendar", "expect": ["calendar:create"], "source": "log", "split": "test"}
+{"request": "add a calendar event for piano tmr at 6 pm to my work calendar", "expect": ["calendar:create"], "source": "log", "split": "test", "args": {"title": "piano", "start": "tomorrow at 6 pm", "calendar": "work"}}
 {"request": "change it to 7:30to8", "expect": ["calendar:move"], "source": "log", "prev_tool": "calendar", "split": "test"}
 {"request": "change to 7-10", "expect": ["calendar:move"], "source": "log", "prev_tool": "calendar", "split": "test"}
 {"request": "7-10 pm", "expect": ["calendar:move"], "source": "log", "prev_tool": "calendar", "split": "test"}
 {"request": "change it to 7 to 10 pm i mean", "expect": ["calendar:move"], "source": "log", "prev_tool": "calendar", "split": "test"}
-{"request": "remove the piano event", "expect": ["calendar:delete"], "source": "log", "split": "test"}
+{"request": "remove the piano event", "expect": ["calendar:delete"], "source": "log", "split": "test", "args": {"title": "piano"}}
 {"request": "whats on my calendar", "expect": ["calendar:today|calendar:upcoming|calendar:day"], "source": "log", "split": "test"}
-{"request": "add piano practice at 6:30 pm to work", "expect": ["calendar:create"], "source": "log", "split": "test"}
+{"request": "add piano practice at 6:30 pm to work", "expect": ["calendar:create"], "source": "log", "split": "test", "args": {"title": "piano practice", "start": "6:30 pm", "calendar": "work"}}
 {"request": "move the piano practice from tomorrow to today", "expect": ["calendar:move"], "source": "log", "split": "test"}
 {"request": "whats on my calendar this week", "expect": ["calendar:upcoming"], "source": "log", "split": "test"}
 {"request": "can you check my calendar", "expect": ["calendar:upcoming|calendar:today|calendar:day"], "source": "log", "split": "test"}
 {"request": "what do i have tmr", "expect": ["calendar:tomorrow|calendar:day"], "source": "log", "split": "test"}
-{"request": "what's the weather like", "expect": ["weather"], "source": "log", "split": "test"}
+{"request": "what's the weather like", "expect": ["weather"], "source": "log", "split": "test", "args": {"location": ""}}
 {"request": "am i slammed later", "expect": ["calendar:today|calendar:upcoming|calendar:day"], "source": "log", "split": "test"}
 {"request": "whats on the schedule tmr", "expect": ["calendar:tomorrow|calendar:day"], "source": "log", "split": "test"}
 {"request": "what do i have ty", "expect": ["calendar:today|calendar:day"], "source": "log", "split": "test"}
@@ -238,7 +238,7 @@
 {"request": "what do i have tdy", "expect": ["calendar:today|calendar:day"], "source": "log", "split": "test"}
 {"request": "search up news in ohio", "expect": ["web_search"], "source": "log", "split": "test"}
 {"request": "give me a summary of the headlines", "expect": ["web_search"], "source": "log", "split": "test"}
-{"request": "add piano at 6 to my work calendar tmr", "expect": ["calendar:create"], "source": "log", "split": "test"}
+{"request": "add piano at 6 to my work calendar tmr", "expect": ["calendar:create"], "source": "log", "split": "test", "args": {"title": "piano", "start": "tomorrow at 6", "calendar": "work"}}
 {"request": "whats 234+2345m", "expect": ["calculator"], "source": "log", "split": "test"}
 {"request": "how much is one potato plus 10 potatoes", "expect": ["calculator"], "source": "log", "split": "test"}
 {"request": "check memory", "expect": ["memory:list"], "source": "log", "split": "test"}

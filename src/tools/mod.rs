@@ -7,6 +7,7 @@ pub mod manifest;
 pub mod needle;
 pub mod productivity;
 pub mod semantic;
+pub mod slots;
 pub mod system;
 pub mod tool;
 pub mod web;
