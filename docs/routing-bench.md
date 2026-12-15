@@ -9,29 +9,41 @@ cargo test --test routing_bench                                   # dataset and 
 cargo test --release --test routing_bench -- --ignored --nocapture # the report (needs weights/potion-base-8M)
 ```
 
-## Results (held-out split, December 15, 2026)
+## Results (held-out split, December 15, 2026, 21 tools)
 
-Keyword ranking is `rank_tools_lexical`, which Fern used before; semantic is the [tool index](../src/tools/semantic.rs) with `potion-base-8M`.
+Keyword ranking is `rank_tools_lexical`, which Fern used before; semantic is the [tool index](../src/tools/semantic.rs) with `potion-base-8M`, spelling fixes included.
 
-| Decision | Before | Now |
+| Decision | Keywords (before) | Now |
 |---|---|---|
-| Right tool ranked first | 73.8% (keywords) | 83.1% |
+| Right tool ranked first | 73.8% | 84.6% |
 | Right tool in the top 3 | 81.5% | 98.5% |
-| Right tool among those offered to the LLM (score cutoff, 2.2 tools on average) | 81.5% (top 3) | 95.4% |
-| Needs a tool or not | 85.7% (keywords) | 96.1% (see below) |
-| Small talk sent to the tool picker | 3 of 12 | 2 of 12 |
-| Reads or changes something | 66.2% (`asks_to_change`) | 92.3% (classifier) |
-| Action, when the tool is right | n/a | 83.7% (closest example's action) |
-| Arguments, with the right tool and action | 16 of 19 (instant router; unhandled rows count as wrong) | 19 of 19 ([`slots::fill`](../src/tools/slots.rs)) |
-| Time per request | ~110 µs | ~105 µs for all of the above |
+| Needs a tool or not | 84.4% | 94.8% |
+| Small talk sent to the tool picker | 4 of 12 | 3 of 12 |
+| Reads or changes something | 66.2% (`asks_to_change`) | 93.8% (classifier) |
+| Action, when the tool is right | n/a | 81.8% (closest example's action) |
+| Arguments, with the right tool and action | 16 of 19 (instant router) | 19 of 19 ([`slots::fill`](../src/tools/slots.rs)) |
+| Run without the LLM (`direct` tools only) | n/a | 7 of 77, all 7 right |
+| Time per request | ~115 µs | ~135 µs for all of the above |
 
-"Needs a tool" is what `Needle::has_relevant_tools` decides: the request is closer to a tool's examples than to small talk (`src/tools/intents.json`), or it shares words with a tool and isn't clearly small talk ("ugh, long day" shares "day" with the calendar).
+"Needs a tool" is what `Needle::has_relevant_tools` decides: the request is closer to a tool's examples than to small talk (`src/tools/intents.json`), or it shares words with a tool and isn't clearly small talk. The three small-talk messages it sends to the tool picker are "im bored", "any tips for a free afternoon", and "what did i say 4 messages ago" (which looks like the research tool's "what do experts say about ...").
 
-Building the index (embedding 322 tool examples and about 110 small-talk examples, training the read/change classifier) takes about 150 ms in a release build. Fern does it on a background thread at startup.
+Building the index (embedding the tool examples and about 110 small-talk examples, training the read/change classifier) takes about 150 ms in a release build. Fern does it on a background thread at startup.
 
-The training split is no longer a fair measure: some tool examples were written to cover phrasings from it ("throw on some …", "get rid of …"). Use the held-out numbers.
+The training split is no longer a fair measure: some tool examples were written to cover phrasings from it. Use the held-out numbers.
 
-End to end, against the LLM server: the phrasing audit passes 69 of 69. The conversation eval varies from run to run because the LLM does. Over repeated runs it averaged about 1.9 failed turns per run with keyword ranking and 1.25 with semantic ranking and the offer cutoff. Small talk right after a calendar answer used to read the calendar about 2.7 times per run of the "small talk after the calendar" session; after making the schedule check choose between the calendar and `no_tool`, and skipping it for clear small talk, about 0.9 (mostly "any tips for a free afternoon", which may fairly go either way). Two turns fail regardless of these changes: "push the plants reminder to the evening" (every run) and, around midnight, the "two events with the same name" session.
+### Memory (`tests/memory_bench.rs`)
+
+16 memories, 30 questions worded differently from them; the threshold is picked on the even questions and reported on the odd ones.
+
+| | Right memory first | Unrelated messages that pulled a memory in |
+|---|---|---|
+| Keywords (before) | 10 of 12 | 1 of 3 |
+| By meaning | 12 of 12 | 0 of 3 |
+
+### End to end, against the LLM server
+
+- Phrasing audit: 74 of 74 (69 before tonight's news, research, and page rows).
+- Conversation eval (112 turns in 17 sessions, including memory, outside-text injection, dependent reminders, and list references): 112 of 112 in one full run, 111 in the next ("i'm so tired this morning" read the calendar). The LLM varies from run to run; the gym-renaming turns ("actually make the gym one 8") still fail now and then.
 
 ## Small models as the tool picker
 
