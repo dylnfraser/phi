@@ -4506,3 +4506,20 @@ fn reasoning_before_a_tool_call_is_cut_off() {
         ToolStream::Reasoning
     );
 }
+
+#[test]
+fn command_typos_and_a_leading_ad_are_fixed() {
+    use fern::tools::fast_router::{correct_typo, expand_shorthand};
+    assert_eq!(correct_typo("cancle"), Some("cancel"));
+    assert_eq!(correct_typo("volumn"), Some("volume"));
+    assert_eq!(correct_typo("wether"), Some("weather"));
+    assert_eq!(
+        expand_shorthand("ad yoga to my calender on wendesday"),
+        "add yoga to my calendar on wednesday"
+    );
+    // Only at the start: "an ad for shoes" keeps its ad.
+    assert_eq!(
+        expand_shorthand("show me an ad for shoes"),
+        "show me an ad for shoes"
+    );
+}

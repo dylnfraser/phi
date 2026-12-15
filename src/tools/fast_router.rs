@@ -2452,7 +2452,14 @@ pub fn asks_for_now(query: &str) -> bool {
 /// [`schedule_lookup`] spells those out too ("any mtgs tmr"). Typos are only
 /// fixed for days, months, and scheduling words (see [`correct_typo`]).
 pub fn expand_shorthand(text: &str) -> String {
-    expand_words(text, false)
+    // "ad yoga to my calendar": a request can't start with the noun "ad".
+    let text = match text.trim_start().split_once(' ') {
+        Some((first, rest)) if first.eq_ignore_ascii_case("ad") && !rest.trim().is_empty() => {
+            format!("add {rest}")
+        }
+        _ => text.to_owned(),
+    };
+    expand_words(&text, false)
 }
 
 fn expand_words(text: &str, nouns: bool) -> String {
@@ -2576,6 +2583,11 @@ const TYPO_VOCAB: &[&str] = &[
     "appointment",
     "appointments",
     "upcoming",
+    "cancel",
+    "delete",
+    "reschedule",
+    "volume",
+    "weather",
 ];
 
 /// Real words within a typo of [`TYPO_VOCAB`] that must stay as they are.
