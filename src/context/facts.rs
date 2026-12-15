@@ -173,7 +173,24 @@ fn clean(text: &str) -> String {
 
 /// A value as said: a few words, nothing that hedges or negates.
 fn plain_value(value: &str) -> Option<String> {
-    let value = value.trim().trim_matches(['"', '\'', ',']).trim();
+    // Up to the end of the clause: "denver, what's the weather" -> "denver".
+    let mut value = value
+        .split([',', '.', ';', '!', '?'])
+        .next()
+        .unwrap_or(value);
+    for joiner in [" and ", " but ", " so ", " because ", " which ", " who "] {
+        value = value.split(joiner).next().unwrap_or(value);
+    }
+    let value = value.trim().trim_matches(['"', '\'']).trim();
+    // A passing state, not a lasting fact: "running late", "sick", "here".
+    const PASSING: &[&str] = &[
+        "late", "sick", "busy", "out", "away", "here", "on", "off", "down", "up", "dead", "broken",
+        "tired", "fine", "ok", "okay", "great", "annoying", "back", "gone", "home", "ready",
+    ];
+    let first = value.split_whitespace().next().unwrap_or("");
+    if first.ends_with("ing") || PASSING.contains(&first) {
+        return None;
+    }
     let words: Vec<&str> = value.split_whitespace().collect();
     if words.is_empty() || words.len() > 6 {
         return None;
@@ -223,6 +240,26 @@ pub fn stated_fact(text: &str) -> Option<Fact> {
         ("my name is ", "name"),
     ] {
         if let Some(rest) = t.strip_prefix(lead) {
+            // "call me back later" isn't a name.
+            if key == "name"
+                && rest.split_whitespace().any(|w| {
+                    matches!(
+                        w,
+                        "back"
+                            | "later"
+                            | "tomorrow"
+                            | "tonight"
+                            | "when"
+                            | "after"
+                            | "soon"
+                            | "again"
+                            | "in"
+                            | "at"
+                    )
+                })
+            {
+                return None;
+            }
             // "i live in denver now", "i work at acme as a designer".
             let rest = rest
                 .trim_end_matches(" now")
@@ -445,6 +482,10 @@ mod tests {
         assert_eq!(kv("i work at acme as a designer"), pair("work", "acme"));
         assert_eq!(kv("i'm vegetarian"), pair("diet", "vegetarian"));
         assert_eq!(kv("my birthday is may 3"), pair("birthday", "may 3"));
+        assert_eq!(
+            kv("i live in denver, what's the weather"),
+            pair("home city", "denver")
+        );
     }
 
     #[test]
@@ -463,6 +504,8 @@ mod tests {
             "i live in a constant state of panic and dread about everything right now honestly",
             "set my volume to 30",
             "my favorite thing is probably pizza",
+            "call me back later",
+            "my doctor is running late",
         ] {
             assert_eq!(kv(text), None, "{text}");
         }

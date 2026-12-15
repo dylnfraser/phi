@@ -4883,12 +4883,22 @@ async fn facts_said_in_passing_are_offered_to_memory() {
     .with_memory_autosave(Autosave::Quiet);
     quiet.register_tool(MemoryTool::new(store.clone()));
     store.set("home city", "denver").unwrap();
+    // Replacing what's saved is asked about, even when quiet.
     let reply = quiet.prompt("i just moved to austin").await.unwrap();
     assert!(
-        reply.ends_with("(updated your home city from denver to austin)"),
+        reply.ends_with("want me to update your home city to austin?"),
         "{reply}"
     );
+    assert_eq!(store.get("home city").as_deref(), Some("denver"));
+    let reply = quiet.prompt("yes").await.unwrap();
+    assert_eq!(reply, "updated your home city from denver to austin");
     assert_eq!(store.get("home city").as_deref(), Some("austin"));
+    // Something new is saved right away.
+    let reply = quiet.prompt("my favorite color is green").await.unwrap();
+    assert!(
+        reply.ends_with("(got it, your favorite color is green)"),
+        "{reply}"
+    );
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("declined.json"));
 }

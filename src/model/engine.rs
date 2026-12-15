@@ -2147,7 +2147,7 @@ impl Model {
         self.begin_turn();
         let mut answer = self.prompt_turn(req).await?;
         self.learn_from_turn(req);
-        if let Some(note) = self.notice_fact(req).await? {
+        if let Some(note) = self.notice_fact(req, &answer).await? {
             self.append_to_reply(&note);
             answer.push_str(&note);
         }
@@ -2170,7 +2170,7 @@ impl Model {
         self.begin_turn();
         let mut answer = self.prompt_stream_turn(req, &mut on_token).await?;
         self.learn_from_turn(req);
-        if let Some(note) = self.notice_fact(req).await? {
+        if let Some(note) = self.notice_fact(req, &answer).await? {
             on_token(&note);
             self.append_to_reply(&note);
             answer.push_str(&note);
@@ -2255,7 +2255,11 @@ impl Model {
 
     /// After a turn: a fact `req` states in passing, offered to memory
     /// ("want me to remember ...?") or saved, per [`Model::with_memory_autosave`].
-    async fn notice_fact(&mut self, req: &str) -> Result<Option<String>, FernError> {
+    async fn notice_fact(&mut self, req: &str, reply: &str) -> Result<Option<String>, FernError> {
+        // The reply asked something: a "yes" next is for that, not memory.
+        if reply.trim_end().ends_with('?') {
+            return Ok(None);
+        }
         use crate::context::facts::Autosave;
         let used_memory = self
             .stats
@@ -2288,10 +2292,17 @@ impl Model {
                     self.pending_fact = Some((fact, req.to_owned()));
                     Some(note)
                 }
-                Autosave::Quiet => self
+                // Replacing what's saved is asked about, even when quiet.
+                Autosave::Quiet if store.get(&fact.key).is_none() => self
                     .save_fact(&fact, req)
                     .await?
                     .map(|said| format!("\n\n({said})")),
+                Autosave::Quiet => {
+                    let note =
+                        format!("\n\nwant me to update your {} to {}?", fact.key, fact.value);
+                    self.pending_fact = Some((fact, req.to_owned()));
+                    Some(note)
+                }
                 Autosave::Off => None,
             });
         }
