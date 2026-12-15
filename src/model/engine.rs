@@ -1016,6 +1016,11 @@ impl Model {
             self.set_router("re-check");
             return Ok((self.needle.execute_calls(vec![call]).await?, None));
         }
+        // "i already paid rent": a reminder named and said to be done.
+        if let Some(call) = self.named_item_done(req) {
+            self.set_router("follow-up");
+            return Ok((self.needle.execute_calls(vec![call]).await?, None));
+        }
         // "move it to 7", "remove it": the item the last change touched.
         if let Some(call) = self.follow_up_on_item(req) {
             self.set_router("follow-up");
@@ -1269,13 +1274,18 @@ impl Model {
         {
             return None;
         }
-        let in_play = self
-            .last_item
-            .clone()
-            .filter(|(tool, _)| self.item_just_changed(tool));
         // Without an item in play or a pending question, only a clear request
         // to change a named item ("move the gym to 8am", "cancel the yoga").
         let mentioned = self.mentioned_item(req);
+        // Naming another item ("i already paid rent" right after moving the
+        // plants reminder) is about that one, not the item in play.
+        let names_another = mentioned
+            .as_ref()
+            .is_some_and(|(_, title)| self.recent_items.last().map(|(_, t)| t) != Some(title));
+        let in_play = self
+            .last_item
+            .clone()
+            .filter(|(tool, _)| self.item_just_changed(tool) && !names_another);
         if in_play.is_none()
             && pending.is_none()
             && mentioned.is_none()
@@ -1378,6 +1388,40 @@ impl Model {
 
     /// A recent event or reminder the message mentions by a word of its
     /// title ("i already paid rent" -> "pay rent"), newest first.
+    /// "i already paid rent", "bought the milk", "done with the dry
+    /// cleaning": a reminder from this conversation, named, and said to be
+    /// done (with no new time, which would make it a reschedule).
+    fn named_item_done(&self, req: &str) -> Option<ToolCall> {
+        const DONE: &[&str] = &[
+            "already",
+            "did ",
+            "done with",
+            "finished",
+            "paid",
+            "bought",
+            "picked up",
+            "took care",
+            "completed",
+            "got the",
+            "handled",
+            "sent the",
+            "called ",
+        ];
+        let lower = req.to_lowercase();
+        if !DONE.iter().any(|w| lower.contains(w))
+            || lower.trim_end().ends_with('?')
+            || crate::tools::fast_router::mentions_clock_time(&lower)
+            || crate::tools::fast_router::asks_to_edit(&lower)
+        {
+            return None;
+        }
+        let (tool, title) = self.mentioned_item(req)?;
+        (tool == "reminders").then(|| ToolCall {
+            name: tool,
+            arguments: json!({ "action": "complete", "title": title }),
+        })
+    }
+
     fn mentioned_item(&self, req: &str) -> Option<(String, String)> {
         let words: Vec<String> = req
             .to_lowercase()

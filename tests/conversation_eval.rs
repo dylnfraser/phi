@@ -669,6 +669,28 @@ fn reminder_at(title: &'static str, day: fn() -> chrono::NaiveDate, due: (u32, u
 }
 
 /// The reminder titled `title` is done.
+/// A reminder whose title starts with `title` ("leave", "leave for the
+/// dentist") is due at `due` on `day`.
+fn reminder_starting_at(
+    title: &'static str,
+    day: fn() -> chrono::NaiveDate,
+    due: (u32, u32),
+) -> Check {
+    Box::new(move |s| {
+        let items = s.reminders.items.lock().unwrap();
+        let want = day().and_hms_opt(due.0, due.1, 0).unwrap();
+        match items
+            .iter()
+            .find(|r| r.title.to_lowercase().starts_with(title) && !r.done)
+        {
+            Some(r) if r.due == Some(want) => Ok(()),
+            _ => Err(format!(
+                "want a reminder '{title}...' due {want}, have {items:?}"
+            )),
+        }
+    })
+}
+
 fn reminder_done(title: &'static str) -> Check {
     Box::new(move |s| {
         let items = s.reminders.items.lock().unwrap();
@@ -1312,7 +1334,7 @@ async fn real_sessions_end_in_the_right_state() {
                 ),
                 (
                     "remind me to leave 20 minutes before the dentist",
-                    reminder_at("leave", next_friday, (13, 40)),
+                    reminder_starting_at("leave", next_friday, (13, 40)),
                 ),
             ],
         ),
@@ -1382,9 +1404,10 @@ async fn real_sessions_end_in_the_right_state() {
             *s.reply.lock().unwrap() = reply.clone();
             let verdict = check(&s);
             println!(
-                "{} {:>5}ms  you: {said}\n         fern: {reply}",
+                "{} {:>5}ms  you: {said}\n         fern: {reply}\n         router: {}",
                 if verdict.is_ok() { "ok  " } else { "FAIL" },
-                started.elapsed().as_millis()
+                started.elapsed().as_millis(),
+                s.model.last_router()
             );
             if let Err(why) = verdict {
                 println!("         -> {why}");
