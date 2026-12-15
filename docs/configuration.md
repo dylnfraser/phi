@@ -101,6 +101,7 @@ Tool ids: `calculator`, `memory`, `timer`, `weather`, `wikipedia`, `web_search`,
 | Key | Env | Default | Description |
 |---|---|---|---|
 | `memory_path` | `FERN_MEMORY_PATH` | `<config dir>/memory.json` | Persistent memory store. |
+| `memory_autosave` | | `ask` | Facts you mention in passing ("i live in denver", "my sister's name is maya"). `ask`: Fern offers to remember them, and a yes saves them (undo works); `quiet`: saved and mentioned; `off`: only when you ask. Facts you turn down aren't offered again. Passwords, money, and health details are never saved this way. |
 | `context_providers` | `FERN_CONTEXT_PROVIDERS` | `["time", "battery", "network"]` | Live context available to LLM turns: any of `time`, `battery`, `network`, `clipboard`, `active_app`. Works on macOS, Linux, and Windows. Only `time` is always sent; the others are included only when your message is about them (battery/charging, wifi/internet, clipboard/copied, app/window), so the model doesn't bring them up unprompted. |
 | `clipboard_context` | `FERN_CLIPBOARD_CONTEXT` | `false` | Shortcut for adding `clipboard` to `context_providers`. |
 

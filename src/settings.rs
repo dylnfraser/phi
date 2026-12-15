@@ -244,6 +244,13 @@ pub const SETTINGS: &[SettingSpec] = &[
         "News feeds (RSS, Atom, or JSON Feed addresses) for headlines; empty: BBC, NPR, and the Guardian.",
     ),
     spec(
+        "memory_autosave",
+        "Memory",
+        Choice(&["ask", "quiet", "off"]),
+        false,
+        "Facts you mention in passing (\"i live in denver\"): ask: offer to remember them; quiet: save them and say so; off: only when you ask. Passwords, money, and health details are never saved this way.",
+    ),
+    spec(
         "search_backend",
         "Tools",
         Choice(&["duckduckgo", "searxng"]),
@@ -415,6 +422,7 @@ impl FernConfig {
             "toolsets" => list(&self.toolsets),
             "disabled_tools" => list(&self.disabled_tools),
             "news_feeds" => list(&self.news_feeds),
+            "memory_autosave" => self.memory_autosave.name().to_owned(),
             "search_backend" => self.search_backend.clone(),
             "searxng_url" => opt(&self.searxng_url),
             "media_player" => opt(&self.media_player),

@@ -3213,7 +3213,10 @@ mod tests {
         assert_eq!(labels("/memory s"), vec!["/memory set", "/memory stale"]);
         assert_eq!(labels("/config "), vec!["/config", "/config set"]);
         assert_eq!(labels("/memory delete c"), vec!["city", "coffee"]);
-        assert_eq!(labels("/config set emo"), vec!["emoji", "memory_path"]);
+        assert_eq!(
+            labels("/config set emo"),
+            vec!["emoji", "memory_autosave", "memory_path"]
+        );
         let emoji = &menu_items("/config set emo", &status)[0];
         assert_eq!(emoji.hint, "mirror");
         assert_eq!(emoji.insert, "/config set emoji ");

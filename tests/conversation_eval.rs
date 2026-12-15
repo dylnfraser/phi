@@ -486,6 +486,7 @@ struct Session {
     reminders: Arc<StandInReminders>,
     system: Arc<StandInSystem>,
     media: Arc<PickyMedia>,
+    memory: fern::MemoryStore,
     /// Fern's latest reply, for checks on what it said.
     reply: Mutex<String>,
 }
@@ -532,15 +533,18 @@ fn session() -> Session {
     ] {
         memory.set(k, v).unwrap();
     }
-    let model = Model::with_components(backend, SYSTEM_PROMPT, needle)
+    let mut model = Model::with_components(backend, SYSTEM_PROMPT, needle)
         .with_conversational_replies(config.conversational_replies)
-        .with_memory_store(memory);
+        .with_memory_store(memory.clone())
+        .with_memory_autosave(fern::context::facts::Autosave::Ask);
+    model.register_tool(fern::MemoryTool::new(memory.clone()));
     Session {
         model,
         calendar,
         reminders,
         system,
         media,
+        memory,
         reply: Mutex::new(String::new()),
     }
 }
@@ -911,6 +915,14 @@ fn playing(words: &'static str) -> Check {
                 "want something with {words:?} playing, have {played:?}"
             )),
         }
+    })
+}
+
+/// Memory `key` holds `value`.
+fn remembers(key: &'static str, value: &'static str) -> Check {
+    Box::new(move |s| match s.memory.get(key) {
+        Some(v) if v == value => Ok(()),
+        other => Err(format!("want {key}: {value} remembered, have {other:?}")),
     })
 }
 
@@ -1305,6 +1317,14 @@ async fn real_sessions_end_in_the_right_state() {
                     "could you put on cool about it by boygenius",
                     playing("cool about it"),
                 ),
+            ],
+        ),
+        (
+            "facts said in passing",
+            vec![
+                ("i live in denver", reply_says(&["remember"], &[])),
+                ("yes", remembers("home city", "denver")),
+                ("what city do i live in again", reply_says(&["denver"], &[])),
             ],
         ),
         (

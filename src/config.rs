@@ -97,6 +97,8 @@ pub struct FernConfig {
     pub disabled_tools: Vec<String>,
     /// News feeds (RSS, Atom, or JSON Feed) for the `news` tool; empty: a few general ones.
     pub news_feeds: Vec<String>,
+    /// Facts said in passing: offer to remember them, save them, or neither.
+    pub memory_autosave: crate::context::facts::Autosave,
 }
 
 impl Default for FernConfig {
@@ -158,6 +160,7 @@ impl Default for FernConfig {
             toolsets: crate::toolsets::Toolset::available_names(),
             disabled_tools: Vec::new(),
             news_feeds: Vec::new(),
+            memory_autosave: crate::context::facts::Autosave::Ask,
         }
     }
 }
@@ -443,6 +446,11 @@ impl FernConfig {
             "toolsets" => self.toolsets = parse_list(raw_val.trim()),
             "disabled_tools" => self.disabled_tools = parse_list(raw_val.trim()),
             "news_feeds" => self.news_feeds = parse_list(raw_val.trim()),
+            "memory_autosave" => {
+                if let Some(mode) = crate::context::facts::Autosave::parse(&val) {
+                    self.memory_autosave = mode;
+                }
+            }
             _ => return false,
         }
         true

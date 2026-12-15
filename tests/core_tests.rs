@@ -4809,3 +4809,78 @@ fn calls_use_saved_memories_for_home_and_people() {
     );
     let _ = std::fs::remove_file(&path);
 }
+
+#[tokio::test]
+async fn facts_said_in_passing_are_offered_to_memory() {
+    use fern::context::facts::Autosave;
+    let path = std::env::temp_dir().join(format!("fern-autosave-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_file_name("memory_declined.json"));
+    let store = MemoryStore::load(&path).unwrap();
+    let backend = Arc::new(MockBackend::new("nice, denver's great."));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    )
+    .with_memory_store(store.clone())
+    .with_memory_autosave(Autosave::Ask);
+    model.register_tool(MemoryTool::new(store.clone()));
+
+    let reply = model.prompt("i live in denver").await.unwrap();
+    assert!(
+        reply.ends_with("want me to remember that your home city is denver?"),
+        "{reply}"
+    );
+    assert_eq!(store.get("home city"), None);
+    let reply = model.prompt("yes").await.unwrap();
+    assert_eq!(reply, "got it, your home city is denver");
+    assert_eq!(store.get("home city").as_deref(), Some("denver"));
+    // It can be undone like any other change.
+    model.prompt("undo that").await.unwrap();
+    assert_eq!(store.get("home city"), None);
+
+    // Turned down: not offered again, even in a later session.
+    let reply = model.prompt("my favorite band is boygenius").await.unwrap();
+    assert!(reply.contains("want me to remember"), "{reply}");
+    assert_eq!(model.prompt("nah").await.unwrap(), "ok, i won't");
+    let mut later = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    )
+    .with_memory_store(store.clone())
+    .with_memory_autosave(Autosave::Ask);
+    later.register_tool(MemoryTool::new(store.clone()));
+    let reply = later.prompt("my favorite band is boygenius").await.unwrap();
+    assert!(!reply.contains("want me to remember"), "{reply}");
+
+    // Anything other than yes or no drops the offer and is handled as usual.
+    let reply = later.prompt("my dog's name is biscuit").await.unwrap();
+    assert!(
+        reply.contains("want me to remember that your dog is biscuit"),
+        "{reply}"
+    );
+    later.prompt("what's the weather like").await.unwrap();
+    assert_eq!(store.get("dog"), None);
+    assert_eq!(later.prompt("yes").await.unwrap(), "nice, denver's great.");
+
+    // Quiet: saved right away, and a new value replaces the old one.
+    let mut quiet = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    )
+    .with_memory_store(store.clone())
+    .with_memory_autosave(Autosave::Quiet);
+    quiet.register_tool(MemoryTool::new(store.clone()));
+    store.set("home city", "denver").unwrap();
+    let reply = quiet.prompt("i just moved to austin").await.unwrap();
+    assert!(
+        reply.ends_with("(updated your home city from denver to austin)"),
+        "{reply}"
+    );
+    assert_eq!(store.get("home city").as_deref(), Some("austin"));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_file_name("memory_declined.json"));
+}

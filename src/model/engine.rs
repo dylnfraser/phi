@@ -426,6 +426,12 @@ pub struct Model {
     ambient: BTreeMap<String, Ambient>,
     dynamic: Vec<Arc<dyn ContextProvider>>,
     memory_store: Option<MemoryStore>,
+    /// Facts said in passing: offer to remember them, save them, or neither.
+    autosave: crate::context::facts::Autosave,
+    /// A fact Fern offered to remember, waiting for a yes or no.
+    pending_fact: Option<crate::context::facts::Fact>,
+    /// Facts the user said not to remember (`key: value`), never offered again.
+    declined_facts: std::collections::BTreeSet<String>,
     needle: Needle,
     stats: SessionStats,
     /// Have the LLM phrase instant (direct) tool answers conversationally.
@@ -503,6 +509,9 @@ impl Model {
             ambient: BTreeMap::new(),
             dynamic: Vec::new(),
             memory_store: None,
+            autosave: crate::context::facts::Autosave::Off,
+            pending_fact: None,
+            declined_facts: std::collections::BTreeSet::new(),
             needle,
             stats: SessionStats::default(),
             conversational_direct: false,
@@ -631,6 +640,10 @@ impl Model {
             self.add_ambient(core_fact);
         }
         self.needle.set_memory(store.clone());
+        self.declined_facts = std::fs::read_to_string(declined_facts_path(&store))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
         self.memory_store = Some(store);
         self
     }
@@ -1750,7 +1763,163 @@ impl Model {
 
     /// Sends `req` through zero-LLM fast routing, conversation-aware Needle routing
     /// (with bounded multi-step chaining), and—only when needed—the LLM backend.
+    /// What Fern does with facts said in passing (default: nothing). Needs a
+    /// memory store and the `memory` tool.
+    pub fn with_memory_autosave(mut self, mode: crate::context::facts::Autosave) -> Self {
+        self.autosave = mode;
+        self
+    }
+
+    /// Runs one turn: the request, then the reply (see [`Model::prompt_turn`]).
+    /// Facts said in passing are offered to memory afterwards, and a yes or
+    /// no to such an offer is handled first.
     pub async fn prompt(&mut self, req: &str) -> Result<String, FernError> {
+        if let Some(answer) = self.settle_fact_offer(req).await? {
+            return Ok(answer);
+        }
+        let mut answer = self.prompt_turn(req).await?;
+        if let Some(note) = self.notice_fact(req).await? {
+            self.append_to_reply(&note);
+            answer.push_str(&note);
+        }
+        Ok(answer)
+    }
+
+    /// Like [`Model::prompt`], streaming the reply to `on_token`.
+    pub async fn prompt_stream<F>(
+        &mut self,
+        req: &str,
+        mut on_token: F,
+    ) -> Result<String, FernError>
+    where
+        F: FnMut(&str) + Send,
+    {
+        if let Some(answer) = self.settle_fact_offer(req).await? {
+            on_token(&answer);
+            return Ok(answer);
+        }
+        let mut answer = self.prompt_stream_turn(req, &mut on_token).await?;
+        if let Some(note) = self.notice_fact(req).await? {
+            on_token(&note);
+            self.append_to_reply(&note);
+            answer.push_str(&note);
+        }
+        Ok(answer)
+    }
+
+    /// Adds `note` to the last reply in the history.
+    fn append_to_reply(&mut self, note: &str) {
+        if let Some(last) = self.history.last_mut()
+            && last.role == Role::Assistant
+        {
+            last.content.push_str(note);
+        }
+    }
+
+    /// Saves `fact` through the memory tool (so it can be undone), and says
+    /// what changed: "remembered" or "updated ... from ...".
+    async fn save_fact(
+        &mut self,
+        fact: &crate::context::facts::Fact,
+    ) -> Result<Option<String>, FernError> {
+        let previous = self.memory_store.as_ref().and_then(|m| m.get(&fact.key));
+        let call = ToolCall {
+            name: "memory".to_owned(),
+            arguments: json!({ "action": "save", "key": fact.key, "value": fact.value }),
+        };
+        let executions = self.needle.execute_calls(vec![call]).await?;
+        if !executions.iter().any(|e| e.changed) {
+            return Ok(None);
+        }
+        self.record_undos(&executions);
+        Ok(Some(match previous {
+            Some(old) if !old.eq_ignore_ascii_case(&fact.value) => {
+                format!("updated your {} from {old} to {}", fact.key, fact.value)
+            }
+            _ => format!("got it, {}", fact.sentence()),
+        }))
+    }
+
+    /// A yes or no to "want me to remember ...?": saves the fact or notes not
+    /// to offer it again. Anything else drops the offer and runs as usual.
+    async fn settle_fact_offer(&mut self, req: &str) -> Result<Option<String>, FernError> {
+        let Some(fact) = self.pending_fact.take() else {
+            return Ok(None);
+        };
+        let turn_start = Instant::now();
+        let answer = if crate::context::facts::says_yes(req) {
+            self.save_fact(&fact)
+                .await?
+                .unwrap_or_else(|| "couldn't save that, sorry".to_owned())
+        } else if crate::context::facts::says_no(req) {
+            self.declined_facts
+                .insert(format!("{}: {}", fact.key, fact.value));
+            if let Some(store) = &self.memory_store {
+                let _ = std::fs::write(
+                    declined_facts_path(store),
+                    serde_json::to_string(&self.declined_facts).unwrap_or_default(),
+                );
+            }
+            "ok, i won't".to_owned()
+        } else {
+            return Ok(None);
+        };
+        let ms = turn_start.elapsed().as_millis() as u64;
+        Ok(Some(self.finish_direct(
+            req,
+            answer,
+            turn_start,
+            ms,
+            vec![ToolUse::named("memory")],
+        )))
+    }
+
+    /// After a turn: a fact `req` states in passing, offered to memory
+    /// ("want me to remember ...?") or saved, per [`Model::with_memory_autosave`].
+    async fn notice_fact(&mut self, req: &str) -> Result<Option<String>, FernError> {
+        use crate::context::facts::Autosave;
+        let used_memory = self
+            .stats
+            .last_turn
+            .as_ref()
+            .is_some_and(|t| t.tools_invoked.iter().any(|tool| tool == "memory"));
+        if self.autosave == Autosave::Off
+            || used_memory
+            || !self.needle.tool_names().iter().any(|t| t == "memory")
+        {
+            return Ok(None);
+        }
+        let Some(store) = &self.memory_store else {
+            return Ok(None);
+        };
+        let Some(fact) = crate::context::facts::stated_fact(req) else {
+            return Ok(None);
+        };
+        let known = store
+            .get(&fact.key)
+            .is_some_and(|v| v.eq_ignore_ascii_case(&fact.value));
+        if known
+            || self
+                .declined_facts
+                .contains(&format!("{}: {}", fact.key, fact.value))
+        {
+            return Ok(None);
+        }
+        Ok(match self.autosave {
+            Autosave::Ask => {
+                let note = format!("\n\nwant me to remember that {}?", fact.sentence());
+                self.pending_fact = Some(fact);
+                Some(note)
+            }
+            Autosave::Quiet => self
+                .save_fact(&fact)
+                .await?
+                .map(|said| format!("\n\n({said})")),
+            Autosave::Off => None,
+        })
+    }
+
+    async fn prompt_turn(&mut self, req: &str) -> Result<String, FernError> {
         let turn_start = Instant::now();
         if let Some(answer) = self.try_undo(req).await? {
             let ms = turn_start.elapsed().as_millis() as u64;
@@ -1845,10 +2014,10 @@ impl Model {
     /// Streaming variant of [`Model::prompt`] that delivers token deltas to
     /// `on_token` as soon as they arrive (minimizing Time-To-First-Token on
     /// low/mid-end devices).
-    pub async fn prompt_stream<F>(
+    async fn prompt_stream_turn<F>(
         &mut self,
         req: &str,
-        mut on_token: F,
+        on_token: &mut F,
     ) -> Result<String, FernError>
     where
         F: FnMut(&str) + Send,
@@ -2263,6 +2432,12 @@ fn format_direct_outputs(executions: &[ToolExecution]) -> String {
 /// memories, and tool results. Keeping the words first means a turn's prompt
 /// starts the same whether or not tools ran, so the server can reuse the KV
 /// cache from [`Model`]'s speculative prefill.
+/// Where facts the user declined to have remembered are kept (next to the
+/// memory file).
+fn declined_facts_path(store: &MemoryStore) -> std::path::PathBuf {
+    store.path().with_file_name("memory_declined.json")
+}
+
 /// "try again", "it isn't added", "that didn't work": the user saying the last
 /// request wasn't carried out.
 pub fn is_retry_request(req: &str) -> bool {

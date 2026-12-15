@@ -87,6 +87,7 @@ async fn run() -> Result<(), FernError> {
         .with_max_history(config.max_history_messages)
         .with_max_history_tokens(config.max_history_tokens)
         .with_memory_store(memory.clone())
+        .with_memory_autosave(config.memory_autosave)
         .with_conversational_replies(config.conversational_replies)
         .with_conversational_tools(config.conversational_tools.clone())
         .with_llm_tool_calls(config.llm_tool_calls)
