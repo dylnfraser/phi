@@ -1,14 +1,15 @@
 # Plan: general tool understanding with small local models
 
-## Status (December 14, 2026)
+## Status (December 15, 2026)
 
 | Phase | State | Notes |
 |---|---|---|
 | 0. Measuring | Done | `tests/data/routing.jsonl` (253 requests, 77 held out), `tests/routing_bench.rs`, results in `docs/routing-bench.md`. |
 | 1. Tool manifests | Done | `src/tools/manifest.rs`, `src/tools/manifests.json` (305 examples, effects, parameter kinds for all 18 tools), `ToolSchema::with_manifest`. Manifests are never sent to a model. |
 | 2. Semantic retrieval | Done | `src/tools/semantic.rs` with Model2Vec `potion-base-8M` (`semantic` feature, `semantic_routing` / `semantic_model` settings). Ranks the tools offered to the LLM and to Needle v3; keywords remain the fallback. Held out: top-3 recall 98.5% (keywords 81.5%). Tools are offered only when they score at least 60% of the best (2.2 on average); without that cutoff the conversation eval got worse. Reranker and the second embedder tier not needed yet. |
-| 3. Classifier gates | Partly | `src/tools/heads.rs`. **Needs a tool:** a trained classifier measured worse than keywords (83% vs 86%), so the gate is keywords **or** "closer to a tool example than to small talk" (`src/tools/intents.json`): 93.5% held out, wired into `has_relevant_tools`. **Read or change:** classifier at 95.4% vs `asks_to_change` 66%; available as `Needle::change_probability` but not yet used by routing. Not started: continuation, per-tool action, split. |
-| 4–14 | Not started | |
+| 3. Classifier gates | Done, narrowed | `src/tools/heads.rs`. **Needs a tool:** a trained classifier measured worse than keywords (83% vs 86%), so `has_relevant_tools` uses "closer to a tool example than to small talk" (`src/tools/intents.json`), or shared words unless clearly small talk: 96.1% held out (keywords 85.7%). The schedule check now chooses between the calendar and `no_tool` (a call is required) and is skipped for clear small talk. **Read or change:** classifier at 92% vs `asks_to_change` 66% held out; exposed as `Needle::change_probability`, not used for routing, because on text unlike its examples it's unreliable ("i'm so tired" rates 94% "change"). **Action:** the closest example's action (84% when the tool is right); to be used by phase 5. **Not built:** continuation and split heads. The static model can't separate these cases ("what do i have tonight" and "i'm so tired this morning" score alike), and the existing rule and LLM checks pass every eval turn. Revisit with a stronger embedder. |
+| 4. Slot filling | Done, except GLiNER | `src/tools/slots.rs`, plus `params` per action in the manifests. Fills arguments by kind using Fern's parsers (dates, durations, shifts, numbers, choices, calendar names), then places and text, stripping the way of asking learned from each tool's examples. 19 of 19 held-out rows right (instant router 16). `check_args` checks calls by kind for tools without hand-written rules (custom tools, weather, search, Wikipedia, files, calculator); `drop_unsaid` removes optional values the user never said. Not used yet to build calls without the LLM (phase 5). **GLiNER not added:** smallest usable model is 183 MB (int8) plus ONNX Runtime; the generic filler covers the bench without it. |
+| 5–14 | Not started | |
 
 Known failure, before and after these changes: the conversation eval's "push the plants reminder to the evening" (Fern asks for a time instead of moving it).
 

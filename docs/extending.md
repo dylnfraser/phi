@@ -73,6 +73,8 @@ let manifest = Manifest {
 let schema = ToolSchema::new("dice", "Roll an n-sided die.", params).with_manifest(manifest);
 ```
 
+List the parameters each action uses in `params`, most important first, with `!` on required ones (`params: [("roll".into(), vec!["sides!".into()])].into()`; tools without actions use the key `""`). With `kinds`, that's enough for Fern to fill a call's arguments from a request ([`slots::fill`](../src/tools/slots.rs)) and to check calls the model makes: values of text kinds (titles, search words, places, songs, names, apps) must come from the user's words, dates must parse, and choices must be listed. Optional values the user never said are dropped before the call runs.
+
 For tools with an `action` parameter, give each example its action (`Example { action: Some("up".into()), .. }`) and list actions whose effect differs from the tool's in `action_effects` (for example, `list` is `Effect::Read` on a tool that otherwise changes things). Follow-ups that only make sense after the tool ("more", "cancel it") set `prev_tool` to the tool's id. Built-in tools keep theirs in [`manifests.json`](../src/tools/manifests.json).
 
 Check new examples with the [routing bench](routing-bench.md): its consistency test fails if an example's action isn't in the schema, or if an example copies one of the held-out test requests.
