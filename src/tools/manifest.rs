@@ -207,6 +207,69 @@ pub fn effect_of(tool: &dyn Tool, args: &Value) -> Effect {
     for_tool(tool).effect_of(args)
 }
 
+/// What a call does, in a few words: its action and main argument, e.g.
+/// `delete "piano"`, `set 30`, `"chicago"`. The main argument is picked by its
+/// [`ParamKind`] (names and titles before times, times before numbers), so
+/// any tool with a manifest gets a sensible summary. Empty when there are no
+/// arguments.
+pub fn call_summary(tool: &str, args: &Value) -> String {
+    let kinds = builtin(tool).map(|m| &m.kinds);
+    let rank = |key: &str| match kinds.and_then(|k| k.get(key)) {
+        Some(
+            ParamKind::FreeText
+            | ParamKind::Query
+            | ParamKind::Expression
+            | ParamKind::Song
+            | ParamKind::Place
+            | ParamKind::App
+            | ParamKind::Person,
+        ) => 0,
+        Some(ParamKind::Datetime | ParamKind::Date) => 1,
+        Some(ParamKind::Duration | ParamKind::Number) => 2,
+        Some(ParamKind::CalendarName | ParamKind::Enum) => 3,
+        None => 4,
+        Some(ParamKind::Id) => 5,
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(action) = args.get("action").and_then(Value::as_str) {
+        parts.push(action.to_owned());
+    }
+    let mut fields: Vec<(&String, &Value)> = args
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, v)| {
+            *k != "action" && !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty())
+        })
+        .collect();
+    fields.sort_by_key(|(k, _)| rank(k));
+    // The main argument, plus a time when there is one ("piano" 6 tomorrow).
+    let mut shown = 0;
+    for (key, value) in fields {
+        let r = rank(key);
+        if shown == 1 && r != 1 || shown == 2 || r == 5 {
+            continue;
+        }
+        let text = match value {
+            Value::String(s) if r == 0 => format!("\"{}\"", shorten(s, 32)),
+            Value::String(s) => shorten(s, 24),
+            other => shorten(&other.to_string(), 24),
+        };
+        parts.push(text);
+        shown += 1;
+    }
+    parts.join(" ")
+}
+
+fn shorten(text: &str, max: usize) -> String {
+    let text = text.trim();
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    format!("{}…", cut.trim_end())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +286,36 @@ mod tests {
         );
         assert_eq!(builtin("weather").unwrap().effect, Effect::Read);
         assert_eq!(calendar.kind("start"), Some(ParamKind::Datetime));
+    }
+
+    #[test]
+    fn summarizes_calls_by_parameter_kind() {
+        use serde_json::json;
+        assert_eq!(
+            call_summary("calendar", &json!({"action": "delete", "title": "piano"})),
+            "delete \"piano\""
+        );
+        assert_eq!(
+            call_summary(
+                "calendar",
+                &json!({"action": "create", "calendar": "work", "start": "6 tomorrow", "title": "piano"})
+            ),
+            "create \"piano\" 6 tomorrow"
+        );
+        assert_eq!(
+            call_summary("volume", &json!({"action": "set", "level": 30})),
+            "set 30"
+        );
+        assert_eq!(
+            call_summary("weather", &json!({"location": "chicago"})),
+            "\"chicago\""
+        );
+        assert_eq!(call_summary("weather", &json!({})), "");
+        assert_eq!(call_summary("weather", &Value::Null), "");
+        assert_eq!(
+            call_summary("timer", &json!({"action": "cancel", "id": "t1"})),
+            "cancel"
+        );
     }
 
     #[test]

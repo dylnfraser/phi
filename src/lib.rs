@@ -33,7 +33,7 @@ pub use context::{
 pub use error::FernError;
 pub use model::{
     BackendConfig, BackendHealth, EmojiPolicy, LlmBackend, Message, MessageRef, Model,
-    OpenAiCompatBackend, Role, SessionStats, TokenUsage, TurnMetrics,
+    OpenAiCompatBackend, Role, SessionStats, TokenUsage, ToolUse, TurnMetrics,
 };
 pub use platform::Os;
 pub use system::{MediaAction, PowerAction, SystemBackend, default_backend, ocr::OcrBackend};

@@ -1133,7 +1133,10 @@ impl App {
                 self.separate();
                 self.emit_rows(*who, text, 0..usize::MAX);
             }
-            Entry::Meta(meta) => self.pending.push(Self::meta_line(meta.clone())),
+            Entry::Meta(meta) => {
+                let lines: Vec<Line<'static>> = meta.lines().map(Self::meta_line).collect();
+                self.pending.extend(lines);
+            }
             Entry::Help => {
                 self.separate();
                 let rows = help_rows(self.width as usize);
@@ -1142,8 +1145,11 @@ impl App {
         }
     }
 
-    fn meta_line(meta: String) -> Line<'static> {
-        Line::from(vec![Span::raw(INDENT), Span::styled(meta, fg(muted()))])
+    fn meta_line(meta: &str) -> Line<'static> {
+        Line::from(vec![
+            Span::raw(INDENT),
+            Span::styled(meta.to_owned(), fg(muted())),
+        ])
     }
 
     fn body_width(&self) -> usize {
@@ -1259,7 +1265,7 @@ impl App {
         self.emit_rows(Who::Fern, &reply.text, reply.flushed..usize::MAX);
         self.remember(Entry::Message(Who::Fern, reply.text));
         if let Some(meta) = meta.filter(|m| !m.is_empty()) {
-            self.pending.push(Self::meta_line(meta.clone()));
+            self.pending.extend(meta.lines().map(Self::meta_line));
             self.remember(Entry::Meta(meta));
         }
     }
@@ -2493,28 +2499,51 @@ pub fn short_model_name(model: &str) -> String {
     }
 }
 
-/// `"⚡ calculator · 1ms"` for instant replies, `"weather · 1.2s · 412 tok ·
-/// 78 tok/s"` for LLM ones: tokens as reported by the server, and how fast
-/// the reply was generated (after its first token, so prompt processing
-/// doesn't count).
+/// What a reply was based on: one branch per tool call (the tool, what it
+/// did, and whether it failed), then the time it took and, for LLM replies,
+/// tokens as reported by the server and how fast the reply was generated
+/// (after its first token, so prompt processing doesn't count):
+///
+/// ```text
+/// ├─ calendar · delete "piano"
+/// └─ 1.2s · 412 tok · 78 tok/s
+/// ```
+///
+/// Replies without tools get just the last line.
 fn describe_turn(m: &TurnMetrics) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if !m.tools_invoked.is_empty() {
-        parts.push(m.tools_invoked.join(", "));
+    let mut branches: Vec<String> = m
+        .tool_uses
+        .iter()
+        .map(|u| {
+            let mut line = u.tool.clone();
+            if !u.detail.is_empty() {
+                line.push_str(" · ");
+                line.push_str(&u.detail);
+            }
+            if u.failed {
+                line.push_str(" · failed");
+            }
+            line
+        })
+        .collect();
+    // Older callers fill in only the tool names.
+    if branches.is_empty() {
+        branches = m.tools_invoked.clone();
     }
-    parts.push(format_ms(m.total_ms));
+    let mut parts: Vec<String> = vec![format_ms(m.total_ms)];
     if let Some(usage) = m.usage {
         parts.push(format!("{} tok", usage.total()));
         if let Some(rate) = tokens_per_second(m, usage.completion_tokens) {
             parts.push(format!("{rate:.0} tok/s"));
         }
     }
-    let joined = parts.join(" · ");
-    if m.used_llm {
-        joined
-    } else {
-        format!("⚡ {joined}")
+    let summary = parts.join(" · ");
+    if branches.is_empty() {
+        return summary;
     }
+    let mut lines: Vec<String> = branches.iter().map(|b| format!("├─ {b}")).collect();
+    lines.push(format!("└─ {summary}"));
+    lines.join("\n")
 }
 
 /// Generation speed: tokens after the first, over the time from the first
@@ -2983,7 +3012,7 @@ mod tests {
 
         assert_eq!(
             transcript(&app),
-            "❯ 12cm+34m\n\n  that's 3412 cm\n  ⚡ calculator · 1ms\n\n· unknown or incomplete command: /x"
+            "❯ 12cm+34m\n\n  that's 3412 cm\n  ├─ calculator\n  └─ 1ms\n\n· unknown or incomplete command: /x"
         );
     }
 
@@ -3374,7 +3403,28 @@ mod tests {
             tools_invoked: vec!["calculator".into()],
             ..TurnMetrics::default()
         };
-        assert_eq!(describe_turn(&instant), "⚡ calculator · 1ms");
+        assert_eq!(describe_turn(&instant), "├─ calculator\n└─ 1ms");
+        let with_calls = TurnMetrics {
+            total_ms: 1200,
+            used_llm: true,
+            tool_uses: vec![
+                crate::ToolUse {
+                    tool: "calendar".into(),
+                    detail: "delete \"piano\"".into(),
+                    failed: false,
+                },
+                crate::ToolUse {
+                    tool: "media_control".into(),
+                    detail: "play".into(),
+                    failed: true,
+                },
+            ],
+            ..TurnMetrics::default()
+        };
+        assert_eq!(
+            describe_turn(&with_calls),
+            "├─ calendar · delete \"piano\"\n├─ media_control · play · failed\n└─ 1.2s"
+        );
     }
 
     #[test]

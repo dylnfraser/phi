@@ -326,8 +326,41 @@ pub struct TurnMetrics {
     pub llm_total_ms: Option<u64>,
     pub used_llm: bool,
     pub tools_invoked: Vec<String>,
+    /// Each tool call this turn: what it did, in a few words.
+    pub tool_uses: Vec<ToolUse>,
     /// Tokens reported by the LLM server for this turn (prompt + completion).
     pub usage: Option<crate::model::backend::TokenUsage>,
+}
+
+/// One tool call in a turn, for showing what a reply was based on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolUse {
+    pub tool: String,
+    /// The action and main argument, e.g. `delete "piano"` (empty for
+    /// instant answers).
+    pub detail: String,
+    /// The tool reported an error.
+    pub failed: bool,
+}
+
+impl ToolUse {
+    /// A use of `tool` with no details (undo, instant answers).
+    pub fn named(tool: impl Into<String>) -> Self {
+        Self {
+            tool: tool.into(),
+            ..Self::default()
+        }
+    }
+
+    /// What `execution` did, in a few words.
+    pub fn from_execution(execution: &ToolExecution) -> Self {
+        let error_prefix = format!("tool '{}' error:", execution.tool);
+        Self {
+            tool: execution.tool.clone(),
+            detail: crate::tools::manifest::call_summary(&execution.tool, &execution.arguments),
+            failed: execution.output.as_str().starts_with(&error_prefix),
+        }
+    }
 }
 
 /// Cumulative session latency and zero-LLM battery-savings telemetry.
@@ -710,7 +743,7 @@ impl Model {
         answer: String,
         turn_start: Instant,
         tool_ms: u64,
-        tools_invoked: Vec<String>,
+        tool_uses: Vec<ToolUse>,
     ) -> String {
         self.record_turn(req, &answer);
         self.stats.record(TurnMetrics {
@@ -719,7 +752,8 @@ impl Model {
             llm_ttft_ms: None,
             llm_total_ms: None,
             used_llm: false,
-            tools_invoked,
+            tools_invoked: tool_uses.iter().map(|u| u.tool.clone()).collect(),
+            tool_uses,
             usage: None,
         });
         answer
@@ -1647,7 +1681,13 @@ impl Model {
         let turn_start = Instant::now();
         if let Some(answer) = self.try_undo(req).await? {
             let ms = turn_start.elapsed().as_millis() as u64;
-            return Ok(self.finish_direct(req, answer, turn_start, ms, vec!["undo".to_owned()]));
+            return Ok(self.finish_direct(
+                req,
+                answer,
+                turn_start,
+                ms,
+                vec![ToolUse::named("undo")],
+            ));
         }
         let wants_action = self.wants_action(req);
         let (tool_executions, prefetched_context) = self.tools_and_context(req).await?;
@@ -1662,6 +1702,10 @@ impl Model {
             && (previous_changes.is_empty() || !is_retry_request(req));
         let tool_ms = turn_start.elapsed().as_millis() as u64;
         let tools_invoked: Vec<String> = tool_executions.iter().map(|e| e.tool.clone()).collect();
+        let tool_uses: Vec<ToolUse> = tool_executions
+            .iter()
+            .map(ToolUse::from_execution)
+            .collect();
 
         // Tier-0 fast path: if tools ran and every tool returned Direct, skip
         // dynamic context subprocesses AND the LLM round-trip for max battery life.
@@ -1669,7 +1713,7 @@ impl Model {
         if !tool_executions.is_empty() && tool_executions.iter().all(|e| e.output.is_direct()) {
             let answer = format_direct_outputs(&tool_executions);
             if !self.phrase_direct(&tool_executions) {
-                return Ok(self.finish_direct(req, answer, turn_start, tool_ms, tools_invoked));
+                return Ok(self.finish_direct(req, answer, turn_start, tool_ms, tool_uses));
             }
             direct_fallback = Some(answer);
         }
@@ -1698,7 +1742,7 @@ impl Model {
             (Ok(answer), _) => answer,
             // Conversational phrasing failed: the instant answer is still correct.
             (Err(_), Some(raw)) => {
-                return Ok(self.finish_direct(req, raw, turn_start, tool_ms, tools_invoked));
+                return Ok(self.finish_direct(req, raw, turn_start, tool_ms, tool_uses));
             }
             (Err(err), None) => return Err(err),
         };
@@ -1719,6 +1763,7 @@ impl Model {
             llm_total_ms: Some(llm_ms),
             used_llm: true,
             tools_invoked,
+            tool_uses,
             usage: self.backend.last_usage(),
         });
         Ok(answer)
@@ -1739,7 +1784,13 @@ impl Model {
         if let Some(answer) = self.try_undo(req).await? {
             on_token(&answer);
             let ms = turn_start.elapsed().as_millis() as u64;
-            return Ok(self.finish_direct(req, answer, turn_start, ms, vec!["undo".to_owned()]));
+            return Ok(self.finish_direct(
+                req,
+                answer,
+                turn_start,
+                ms,
+                vec![ToolUse::named("undo")],
+            ));
         }
         let wants_action = self.wants_action(req);
         let (tool_executions, prefetched_context) = self.tools_and_context(req).await?;
@@ -1754,13 +1805,17 @@ impl Model {
             && (previous_changes.is_empty() || !is_retry_request(req));
         let tool_ms = turn_start.elapsed().as_millis() as u64;
         let tools_invoked: Vec<String> = tool_executions.iter().map(|e| e.tool.clone()).collect();
+        let tool_uses: Vec<ToolUse> = tool_executions
+            .iter()
+            .map(ToolUse::from_execution)
+            .collect();
 
         let mut direct_fallback = None;
         if !tool_executions.is_empty() && tool_executions.iter().all(|e| e.output.is_direct()) {
             let answer = format_direct_outputs(&tool_executions);
             if !self.phrase_direct(&tool_executions) {
                 on_token(&answer);
-                return Ok(self.finish_direct(req, answer, turn_start, tool_ms, tools_invoked));
+                return Ok(self.finish_direct(req, answer, turn_start, tool_ms, tool_uses));
             }
             direct_fallback = Some(answer);
         }
@@ -1810,7 +1865,7 @@ impl Model {
             // Conversational phrasing failed before any text: show the instant answer.
             (Err(_), Some(raw)) if ttft_ms.is_none() => {
                 on_token(&raw);
-                return Ok(self.finish_direct(req, raw, turn_start, tool_ms, tools_invoked));
+                return Ok(self.finish_direct(req, raw, turn_start, tool_ms, tool_uses));
             }
             (Err(err), _) => return Err(err),
         };
@@ -1833,6 +1888,7 @@ impl Model {
             llm_total_ms: Some(llm_total),
             used_llm: true,
             tools_invoked,
+            tool_uses,
             usage: self.backend.last_usage(),
         });
         Ok(answer)

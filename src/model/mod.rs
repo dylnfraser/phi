@@ -6,5 +6,5 @@ pub use backend::{
     BackendConfig, BackendHealth, LlmBackend, Message, MessageRef, OpenAiCompatBackend, Role,
     TokenUsage, ToolTurn,
 };
-pub use engine::{ActionRouter, Model, SessionStats, TurnMetrics};
+pub use engine::{ActionRouter, Model, SessionStats, ToolUse, TurnMetrics};
 pub use style::{EmojiPolicy, strip_emoji};
