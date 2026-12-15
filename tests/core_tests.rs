@@ -4493,6 +4493,23 @@ fn new_requests_that_mention_a_day_are_not_follow_ups() {
 }
 
 #[test]
+fn command_typos_and_a_leading_ad_are_fixed() {
+    use fern::tools::fast_router::{correct_typo, expand_shorthand};
+    assert_eq!(correct_typo("cancle"), Some("cancel"));
+    assert_eq!(correct_typo("volumn"), Some("volume"));
+    assert_eq!(correct_typo("wether"), Some("weather"));
+    assert_eq!(
+        expand_shorthand("ad yoga to my calender on wendesday"),
+        "add yoga to my calendar on wednesday"
+    );
+    // Only at the start: "an ad for shoes" keeps its ad.
+    assert_eq!(
+        expand_shorthand("show me an ad for shoes"),
+        "show me an ad for shoes"
+    );
+}
+
+#[test]
 fn reasoning_before_a_tool_call_is_cut_off() {
     use fern::model::backend::{ToolStream, ToolStreamParser};
     let mut parser = ToolStreamParser::default();
@@ -4508,18 +4525,58 @@ fn reasoning_before_a_tool_call_is_cut_off() {
 }
 
 #[test]
-fn command_typos_and_a_leading_ad_are_fixed() {
-    use fern::tools::fast_router::{correct_typo, expand_shorthand};
-    assert_eq!(correct_typo("cancle"), Some("cancel"));
-    assert_eq!(correct_typo("volumn"), Some("volume"));
-    assert_eq!(correct_typo("wether"), Some("weather"));
+fn changes_to_named_items_and_tools_in_context_pass_the_checks() {
+    use fern::tools::needle::validate_call;
+    let call = |name: &str, args: Value| ToolCall {
+        name: name.to_owned(),
+        arguments: args,
+    };
+    // A named event and a change verb: about the calendar.
     assert_eq!(
-        expand_shorthand("ad yoga to my calender on wendesday"),
-        "add yoga to my calendar on wednesday"
+        validate_call(
+            &call("calendar", json!({ "action": "delete", "title": "yoga" })),
+            "cancel the yoga"
+        ),
+        Some(true)
     );
-    // Only at the start: "an ad for shoes" keeps its ad.
+    // Asking about it isn't a change; a made-up title isn't the user's.
     assert_eq!(
-        expand_shorthand("show me an ad for shoes"),
-        "show me an ad for shoes"
+        validate_call(
+            &call("calendar", json!({ "action": "delete", "title": "yoga" })),
+            "what's yoga"
+        ),
+        Some(false)
+    );
+    assert_eq!(
+        validate_call(
+            &call("calendar", json!({ "action": "delete", "title": "gym" })),
+            "cancel the yoga"
+        ),
+        Some(false)
+    );
+    // "loud" is about the volume.
+    assert_eq!(
+        validate_call(
+            &call("volume", json!({ "action": "down" })),
+            "way too loud, turn it down"
+        ),
+        Some(true)
+    );
+}
+
+#[tokio::test]
+async fn change_requests_offer_the_calendar_even_without_its_words() {
+    let backend = Arc::new(MockBackend::new("ok"));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    );
+    model.register_tool(recording_calendar(Arc::new(Mutex::new(Vec::new()))));
+    model.prompt("cancel the yoga").await.unwrap();
+    let offers = backend.tool_offers.lock().unwrap().clone();
+    assert!(
+        offers.iter().any(|o| o.contains(&"calendar".to_owned())),
+        "{offers:?}"
     );
 }

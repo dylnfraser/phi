@@ -902,12 +902,19 @@ impl Model {
     /// server can't call tools (or the request failed).
     async fn llm_action_calls(&self, req: &str) -> Result<Option<Vec<ToolCall>>, FernError> {
         let grounding = self.recent_user_text(req);
-        let last_tools: Vec<String> = self
+        let mut include: Vec<String> = self
             .stats
             .last_turn
             .as_ref()
             .map(|t| t.tools_invoked.clone())
             .unwrap_or_default();
+        // A request to change something ("cancel the yoga") is usually about
+        // an event or reminder, whose names share no words with those tools'
+        // descriptions: offer them, and let the model decide.
+        if crate::tools::fast_router::asks_to_change(req) {
+            include.extend(["calendar".to_owned(), "reminders".to_owned()]);
+        }
+        let last_tools = include;
         let rank_text = match self.history.last() {
             Some(m) if m.role == Role::Assistant => format!("{grounding}\n{}", m.content),
             _ => grounding.clone(),
@@ -934,7 +941,12 @@ impl Model {
             "{req}\n\n[now: {}]",
             chrono::Local::now().format("%A %b %-d %Y, %-I:%M %p")
         );
-        if self.last_item.is_some() && self.item_age <= 2 {
+        // What "it" means, unless the user has moved on to something else.
+        if self
+            .last_item
+            .as_ref()
+            .is_some_and(|(tool, _)| self.item_just_changed(tool))
+        {
             let _ = write!(request, "\n[\"it\"/\"that\" = {}]", self.last_item_desc);
         }
         // A time with no day: spell out which day it is, so the model calls
@@ -1039,11 +1051,28 @@ impl Model {
     }
 
     fn checked(&self, calls: Vec<ToolCall>, grounding: &str) -> Vec<ToolCall> {
+        let used_last_turn = |tool: &str| {
+            self.stats
+                .last_turn
+                .as_ref()
+                .is_some_and(|t| t.tools_invoked.iter().any(|used| used == tool))
+        };
         calls
             .into_iter()
             .map(|call| crate::tools::fast_router::fill_calendar_name(call, grounding))
             .map(|call| without_unsaid_days(call, grounding))
-            .filter(|call| crate::tools::needle::validate_call(call, grounding) != Some(false))
+            .filter(|call| {
+                // A tool used in the previous turn is what "it" can mean
+                // ("turn it up a little" -> "way too loud, turn it down"),
+                // so it counts as mentioned.
+                let context = match crate::tools::needle::intent_keywords(&call.name) {
+                    Some([word, ..]) if used_last_turn(&call.name) => {
+                        format!("{grounding}\n{word}")
+                    }
+                    _ => grounding.to_owned(),
+                };
+                crate::tools::needle::validate_call(call, &context) != Some(false)
+            })
             .collect()
     }
 
@@ -1150,6 +1179,13 @@ impl Model {
                 .last_item
                 .as_ref()
                 .is_some_and(|(item_tool, _)| item_tool == tool)
+            // Once another tool has been used ("turn it up a little"), "it"
+            // means that instead.
+            && !self.stats.last_turn.as_ref().is_some_and(|t| {
+                t.tools_invoked
+                    .iter()
+                    .any(|used| !matches!(used.as_str(), "instant" | "calendar" | "reminders"))
+            })
     }
 
     /// A short follow-up about the calendar event or reminder the last change

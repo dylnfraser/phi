@@ -1070,7 +1070,14 @@ pub fn validate_call(call: &ToolCall, query: &str) -> Option<bool> {
                 words.iter().any(|w| w.starts_with(k))
             }
         });
-        if !mentioned {
+        // A change to a named calendar event or reminder ("cancel the
+        // yoga") is about it too: its title is in the user's words and they
+        // asked to change something.
+        let changes_named_item = matches!(call.name.as_str(), "calendar" | "reminders")
+            && !matches!(action, "create" | "")
+            && grounded_arg("title")
+            && crate::tools::fast_router::asks_to_change(query);
+        if !mentioned && !changes_named_item {
             return Some(false);
         }
     }
@@ -1346,7 +1353,8 @@ pub fn rank_tools_lexical<'a>(
 /// Words that must appear in a query before a v2 Needle call to that tool is
 /// trusted. Tools without an entry (search, Wikipedia, calculator, unknown or
 /// custom tools) are informational or user-defined and always allowed.
-fn intent_keywords(tool: &str) -> Option<&'static [&'static str]> {
+/// Words that show a message is about `tool` (matched as word starts).
+pub fn intent_keywords(tool: &str) -> Option<&'static [&'static str]> {
     Some(match tool {
         "reminders" => &["remind", "todo", "to-do", "to do", "task"],
         "calendar" => &[
@@ -1401,7 +1409,8 @@ fn intent_keywords(tool: &str) -> Option<&'static [&'static str]> {
             "fahrenheit",
             "calculate",
         ],
-        "volume" => &["volume", "mute", "louder", "quieter", "sound", "audio"],
+        // Word starts: "loud" covers loud, louder, loudly.
+        "volume" => &["volume", "mute", "loud", "quiet", "sound", "audio"],
         "media_control" => &[
             "play", "pause", "song", "track", "music", "skip", "spotify", "playing",
         ],
