@@ -30,6 +30,115 @@ their own schedule: events, meetings, plans, or free time. if it does, call the 
 tool to read the day or days it means, using [now] to work out dates. if it doesn't, \
 reply with just: no";
 
+/// For understanding changes to the item in play. The model only says what
+/// the user meant, in their terms; Fern's date code (the same the tools use
+/// for "move it to friday") works out the actual time. Small models are good
+/// at the first and unreliable at calendar arithmetic. Examples live in the
+/// parameter descriptions: written as text in the prompt, they make small
+/// models answer in text instead of calling.
+const ITEM_EDIT_PROMPT: &str = "the user just added or changed an item in their calendar \
+or reminders. if their message changes it in any way, even with a single word like \
+\"pm\", call the edit function with what they said, in their terms, leaving out \
+whatever stays the same. if the message isn't about changing it, call no_change";
+
+/// Messages longer than this aren't quick edits to the item in play.
+const ITEM_EDIT_MAX_WORDS: usize = 12;
+
+/// The one function the item-edit model may call. What changes follows
+/// from which fields are filled in (small models mislabel a separate
+/// "kind of change" field even when the values are right).
+fn item_edit_spec() -> serde_json::Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "edit",
+            "description": "Change the item in play: fill in only what changes.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "day": { "type": "string", "description": "a new day as the user said it, e.g. thursday, tomorrow, dec 17" },
+                    "time": { "type": "string", "description": "a new clock time as the user said it, e.g. 6am for \"6 in the morning\", 7 pm, 6:30" },
+                    "half": { "type": "string", "enum": ["am", "pm"], "description": "when they only say am or pm, morning or evening, with no time, e.g. pm for \"pm\"" },
+                    "shift_minutes": { "type": "integer", "description": "to move it by an amount: 30 for \"half an hour later\", -60 for \"an hour earlier\"" },
+                    "new_title": { "type": "string", "description": "a new name, e.g. piano lesson for \"call it piano lesson\"" },
+                    "delete": { "type": "boolean", "description": "true to remove it" }
+                }
+            }
+        }
+    })
+}
+
+/// The item-edit model's answer when the message isn't an edit.
+fn no_change_spec() -> serde_json::Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "no_change",
+            "description": "The message isn't about changing the item.",
+            "parameters": { "type": "object", "properties": {} }
+        }
+    })
+}
+
+/// The tool call for an item edit the model returned, resolved by Fern's
+/// own date code: a day and/or time as the user said it becomes `new_start`
+/// (the tools keep the rest, e.g. a new day keeps the time), "am"/"pm" flips
+/// the half of the day, and a shift moves it by minutes. Anything the parser
+/// can't read is dropped. Reminders reschedule their due time.
+fn item_edit_call(tool: &str, id: &str, args: &serde_json::Value) -> Option<ToolCall> {
+    use crate::tools::productivity::parse_datetime_input;
+    let text = |key: &str| {
+        args.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    let reminder = tool == "reminders";
+    let (action, time_key) = if reminder {
+        ("reschedule", "due")
+    } else {
+        ("move", "new_start")
+    };
+    let is_half = |v: &str| matches!(v.to_lowercase().replace('.', "").as_str(), "am" | "pm");
+    let arguments = if args.get("delete").and_then(serde_json::Value::as_bool) == Some(true) {
+        json!({ "action": "delete", "id": id })
+    } else if let Some(title) = text("new_title") {
+        json!({ "action": "rename", "id": id, "new_title": title })
+    } else {
+        // A "time" of just "pm" is a half of the day too.
+        let (time, half) = match (text("time"), text("half")) {
+            (Some(t), _) if is_half(t) => (None, Some(t.to_lowercase().replace('.', ""))),
+            (t, h) => (t, h.filter(|h| is_half(h)).map(str::to_lowercase)),
+        };
+        let when = match (text("day"), time) {
+            (Some(day), Some(time)) => Some(format!("{day} at {time}")),
+            (Some(day), None) => Some(day.to_owned()),
+            (None, Some(time)) => Some(time.to_owned()),
+            (None, None) => half,
+        };
+        match (
+            when,
+            args.get("shift_minutes")
+                .and_then(serde_json::Value::as_i64),
+        ) {
+            (Some(when), _) => {
+                if !(is_half(&when) || parse_datetime_input(&when).is_ok()) {
+                    return None;
+                }
+                json!({ "action": action, "id": id, time_key: when })
+            }
+            (None, Some(minutes)) if minutes != 0 => {
+                json!({ "action": action, "id": id, "shift_minutes": minutes })
+            }
+            _ => return None,
+        }
+    };
+    Some(ToolCall {
+        name: tool.to_owned(),
+        arguments,
+    })
+}
+
 /// Longest the schedule check may hold up a reply.
 const SCHEDULE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -594,6 +703,13 @@ impl Model {
             self.set_router("instant");
             return Ok((self.evaluate_tools_chained(req).await?, None));
         }
+        // Anything else about the item just changed ("pm", "make it the
+        // evening one", "an hour later", "the 17th actually"): the model reads
+        // it against the item's details.
+        if let Some(call) = self.llm_item_edit(req).await {
+            self.set_router("item-edit");
+            return Ok((self.needle.execute_calls(vec![call]).await?, None));
+        }
         // "what about tomorrow?" after a calendar answer, "and in paris?" after
         // the weather: same tool, new details, decided without a model.
         if let Some(call) = self.follow_up_call(req) {
@@ -740,6 +856,48 @@ impl Model {
             _ => return Ok(None),
         };
         Ok(Some(self.checked(calls, &grounding)))
+    }
+
+    /// Understands a message about the calendar event or reminder just
+    /// changed, in natural language: the model sees the item's details and
+    /// the time, and returns the change as absolute values, which are applied
+    /// to the item by id. `None` when no item is in play, the message isn't
+    /// about it, or the server can't help (then routing carries on).
+    async fn llm_item_edit(&self, req: &str) -> Option<ToolCall> {
+        let (tool, id) = self.last_item.clone()?;
+        if !self.item_just_changed(&tool)
+            || !self.llm_tool_calls
+            || self.action_router == ActionRouter::Needle
+            || req.split_whitespace().count() > ITEM_EDIT_MAX_WORDS
+            || crate::tools::needle::is_trivial_query(req)
+        {
+            return None;
+        }
+        let kind = if tool == "reminders" {
+            "reminder"
+        } else {
+            "calendar event"
+        };
+        let request = format!(
+            "[the {kind}: {}]\n[now: {}]\nmessage: {req}",
+            self.last_item_desc,
+            chrono::Local::now().format("%A %Y-%m-%d %H:%M"),
+        );
+        let messages = self.assemble_recent(ITEM_EDIT_PROMPT, Cow::Owned(request), TOOL_HISTORY);
+        let picker = self.tool_backend.as_ref().unwrap_or(&self.backend);
+        // A call is required (enforced by the server's grammar), so it's
+        // always well formed: small models otherwise sometimes write the
+        // call as text. "Not an edit" is a function too.
+        let tools = serde_json::Value::Array(vec![item_edit_spec(), no_change_spec()]);
+        let turn = tokio::time::timeout(
+            SCHEDULE_CHECK_TIMEOUT,
+            picker.complete_with_required_tool(&messages, &tools),
+        )
+        .await
+        .ok()?
+        .ok()??;
+        let call = turn.calls.iter().find(|c| c.name == "edit")?;
+        item_edit_call(&tool, &id, &call.arguments)
     }
 
     /// Asks the tool model whether `req` is about the user's schedule, offering
@@ -928,10 +1086,14 @@ impl Model {
         }
         let norm = norm.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut norm = norm.trim_end_matches(" please").trim();
-        for lead in ["i mean ", "sorry ", "no ", "oh "] {
+        for lead in ["i mean ", "i meant ", "sorry ", "no ", "oh ", "wait "] {
             norm = norm.strip_prefix(lead).unwrap_or(norm);
         }
-        let norm = norm.trim_end_matches(" i mean").trim();
+        let norm = norm
+            .trim_end_matches(" i mean")
+            .trim_end_matches(" i meant")
+            .trim_end_matches(" sorry")
+            .trim();
         let is_calendar = tool != "reminders";
         let (move_action, time_key) = if is_calendar {
             ("move", "new_start")

@@ -4228,6 +4228,97 @@ fn weather_places_and_forecasts_parse() {
     );
 }
 
+#[tokio::test]
+async fn edits_to_the_item_just_added_are_understood_by_the_model() {
+    let change = |args: Value| ToolCall {
+        name: "edit".to_owned(),
+        arguments: args,
+    };
+    // The reported session: "at 6" then "pm", then "move it to pm i mean".
+    let (backend, mut model, calendar) = item_model();
+    model
+        .prompt("add piano at 6 to my work calendar tmr")
+        .await
+        .unwrap();
+    *backend.tool_calls.lock().unwrap() = vec![change(json!({ "half": "pm" }))];
+    model.prompt("pm").await.unwrap();
+    assert_eq!(
+        calendar.calls.lock().unwrap().last().unwrap(),
+        &json!({ "action": "move", "id": "e1", "new_start": "pm" }),
+        "applied by id; the tool's date code does the math"
+    );
+    // The model is told what "it" is.
+    let request = backend
+        .tool_requests
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .unwrap();
+    assert!(request.ends_with("message: pm"), "{request}");
+    assert!(
+        request.starts_with("[the calendar event: added 'piano'"),
+        "{request}"
+    );
+    assert_eq!(
+        backend.tool_offers.lock().unwrap().last().unwrap(),
+        &vec!["edit".to_owned(), "no_change".to_owned()]
+    );
+
+    // A day and a time as the user said them; a relative shift.
+    for (args, want) in [
+        (
+            json!({ "day": "thursday", "time": "6:30 pm" }),
+            json!({ "action": "move", "id": "e1", "new_start": "thursday at 6:30 pm" }),
+        ),
+        (
+            json!({ "shift_minutes": 30 }),
+            json!({ "action": "move", "id": "e1", "shift_minutes": 30 }),
+        ),
+    ] {
+        *backend.tool_calls.lock().unwrap() = vec![change(args)];
+        model.prompt("whatever they said").await.unwrap();
+        assert_eq!(calendar.calls.lock().unwrap().last().unwrap(), &want);
+    }
+    // Any phrasing: a rename.
+    *backend.tool_calls.lock().unwrap() = vec![change(json!({
+        "new_title": "piano lesson"
+    }))];
+    model
+        .prompt("its actually a lesson not practice")
+        .await
+        .unwrap();
+    assert_eq!(
+        calendar.calls.lock().unwrap().last().unwrap(),
+        &json!({ "action": "rename", "id": "e1", "new_title": "piano lesson" })
+    );
+
+    // Not about the item: nothing changes.
+    let before = calendar.calls.lock().unwrap().len();
+    *backend.tool_calls.lock().unwrap() = vec![];
+    model
+        .prompt("cool, how long do lessons usually take")
+        .await
+        .unwrap();
+    // A time the parser can't read is never applied.
+    *backend.tool_calls.lock().unwrap() = vec![change(json!({ "day": "sometime soonish" }))];
+    model.prompt("later in the day").await.unwrap();
+    assert_eq!(calendar.calls.lock().unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn item_edits_stay_off_without_llm_tool_calls() {
+    let (backend, model, calendar) = item_model();
+    let mut model = model.with_llm_tool_calls(false);
+    model.prompt(ADD_PIANO).await.unwrap();
+    *backend.tool_calls.lock().unwrap() = vec![ToolCall {
+        name: "edit".to_owned(),
+        arguments: json!({ "delete": true }),
+    }];
+    model.prompt("pm").await.unwrap();
+    assert_eq!(calendar.calls.lock().unwrap().len(), 1, "only the add");
+}
+
 #[test]
 fn bare_hours_and_am_pm_resolve_like_people_mean_them() {
     use chrono::{NaiveDate, Timelike};
