@@ -53,7 +53,31 @@ impl Tool for DiceTool {
 
 Register it on the model: `model.register_tool(DiceTool::new())`. For quick one-offs, `FnTool` wraps a closure.
 
-If the tool needs instant routing for fixed phrases, add a pattern to [`fast_router.rs`](../src/tools/fast_router.rs). The router only uses a route when its tool is registered, so the pattern is harmless when the tool is turned off.
+### Teach Fern how people ask for it
+
+Fern finds tools by comparing a request with each tool's example requests, so give yours a [manifest](../src/tools/manifest.rs): 15–30 ways people would actually ask (slang, typos, indirect ones like "it's way too loud"), what each action does, and what kind of value each parameter holds. No keyword lists or router code are needed.
+
+```rust
+use fern::tools::manifest::{Effect, Example, Manifest, ParamKind};
+
+let manifest = Manifest {
+    examples: ["roll a d20", "roll a six sided die", "give me a random number from 1 to 12", "flip a die for me"]
+        .map(|text| Example { text: text.into(), action: None, prev_tool: None })
+        .to_vec(),
+    // Requests that look similar but aren't for this tool.
+    counter_examples: vec!["roll down the windows".into()],
+    effect: Effect::Read,
+    kinds: [("sides".to_owned(), ParamKind::Number)].into(),
+    ..Manifest::default()
+};
+let schema = ToolSchema::new("dice", "Roll an n-sided die.", params).with_manifest(manifest);
+```
+
+For tools with an `action` parameter, give each example its action (`Example { action: Some("up".into()), .. }`) and list actions whose effect differs from the tool's in `action_effects` (for example, `list` is `Effect::Read` on a tool that otherwise changes things). Follow-ups that only make sense after the tool ("more", "cancel it") set `prev_tool` to the tool's id. Built-in tools keep theirs in [`manifests.json`](../src/tools/manifests.json).
+
+Check new examples with the [routing bench](routing-bench.md): its consistency test fails if an example's action isn't in the schema, or if an example copies one of the held-out test requests.
+
+If the tool also needs instant routing for fixed phrases, add a pattern to [`fast_router.rs`](../src/tools/fast_router.rs). The router only uses a route when its tool is registered, so the pattern is harmless when the tool is turned off.
 
 ## Add a toolset
 

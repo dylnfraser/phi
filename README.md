@@ -60,6 +60,7 @@ Fern routes every query through a cascading, KV-cache-friendly pipeline:
 - **Undo**: "undo that" or "change it back" reverses the latest change (calendar adds, moves, and deletes; reminders; memories; timers; volume, including mute), up to 20 steps back. If the latest change can't be undone (say, opening an app), Fern says so instead of reversing an older one.
 - **Three routers, each where it's best**: the instant router handles common phrasings in under a millisecond. Requests it misses go to the LLM with the most relevant tools; it sees the conversation, so "can you add an event?" → "what and when?" → "piano at 6 tomorrow, work calendar" works. Needle, which runs locally, takes over when the LLM server is down or can't call tools, so Fern keeps working offline (`action_router`: `auto`, `llm`, or `needle`).
 - **Fast network tools**: web search, Wikipedia, and weather open their connections ahead of use (search and Wikipedia at startup; weather, whose server drops idle connections within seconds, as soon as your message mentions it), and a web search doesn't wait on DuckDuckGo's optional instant answer. The first weather check for a place asks wttr.in and notes its coordinates in the background; later checks for it go to Open-Meteo (~25-150 ms instead of ~550 ms+), falling back to wttr.in.
+- **Tools found by meaning, not keywords**: each tool comes with example requests, what each action does (looks up, changes, or deletes), and what kind of value each parameter holds (`src/tools/manifests.json`). A small static embedding model (Model2Vec, ~30 MB, about 50 µs per request) compares a request with those examples, so "i can barely hear this" finds the volume and "scrap the gym session tomorrow" finds the calendar without either word being on a list. The same examples train a classifier, at startup in a fraction of a second, that tells requests that change something from ones that look something up. On held-out requests, the right tool is among the top 3 98% of the time (81% by keywords). The LLM is offered only the tools that fit (2.2 on average), and keyword ranking takes over if the model is missing (`semantic_routing`). See [docs/routing-bench.md](docs/routing-bench.md).
 - **Tool picks that can't go astray**: the tool model must answer with a function call (the server enforces it), with a `no_tool` option, so small models can't write a call out as text. Thinking is switched off for every request (Gemma 4 otherwise deliberates for seconds when a request is ambiguous). Requests to change something ("cancel the yoga") are offered the calendar and reminders even when they share no words with them, and a tool used in the previous turn counts as what "it" means.
 - **Fast tool picking**: tool requests are streamed and cut off the moment the model starts answering in text instead (~0.2 s instead of seconds), offer tools in a stable order so the server reuses its cache, and carry only the last few messages. Optionally point `tool_endpoint` at a small, fast model (e.g. Gemma E2B) while `endpoint` runs a larger one for replies; the main server pre-reads the conversation while the small one picks.
 - **Dates the way people say them**: a time with no day means the next one ("6:30 pm" in the evening is tomorrow's); a bare hour from 1 to 7 means the evening ("piano at 6" is 6 PM; 8-11 stay morning, and an explicit am/pm always wins); parts of the day are understood ("6 in the morning", "tomorrow evening", "friday afternoon at 3"); days the model adds on its own are dropped; "tmr", "dec 20", "1600", and "6:00 pm tomorrow" all parse. Misspelled days and scheduling words are fixed before routing ("wendesday", "tomrrow", "calender").
@@ -127,11 +128,19 @@ File search always falls back to a bounded home-directory walk when no OS index 
      -md "$(ls ~/.cache/huggingface/hub/models--ggml-org--gemma-4-E2B-it-GGUF/snapshots/*/mtp-gemma-4-E2B-it-Q8_0.gguf)"
    ```
    *Measured on an M3 MacBook Air: 57–62 tokens/s generation with `--spec-type draft-mtp`, vs 27 tok/s without it. Tip: `-np 2 --kv-unified` (instead of `-np 1`) gives tool picking and replies their own cached prompts in the same memory; in testing, the first reply after a tool-picking turn started ~250 ms sooner (about 0.1 s instead of 0.35 s). `-np 1` gives Fern's single conversation the whole context, and `--no-mmproj` skips the vision projector Fern doesn't use. Start once without `-md` so `-hf` downloads the model (the MTP draft file comes with it), or use `:Q4_0` on 8 GB machines.*
-4. **Check your setup**:
+4. **Embedding model** (MIT, 30 MB) for finding tools by meaning; without it Fern ranks tools by keywords:
+   ```bash
+   mkdir -p weights/potion-base-8M && for f in config.json tokenizer.json model.safetensors; do
+     curl -fL -o weights/potion-base-8M/$f \
+       https://huggingface.co/minishlab/potion-base-8M/resolve/bf8b056651a2c21b8d2565580b8569da283cab23/$f
+   done
+   shasum -a 256 weights/potion-base-8M/model.safetensors  # f65d0f325faadc1e121c319e2faa41170d3fa07d8c89abd48ca5358d9a223de2
+   ```
+5. **Check your setup**:
    ```bash
    cargo run --release -- --doctor
    ```
-5. **Run Fern**:
+6. **Run Fern**:
    ```bash
    cargo run --release                  # Full-screen chat UI (or `-- --plain` for a line REPL)
    cargo run --release -- "2 + 2 * 10"  # Single-shot query
@@ -177,6 +186,7 @@ disabled_tools = ["screen_ocr"]
 | `vision` | ✅ | On-device screen OCR via Apple Vision (implies `macos`). Without it, OCR uses Tesseract. |
 | `hotkey` | ✅ | Global hotkey on Linux (X11) and Windows via `global-hotkey`. Without it, the daemon uses Enter. |
 | `tui` | ✅ | Full-screen terminal UI (`ratatui`). Without it, `fern` uses the line REPL. |
+| `semantic` | ✅ | Finds tools by meaning with a Model2Vec embedding model (`model2vec-rs`). Without it, tools are ranked by keywords. |
 
 ```bash
 cargo build --release --no-default-features                 # minimal cross-platform core
@@ -212,6 +222,9 @@ src/
 │   ├── tool.rs            # Async Tool trait, ToolSchema, ToolCall, ToolOutput, FnTool
 │   ├── fast_router.rs     # Zero-LLM deterministic pattern router (<1ms)
 │   ├── needle.rs          # Needle 3 + V2 fallback, confidence gating, follow-up context
+│   ├── manifest.rs        # Tool manifests: example requests, effects, parameter kinds (manifests.json)
+│   ├── semantic.rs        # Tool index: ranking by meaning, tool-or-chat margin (intents.json)
+│   ├── heads.rs           # Small classifiers trained at startup (read or change)
 │   ├── system.rs          # volume, media_control, system_state, app_control, file_search, screen_ocr
 │   ├── caldav.rs          # CalDAV calendar & reminders (any server)
 │   ├── calculator.rs, productivity.rs (timer, NL dates, fuzzy match), web.rs, dev.rs
@@ -228,7 +241,8 @@ src/
 build.rs                   # Emits cfg(fern_macos) for macOS + `macos` feature
 Info.plist                 # Calendar/Reminders usage strings embedded into the macOS binary
 docs/                      # platforms.md, configuration.md, extending.md
-tests/                     # core_tests.rs, caldav_tests.rs (all OSes), macos_tests.rs, needle_eval.rs
+tests/                     # core_tests.rs, caldav_tests.rs (all OSes), macos_tests.rs, needle_eval.rs,
+                           # routing_bench.rs + data/routing.jsonl (labeled requests, held-out split)
 ```
 
 ---

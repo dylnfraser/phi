@@ -50,6 +50,8 @@ Run `fern --doctor` to see the effective toolsets, backends, and hotkey.
 | Key | Env | Default | Description |
 |---|---|---|---|
 | `weights_path` | `FERN_WEIGHTS` | `weights/needle3.cact` (or `needle2.cact` if only v2 exists) | Needle weights. |
+| `semantic_routing` | `FERN_SEMANTIC_ROUTING` | `true` | Find tools by meaning: a request is compared with each tool's example requests using a small embedding model, instead of by shared keywords. Ranks the tools offered to the LLM and to Needle v3, and decides (with keywords) whether a request needs a tool at all. Falls back to keywords when the model is missing; `fern --doctor` shows which is in use. Takes effect on the next start. |
+| `semantic_model` | `FERN_SEMANTIC_MODEL` | `weights/potion-base-8M` | Folder of the Model2Vec embedding model (`model.safetensors`, `tokenizer.json`, `config.json`). |
 | `needle_max_new_tokens` | | `96` | |
 | `needle_top_k_tools` | | `3` | Tools shown to Needle per query (`0` = all). v2 ranks tools with its retrieval head; v3 ranks by keyword overlap and skips Needle entirely when no tool matches (small talk goes straight to the LLM). Fewer tools means a much shorter prompt: on an 8-core laptop v3 takes ~2-7 s with 5 tools vs ~15 s with all 18. |
 | `action_router` | `FERN_ACTION_ROUTER` | `auto` | Who picks tools for requests the instant router doesn't catch. `auto`: the LLM when the server can call tools (about 1 s, accurate, sees the conversation, so "move it to 7" works); Needle, which runs locally, when the server is down or can't call tools. `llm`: only the LLM. `needle`: only Needle, to compare (the tool log records which router picked each call). Measured on an M3 MacBook Air: the LLM picks in about 1 s and gets nearly all requests right; Needle takes about 1.5 s and acts on fewer reworded requests (it passes rather than guessing wrong). |
@@ -123,5 +125,6 @@ Runtime settings choose between what was compiled in. Cargo features decide what
 | `eventkit` | on | Native EventKit for Calendar & Reminders. Off: AppleScript only. |
 | `vision` | on | Apple Vision OCR. Off: Tesseract only. |
 | `hotkey` | on | Global hotkeys on Linux (X11) and Windows. Off: the daemon uses Enter. |
+| `semantic` | on | Finding tools by meaning (Model2Vec). Off: tools are ranked by keywords. |
 
 `cargo build --release --no-default-features` builds just the cross-platform core.
