@@ -432,6 +432,9 @@ pub struct Model {
     pending_fact: Option<crate::context::facts::Fact>,
     /// Facts the user said not to remember (`key: value`), never offered again.
     declined_facts: std::collections::BTreeSet<String>,
+    /// Evidence for facts rarely said outright (which city is home), and
+    /// where it's kept.
+    hints: Option<(std::path::PathBuf, crate::context::facts::Hints)>,
     needle: Needle,
     stats: SessionStats,
     /// Have the LLM phrase instant (direct) tool answers conversationally.
@@ -512,6 +515,7 @@ impl Model {
             autosave: crate::context::facts::Autosave::Off,
             pending_fact: None,
             declined_facts: std::collections::BTreeSet::new(),
+            hints: None,
             needle,
             stats: SessionStats::default(),
             conversational_direct: false,
@@ -644,6 +648,9 @@ impl Model {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        let hints_path = store.path().with_extension("hints.json");
+        let hints = crate::context::facts::Hints::load(&hints_path);
+        self.hints = Some((hints_path, hints));
         self.memory_store = Some(store);
         self
     }
@@ -1848,6 +1855,10 @@ impl Model {
         };
         let turn_start = Instant::now();
         let answer = if crate::context::facts::says_yes(req) {
+            if let Some((path, hints)) = self.hints.as_mut() {
+                hints.clear(&fact.key);
+                hints.save(path);
+            }
             self.save_fact(&fact)
                 .await?
                 .unwrap_or_else(|| "couldn't save that, sorry".to_owned())
@@ -1892,30 +1903,81 @@ impl Model {
         let Some(store) = &self.memory_store else {
             return Ok(None);
         };
-        let Some(fact) = crate::context::facts::stated_fact(req) else {
-            return Ok(None);
+        let declined = |f: &crate::context::facts::Fact| {
+            self.declined_facts
+                .contains(&format!("{}: {}", f.key, f.value))
         };
-        let known = store
-            .get(&fact.key)
-            .is_some_and(|v| v.eq_ignore_ascii_case(&fact.value));
-        if known
-            || self
-                .declined_facts
-                .contains(&format!("{}: {}", fact.key, fact.value))
-        {
-            return Ok(None);
-        }
-        Ok(match self.autosave {
-            Autosave::Ask => {
-                let note = format!("\n\nwant me to remember that {}?", fact.sentence());
-                self.pending_fact = Some(fact);
-                Some(note)
+        if let Some(fact) = crate::context::facts::stated_fact(req) {
+            let known = store
+                .get(&fact.key)
+                .is_some_and(|v| v.eq_ignore_ascii_case(&fact.value));
+            if known || declined(&fact) {
+                return Ok(None);
             }
-            Autosave::Quiet => self
-                .save_fact(&fact)
-                .await?
-                .map(|said| format!("\n\n({said})")),
-            Autosave::Off => None,
+            return Ok(match self.autosave {
+                Autosave::Ask => {
+                    let note = format!("\n\nwant me to remember that {}?", fact.sentence());
+                    self.pending_fact = Some(fact);
+                    Some(note)
+                }
+                Autosave::Quiet => self
+                    .save_fact(&fact)
+                    .await?
+                    .map(|said| format!("\n\n({said})")),
+                Autosave::Off => None,
+            });
+        }
+        // Not said outright: maybe a hint about where home is. A hint is a
+        // guess, so it's always asked about, never saved on its own.
+        let hint = self.home_hint(req).filter(|f| {
+            !self
+                .declined_facts
+                .contains(&format!("{}: {}", f.key, f.value))
+        });
+        Ok(hint.map(|fact| {
+            let note = format!(
+                "\n\nis {} home? i'll use it for things like the weather.",
+                fact.value
+            );
+            self.pending_fact = Some(fact);
+            note
+        }))
+    }
+
+    /// Adds this turn's hints about the home city ("here in denver", weather
+    /// looked up for a city) and returns a city once there's enough evidence,
+    /// while no home city is saved.
+    fn home_hint(&mut self, req: &str) -> Option<crate::context::facts::Fact> {
+        use crate::context::facts::{Fact, STRONG_HINT, WEAK_HINT, place_hint};
+        const KEY: &str = "home city";
+        if self.memory_store.as_ref()?.get(KEY).is_some() {
+            return None;
+        }
+        let looked_up_weather = self
+            .stats
+            .last_turn
+            .as_ref()
+            .is_some_and(|t| t.tools_invoked.iter().any(|tool| tool == "weather"));
+        let weather_places: Vec<String> = if looked_up_weather {
+            self.last_reads
+                .iter()
+                .filter(|c| c.name == "weather")
+                .filter_map(|c| c.arguments.get("location")?.as_str().map(str::to_owned))
+                .filter(|l| !l.trim().is_empty())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (path, hints) = self.hints.as_mut()?;
+        let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let mut ready = place_hint(req).and_then(|city| hints.add(KEY, &city, STRONG_HINT, &day));
+        for place in weather_places {
+            ready = ready.or(hints.add(KEY, &place, WEAK_HINT, &day));
+        }
+        hints.save(path);
+        ready.map(|value| Fact {
+            key: KEY.to_owned(),
+            value,
         })
     }
 
@@ -2433,9 +2495,9 @@ fn format_direct_outputs(executions: &[ToolExecution]) -> String {
 /// starts the same whether or not tools ran, so the server can reuse the KV
 /// cache from [`Model`]'s speculative prefill.
 /// Where facts the user declined to have remembered are kept (next to the
-/// memory file).
+/// memory file: `memory.json` -> `memory.declined.json`).
 fn declined_facts_path(store: &MemoryStore) -> std::path::PathBuf {
-    store.path().with_file_name("memory_declined.json")
+    store.path().with_extension("declined.json")
 }
 
 /// "try again", "it isn't added", "that didn't work": the user saying the last

@@ -273,6 +273,106 @@ pub fn stated_fact(text: &str) -> Option<Fact> {
     fact(subject, value)
 }
 
+/// A city the user says they're in right now ("it's freezing here in
+/// denver", "back home in austin"): a strong hint about where home is.
+pub fn place_hint(text: &str) -> Option<String> {
+    if text.trim_end().ends_with('?') {
+        return None;
+    }
+    let t = clean(text);
+    for marker in ["here in ", "back home in ", "home in ", "at home in "] {
+        if let Some(at) = t.find(marker) {
+            let rest = &t[at + marker.len()..];
+            // The city: up to two words, before any trailing clause.
+            let city: Vec<&str> = rest
+                .split([',', '.', '!'])
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .take_while(|w| {
+                    !matches!(
+                        *w,
+                        "and" | "but" | "today" | "tonight" | "now" | "right" | "is" | "it"
+                    )
+                })
+                .take(2)
+                .collect();
+            if !city.is_empty() && !city.iter().any(|w| ["the", "a", "my", "this"].contains(w)) {
+                return Some(city.join(" "));
+            }
+        }
+    }
+    None
+}
+
+/// Evidence, gathered over time, for facts that are rarely said outright
+/// (which city is home): candidates with a score, kept next to the memory
+/// file. Nothing here is a memory until the user confirms it.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Hints {
+    /// Fact name -> candidate value -> evidence.
+    #[serde(default)]
+    facts: std::collections::BTreeMap<String, std::collections::BTreeMap<String, Evidence>>,
+}
+
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+struct Evidence {
+    score: u32,
+    /// Days a weak hint already counted on (each counts once a day).
+    #[serde(default)]
+    days: Vec<String>,
+}
+
+/// Evidence needed before Fern asks about a candidate.
+pub const HINT_THRESHOLD: u32 = 4;
+/// A clear hint ("here in denver") and a weak one (a weather lookup).
+pub const STRONG_HINT: u32 = 3;
+pub const WEAK_HINT: u32 = 1;
+
+impl Hints {
+    pub fn load(path: &std::path::Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &std::path::Path) {
+        let _ = std::fs::write(path, serde_json::to_string(self).unwrap_or_default());
+    }
+
+    /// Adds `strength` to `value` as a candidate for `key` (weak hints once a
+    /// day). Returns the candidate if it now has enough evidence to ask about.
+    pub fn add(&mut self, key: &str, value: &str, strength: u32, day: &str) -> Option<String> {
+        let value = value.trim().to_lowercase();
+        if value.is_empty() {
+            return None;
+        }
+        let e = self
+            .facts
+            .entry(key.to_owned())
+            .or_default()
+            .entry(value.clone())
+            .or_default();
+        if strength < STRONG_HINT {
+            if e.days.iter().any(|d| d == day) {
+                return None;
+            }
+            e.days.push(day.to_owned());
+            if e.days.len() > 30 {
+                e.days.remove(0);
+            }
+        }
+        e.score = e.score.saturating_add(strength);
+        (e.score >= HINT_THRESHOLD).then_some(value)
+    }
+
+    /// Forgets the evidence for `key` (once it's settled either way).
+    pub fn clear(&mut self, key: &str) {
+        self.facts.remove(key);
+    }
+}
+
 /// Whether `text` says yes to an offer ("yes", "sure", "go ahead").
 pub fn says_yes(text: &str) -> bool {
     let t = clean(text);
@@ -366,6 +466,51 @@ mod tests {
         ] {
             assert_eq!(kv(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn hears_where_the_user_is() {
+        assert_eq!(
+            place_hint("it's freezing here in denver today").as_deref(),
+            Some("denver")
+        );
+        assert_eq!(
+            place_hint("back home in new york, finally").as_deref(),
+            Some("new york")
+        );
+        assert_eq!(place_hint("is it cold here in denver?"), None);
+        assert_eq!(place_hint("here in the office it's loud"), None);
+        assert_eq!(place_hint("i'm in denver"), None);
+    }
+
+    #[test]
+    fn hints_add_up_before_asking() {
+        let mut hints = Hints::default();
+        // Weak hints count once a day.
+        assert_eq!(
+            hints.add("home city", "Denver", WEAK_HINT, "2026-12-14"),
+            None
+        );
+        assert_eq!(
+            hints.add("home city", "denver", WEAK_HINT, "2026-12-14"),
+            None
+        );
+        assert_eq!(
+            hints.add("home city", "denver", WEAK_HINT, "2026-12-15"),
+            None
+        );
+        // A clear one tips it over.
+        assert_eq!(
+            hints
+                .add("home city", "denver", STRONG_HINT, "2026-12-15")
+                .as_deref(),
+            Some("denver")
+        );
+        hints.clear("home city");
+        assert_eq!(
+            hints.add("home city", "denver", WEAK_HINT, "2026-12-16"),
+            None
+        );
     }
 
     #[test]

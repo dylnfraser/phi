@@ -4815,7 +4815,7 @@ async fn facts_said_in_passing_are_offered_to_memory() {
     use fern::context::facts::Autosave;
     let path = std::env::temp_dir().join(format!("fern-autosave-{}.json", std::process::id()));
     let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(path.with_file_name("memory_declined.json"));
+    let _ = std::fs::remove_file(path.with_extension("declined.json"));
     let store = MemoryStore::load(&path).unwrap();
     let backend = Arc::new(MockBackend::new("nice, denver's great."));
     let mut model = Model::with_components(
@@ -4882,5 +4882,49 @@ async fn facts_said_in_passing_are_offered_to_memory() {
     );
     assert_eq!(store.get("home city").as_deref(), Some("austin"));
     let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(path.with_file_name("memory_declined.json"));
+    let _ = std::fs::remove_file(path.with_extension("declined.json"));
+}
+
+#[tokio::test]
+async fn repeated_hints_lead_to_one_question_about_home() {
+    use fern::context::facts::Autosave;
+    let path = std::env::temp_dir().join(format!("fern-hints-{}.json", std::process::id()));
+    for f in ["hints.json", "declined.json"] {
+        let _ = std::fs::remove_file(path.with_extension(f));
+    }
+    let _ = std::fs::remove_file(&path);
+    let store = MemoryStore::load(&path).unwrap();
+    let backend = Arc::new(MockBackend::new("brr, stay warm."));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    )
+    .with_memory_store(store.clone())
+    .with_memory_autosave(Autosave::Ask);
+    model.register_tool(MemoryTool::new(store.clone()));
+
+    // One hint isn't enough to ask.
+    let reply = model
+        .prompt("ugh it's freezing here in denver")
+        .await
+        .unwrap();
+    assert!(!reply.contains("home?"), "{reply}");
+    let reply = model.prompt("so windy here in denver, wow").await.unwrap();
+    assert!(
+        reply.ends_with("is denver home? i'll use it for things like the weather."),
+        "{reply}"
+    );
+    assert_eq!(
+        model.prompt("yep").await.unwrap(),
+        "got it, your home city is denver"
+    );
+    assert_eq!(store.get("home city").as_deref(), Some("denver"));
+    // Settled: no more questions about it.
+    let reply = model.prompt("snowing here in denver again").await.unwrap();
+    assert!(!reply.contains("home?"), "{reply}");
+    for f in ["hints.json", "declined.json"] {
+        let _ = std::fs::remove_file(path.with_extension(f));
+    }
+    let _ = std::fs::remove_file(&path);
 }
