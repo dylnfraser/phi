@@ -419,6 +419,15 @@ fn next_630pm_day() -> chrono::NaiveDate {
     }
 }
 
+fn next_wednesday() -> chrono::NaiveDate {
+    use chrono::Datelike;
+    let mut d = today() + Duration::days(1);
+    while d.weekday() != chrono::Weekday::Wed {
+        d += Duration::days(1);
+    }
+    d
+}
+
 fn next_thursday() -> chrono::NaiveDate {
     use chrono::Datelike;
     let mut d = today() + Duration::days(1);
@@ -444,6 +453,23 @@ fn no_events() -> Check {
             Ok(())
         } else {
             Err(format!("want no events, have {events:?}"))
+        }
+    })
+}
+
+/// The volume is in `lo..=hi` (for "a bit louder", where the step may vary).
+fn volume_between(lo: u8, hi: u8, muted: bool) -> Check {
+    Box::new(move |s| {
+        let now = (
+            *s.system.level.lock().unwrap(),
+            *s.system.muted.lock().unwrap(),
+        );
+        if (lo..=hi).contains(&now.0) && now.1 == muted {
+            Ok(())
+        } else {
+            Err(format!(
+                "want volume {lo}-{hi} (muted {muted}), have {now:?}"
+            ))
         }
     })
 }
@@ -727,6 +753,21 @@ async fn real_sessions_end_in_the_right_state() {
                     "at 6:30",
                     event_on("piano practice", "work", next_friday, (18, 30), (19, 30)),
                 ),
+            ],
+        ),
+        (
+            "typos and loose phrasing",
+            vec![
+                (
+                    "ad yoga to my calender on wendesday at 7am",
+                    has_event("yoga", next_wednesday, (7, 0)),
+                ),
+                ("whats on my calender wendesday", any()),
+                ("turn it up a little", volume_between(41, 70, false)),
+                ("way too loud, turn it down", volume_between(0, 45, false)),
+                ("mute it", volume_between(0, 100, true)),
+                ("unmute", volume_between(1, 100, false)),
+                ("cancle the yoga", no_event("yoga")),
             ],
         ),
         (
