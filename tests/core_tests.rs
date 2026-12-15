@@ -4342,3 +4342,48 @@ fn bare_hours_and_am_pm_resolve_like_people_mean_them() {
     let six_pm = six_am + chrono::Duration::hours(12);
     assert_eq!(resolve_time_near("am", six_pm).unwrap(), six_am);
 }
+
+#[test]
+fn parts_of_the_day_are_understood() {
+    use chrono::{Duration, Local, Timelike};
+    use fern::tools::productivity::parse_datetime_input;
+    let tomorrow = Local::now().date_naive() + Duration::days(1);
+    let at = |raw: &str| {
+        let dt = parse_datetime_input(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
+        (dt.date(), dt.hour(), dt.minute())
+    };
+    assert_eq!(at("tomorrow at 6 in the morning"), (tomorrow, 6, 0));
+    assert_eq!(at("tomorrow at 7 in the evening"), (tomorrow, 19, 0));
+    assert_eq!(at("tomorrow morning at 6:30"), (tomorrow, 6, 30));
+    assert_eq!(at("tomorrow afternoon at 3"), (tomorrow, 15, 0));
+    assert_eq!(at("tomorrow evening"), (tomorrow, 18, 0));
+    assert_eq!(at("tomorrow morning"), (tomorrow, 9, 0));
+    assert_eq!(at("tomorrow at 11 at night"), (tomorrow, 23, 0));
+    assert_eq!(at("tomorrow at 12 at night").1, 0);
+    // Unchanged: explicit times, and "tonight".
+    assert_eq!(at("tomorrow at 6pm"), (tomorrow, 18, 0));
+    assert_eq!(at("tonight").1, 20);
+}
+
+#[test]
+fn reminders_split_title_and_time_at_the_longest_time() {
+    let route = |q: &str| match fern::tools::try_fast_route(q) {
+        Some(FastRoute::ToolCalls(c)) => c[0].arguments.clone(),
+        _ => panic!("no route for {q}"),
+    };
+    let r = route("remind me to call mom at 7 in the evening");
+    assert_eq!(
+        (r["title"].as_str(), r["due"].as_str()),
+        (Some("call mom"), Some("7 in the evening"))
+    );
+    let r = route("remind me to stretch tomorrow morning");
+    assert_eq!(
+        (r["title"].as_str(), r["due"].as_str()),
+        (Some("stretch"), Some("tomorrow morning"))
+    );
+    let r = route("remind me to check in with sam at 5pm");
+    assert_eq!(
+        (r["title"].as_str(), r["due"].as_str()),
+        (Some("check in with sam"), Some("5pm"))
+    );
+}

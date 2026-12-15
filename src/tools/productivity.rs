@@ -365,6 +365,73 @@ pub fn parse_datetime_from(raw: &str, now: NaiveDateTime) -> Result<NaiveDateTim
     Err(first_err)
 }
 
+/// A part of the day named in a date/time phrase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DayPart {
+    Morning,
+    Afternoon,
+    Evening,
+    Night,
+}
+
+impl DayPart {
+    /// When it starts, for a day with no clock time ("tomorrow morning").
+    fn default_time(self) -> NaiveTime {
+        let hour = match self {
+            Self::Morning => 9,
+            Self::Afternoon => 14,
+            Self::Evening => 18,
+            Self::Night => 20,
+        };
+        NaiveTime::from_hms_opt(hour, 0, 0).unwrap()
+    }
+
+    /// A clock time in this part of the day: 6 "in the evening" is 18:00,
+    /// 12 "at night" is midnight, 12 "in the morning" too.
+    fn apply(self, time: NaiveTime) -> NaiveTime {
+        use chrono::Timelike;
+        let hour = time.hour();
+        let hour = match self {
+            Self::Morning => hour % 12,
+            Self::Afternoon | Self::Evening => hour % 12 + 12,
+            Self::Night if hour == 12 => 0,
+            Self::Night if (1..=4).contains(&hour) => hour,
+            Self::Night => hour % 12 + 12,
+        };
+        time.with_hour(hour).unwrap_or(time)
+    }
+}
+
+/// Removes a part-of-the-day phrase ("in the morning", "evening", "at
+/// night"; " at " is already gone) from `text`, returning what's left.
+fn take_day_part(text: &str) -> (String, Option<DayPart>) {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let part_of = |w: &str| match w {
+        "morning" => Some(DayPart::Morning),
+        "afternoon" => Some(DayPart::Afternoon),
+        "evening" => Some(DayPart::Evening),
+        "night" => Some(DayPart::Night),
+        _ => None,
+    };
+    let Some(at) = words.iter().position(|w| part_of(w).is_some()) else {
+        return (text.to_owned(), None);
+    };
+    // Drop "in the" / "the" before it.
+    let mut start = at;
+    if start > 0 && words[start - 1] == "the" {
+        start -= 1;
+        if start > 0 && words[start - 1] == "in" {
+            start -= 1;
+        }
+    }
+    let rest: Vec<&str> = words[..start]
+        .iter()
+        .chain(&words[at + 1..])
+        .copied()
+        .collect();
+    (rest.join(" "), part_of(words[at]))
+}
+
 fn parse_datetime_ordered(raw: &str, now: NaiveDateTime) -> Result<NaiveDateTime, String> {
     use chrono::{Datelike, Weekday};
 
@@ -409,9 +476,16 @@ fn parse_datetime_ordered(raw: &str, now: NaiveDateTime) -> Result<NaiveDateTime
     // 2. Natural day keyword + optional time ("tomorrow at 3pm", "next friday 10am", "tonight", "3pm")
     let cleaned = lower.replace(" at ", " ").replace(',', " ");
     let cleaned = cleaned.strip_prefix("on ").unwrap_or(&cleaned).to_owned();
+    // "6 in the morning", "tomorrow evening", "friday afternoon at 3": the
+    // part of the day is taken out here and applied once the rest is parsed.
+    let (cleaned, day_part) = take_day_part(&cleaned);
     let tokens: Vec<&str> = cleaned.split_whitespace().collect();
     if tokens.is_empty() {
-        return Err(format!("could not parse date/time '{trimmed}'"));
+        return match day_part {
+            // "morning" alone: today.
+            Some(part) => Ok(now.date().and_time(part.default_time())),
+            None => Err(format!("could not parse date/time '{trimmed}'")),
+        };
     }
 
     let mut date = now.date();
@@ -484,10 +558,12 @@ fn parse_datetime_ordered(raw: &str, now: NaiveDateTime) -> Result<NaiveDateTime
     let time_part = tokens[idx..].join(" ");
     if !time_part.is_empty() {
         if let Some(parsed_time) = parse_natural_time(&time_part) {
+            let parsed_time = day_part.map_or(parsed_time, |part| part.apply(parsed_time));
             return Ok(date.and_time(parsed_time));
         }
     } else if matched_day {
-        return Ok(date.and_time(default_time));
+        let time = day_part.map_or(default_time, DayPart::default_time);
+        return Ok(date.and_time(time));
     }
 
     Err(format!(

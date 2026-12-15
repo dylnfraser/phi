@@ -1537,6 +1537,10 @@ fn try_calendar_create_route(original: &str) -> Option<ToolCall> {
 
 fn split_reminder_title_and_due(body: &str) -> (String, Option<String>) {
     let lower = body.to_ascii_lowercase();
+    // Of all the places the due time could start, take the earliest that
+    // still parses: "call mom | at 7 in the evening", not "call mom at 7 |
+    // in the evening".
+    let mut best: Option<(usize, String)> = None;
     for marker in [
         " tomorrow ",
         " tomorrow",
@@ -1547,8 +1551,12 @@ fn split_reminder_title_and_due(body: &str) -> (String, Option<String>) {
         " at ",
         " on ",
         " next ",
+        " this ",
     ] {
-        if let Some(pos) = lower.rfind(marker) {
+        for (pos, _) in lower.match_indices(marker) {
+            if best.as_ref().is_some_and(|(b, _)| *b <= pos) {
+                continue;
+            }
             let title = body[..pos].trim();
             let due_candidate = body[pos..]
                 .trim()
@@ -1558,11 +1566,14 @@ fn split_reminder_title_and_due(body: &str) -> (String, Option<String>) {
             if !title.is_empty()
                 && crate::tools::productivity::parse_datetime_input(due_candidate).is_ok()
             {
-                return (title.to_owned(), Some(due_candidate.to_owned()));
+                best = Some((pos, due_candidate.to_owned()));
             }
         }
     }
-    (body.to_owned(), None)
+    match best {
+        Some((pos, due)) => (body[..pos].trim().to_owned(), Some(due)),
+        None => (body.to_owned(), None),
+    }
 }
 
 fn try_app_control_route(original: &str, norm: &str) -> Option<ToolCall> {
