@@ -2058,6 +2058,9 @@ impl Model {
         if unconfirmed && claims_change(&answer) {
             answer.push_str(NOT_DONE_NOTE);
         }
+        if let Some(note) = failure_note(&tool_executions, &answer) {
+            answer.push_str(&note);
+        }
         let llm_ms = llm_start.elapsed().as_millis() as u64;
         self.record_turn(req, &answer);
         self.stats.record(TurnMetrics {
@@ -2182,6 +2185,10 @@ impl Model {
         if unconfirmed && claims_change(&answer) {
             on_token(NOT_DONE_NOTE);
             answer.push_str(NOT_DONE_NOTE);
+        }
+        if let Some(note) = failure_note(&tool_executions, &answer) {
+            on_token(&note);
+            answer.push_str(&note);
         }
         let llm_total = llm_start.elapsed().as_millis() as u64;
         self.record_turn(req, &answer);
@@ -2620,6 +2627,37 @@ pub fn rename_follow_up(req: &str) -> Option<String> {
 
 /// Appended when a reply claims a change that didn't happen.
 const NOT_DONE_NOTE: &str = "\n\n(that didn't go through: nothing was actually changed.)";
+
+/// When every tool call this turn failed and `answer` doesn't say so (small
+/// models sometimes answer from memory instead): a note naming what failed.
+fn failure_note(executions: &[ToolExecution], answer: &str) -> Option<String> {
+    let reasons: Vec<String> = executions
+        .iter()
+        .map(|e| {
+            e.output
+                .as_str()
+                .strip_prefix(&format!("tool '{}' error: ", e.tool))
+                .map(|why| format!("{}: {why}", e.tool.replace('_', " ")))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let lower = answer.to_lowercase();
+    let admits = [
+        "couldn't",
+        "could not",
+        "can't",
+        "cannot",
+        "didn't work",
+        "unable",
+        "failed",
+        "error",
+        "not able",
+        "isn't installed",
+        "wasn't able",
+    ]
+    .iter()
+    .any(|w| lower.contains(w));
+    (!reasons.is_empty() && !admits).then(|| format!("\n\n(couldn't use {})", reasons.join("; ")))
+}
 
 /// "undo", "undo that", "never mind, undo it".
 pub fn is_undo_request(req: &str) -> bool {
@@ -3194,5 +3232,31 @@ mod outside_text_tests {
         ));
         // Fern's own data is shown as is.
         assert!(payload.contains("\ncalendar: dinner at 7"));
+    }
+}
+
+#[cfg(test)]
+mod failure_note_tests {
+    use super::*;
+    use crate::tools::ToolOutput;
+
+    #[test]
+    fn says_when_every_lookup_failed_and_the_reply_doesnt() {
+        let failed = ToolExecution::read(
+            "web_search",
+            ToolOutput::Context("tool 'web_search' error: duckduckgo returned 202".into()),
+        );
+        let worked = ToolExecution::read("weather", ToolOutput::Context("sunny".into()));
+        assert_eq!(
+            failure_note(std::slice::from_ref(&failed), "cast iron is great").as_deref(),
+            Some("\n\n(couldn't use web search: duckduckgo returned 202)")
+        );
+        // Already said, or something worked, or nothing ran: no note.
+        assert_eq!(
+            failure_note(std::slice::from_ref(&failed), "sorry, i couldn't search"),
+            None
+        );
+        assert_eq!(failure_note(&[failed, worked], "sunny out"), None);
+        assert_eq!(failure_note(&[], "hi"), None);
     }
 }
