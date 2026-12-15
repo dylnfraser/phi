@@ -46,12 +46,13 @@ use crate::{
     voice::{SentenceChunker, SttProvider, TtsEngine},
 };
 
-/// Pinned area while a reply is on its way: live line + spacer + input box (3).
-/// The status line lives in the input box's bottom border.
+/// Pinned area: the live row + spacer + input box (3). The status line lives
+/// in the input box's bottom border. It's the same height idle or busy, so the
+/// input box never moves when a reply starts or ends: when idle, the live row
+/// holds the transcript's last line (see [`App::held`]).
 const CHAT_HEIGHT: u16 = 5;
-/// Pinned area when idle: spacer + input box (3). Dropping the empty live row
-/// keeps exactly one blank line between the last message and the input.
-const IDLE_HEIGHT: u16 = 4;
+/// Kept for readability where the idle state is meant; same as [`CHAT_HEIGHT`].
+const IDLE_HEIGHT: u16 = CHAT_HEIGHT;
 /// Most command-menu rows shown at once.
 const MENU_ROWS: usize = 8;
 /// Tallest the settings editor gets.
@@ -136,7 +137,8 @@ pub async fn run_tui(
     let result = app
         .run(&mut terminal, input_rx, ev_rx, cmd_tx, cancel_tx)
         .await;
-    // Leave the transcript in scrollback; remove the pinned area.
+    // Leave the whole transcript in scrollback; remove the pinned area.
+    let _ = app.flush_all(&mut terminal);
     let _ = terminal.clear();
     let _ = execute!(io::stdout(), DisableBracketedPaste);
     ratatui::restore();
@@ -726,6 +728,10 @@ struct App {
     pending: Vec<Line<'static>>,
     /// Links on those lines, by index into `pending`.
     pending_links: Vec<(usize, Vec<Link>)>,
+    /// The transcript's last line, shown in the live row while idle instead of
+    /// in scrollback, so the pinned area keeps one height (and the input box
+    /// stays put). It moves to scrollback as soon as anything follows it.
+    held: Option<(Line<'static>, Option<Vec<Link>>)>,
     reply: Option<Reply>,
     menu_selected: usize,
     /// Input text the menu was dismissed for (Esc); reopens when it changes.
@@ -785,6 +791,7 @@ impl App {
             height: 24,
             pending: Vec::new(),
             pending_links: Vec::new(),
+            held: None,
             reply: None,
             menu_selected: 0,
             menu_dismissed: None,
@@ -936,12 +943,10 @@ impl App {
         let extra = self.input_rows() - 1;
         let menu = self.menu().len().min(MENU_ROWS) as u16;
         if menu > 0 {
-            // gap + input box + suggestions + gap + key hints.
-            (menu + 6 + extra).min(cap)
-        } else if self.live_active() {
-            CHAT_HEIGHT + extra
+            // live row + gap + input box + suggestions + gap + key hints.
+            (menu + 7 + extra).min(cap)
         } else {
-            IDLE_HEIGHT + extra
+            CHAT_HEIGHT + extra
         }
     }
 
@@ -981,8 +986,44 @@ impl App {
     /// With ratatui's `scrolling-regions` feature this scrolls only the region
     /// above the pinned area, so the input box isn't cleared and redrawn.
     fn flush_pending<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<(), B::Error> {
-        let lines = std::mem::take(&mut self.pending);
-        let links = std::mem::take(&mut self.pending_links);
+        self.flush(terminal, true)
+    }
+
+    /// Pushes everything, including the held line, into scrollback (on exit).
+    fn flush_all<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<(), B::Error> {
+        self.flush(terminal, false)
+    }
+
+    fn flush<B: Backend>(
+        &mut self,
+        terminal: &mut Terminal<B>,
+        hold: bool,
+    ) -> Result<(), B::Error> {
+        let hold = hold && !self.live_active();
+        // The held line stays in the live row until something follows it, or
+        // the live row is needed (a reply starting).
+        if self.pending.is_empty() && (hold && self.held.is_some() || self.held.is_none()) {
+            return Ok(());
+        }
+        let mut lines = std::mem::take(&mut self.pending);
+        let mut links = std::mem::take(&mut self.pending_links);
+        if let Some((line, line_links)) = self.held.take() {
+            lines.insert(0, line);
+            for (i, _) in &mut links {
+                *i += 1;
+            }
+            if let Some(line_links) = line_links {
+                links.push((0, line_links));
+            }
+        }
+        if hold && let Some(line) = lines.pop() {
+            let last = lines.len();
+            let line_links = links
+                .iter()
+                .position(|(i, _)| *i == last)
+                .map(|at| links.remove(at).1);
+            self.held = Some((line, line_links));
+        }
         for (n, chunk) in lines.chunks(32).enumerate() {
             let base = n * 32;
             let chunk = chunk.to_vec();
@@ -1058,6 +1099,7 @@ impl App {
     fn relayout(&mut self) {
         self.pending.clear();
         self.pending_links.clear();
+        self.held = None;
         self.printed_any = false;
         let separated = std::mem::take(&mut self.separated);
         let log = std::mem::take(&mut self.log);
@@ -1754,12 +1796,7 @@ impl App {
         let area = f.area();
         let menu = self.menu();
         let box_height = self.input_rows() + 2;
-        if menu.is_empty() && !self.live_active() {
-            let [_gap, input] =
-                Layout::vertical([Constraint::Length(1), Constraint::Length(box_height)])
-                    .areas(area);
-            self.draw_input(f, input);
-        } else if menu.is_empty() {
+        if menu.is_empty() {
             // A blank row keeps streaming text from touching the input box.
             let [live, _gap, input] = Layout::vertical([
                 Constraint::Length(1),
@@ -1771,7 +1808,8 @@ impl App {
             self.draw_input(f, input);
         } else {
             // Suggestions open below the input, with key hints under them.
-            let [_gap, input, menu_area, _gap2, hints] = Layout::vertical([
+            let [live, _gap, input, menu_area, _gap2, hints] = Layout::vertical([
+                Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Length(box_height),
                 Constraint::Min(1),
@@ -1779,6 +1817,7 @@ impl App {
                 Constraint::Length(1),
             ])
             .areas(area);
+            self.draw_live(f, live);
             self.draw_input(f, input);
             self.draw_menu(f, menu_area, &menu);
             let mut spans = vec![Span::raw(INDENT)];
@@ -1828,6 +1867,8 @@ impl App {
             ));
             spans.push(Span::styled(elapsed, fg(muted())));
             Line::from(spans)
+        } else if let Some((held, _)) = &self.held {
+            held.clone()
         } else {
             Line::default()
         };
@@ -2769,8 +2810,8 @@ mod tests {
         // The viewport sits mid-screen; shrinking cuts off its bottom rows.
         let (mut app, mut terminal) = printed(60, 20, 4);
         let top = terminal.get_frame().area().y;
-        terminal.backend_mut().resize(60, top + 3);
-        app.height = top + 3;
+        terminal.backend_mut().resize(60, top + 4);
+        app.height = top + 4;
         reanchor(&mut terminal).unwrap();
         app.draw_frame(&mut terminal).unwrap();
         assert_anchored(&terminal, 4);
@@ -2875,13 +2916,14 @@ mod tests {
         assert_eq!(app.viewport_height(), IDLE_HEIGHT);
         let text = screen(&app, 120, IDLE_HEIGHT);
         let rows: Vec<&str> = text.lines().collect();
+        // The live row (empty: nothing printed yet), then the gap.
         assert!(
-            rows[0].trim().is_empty(),
-            "one blank row above the input:\n{text}"
+            rows[0].trim().is_empty() && rows[1].trim().is_empty(),
+            "blank rows above the input:\n{text}"
         );
-        assert!(rows[1].contains('╭'), "{text}");
+        assert!(rows[2].contains('╭'), "{text}");
         assert!(
-            rows[3].starts_with('╰'),
+            rows[4].starts_with('╰'),
             "status sits in the border:\n{text}"
         );
         for expected in [
@@ -3024,7 +3066,7 @@ mod tests {
         for c in "/me".chars() {
             app.on_key(key(KeyCode::Char(c)), &cmd_tx, &cancel_tx);
         }
-        assert_eq!(app.viewport_height(), 2 + 6);
+        assert_eq!(app.viewport_height(), 2 + 7);
         let text = screen(&app, 120, app.viewport_height());
         // Input box first, then the suggestions, then the key hints.
         let row_of = |needle: &str| text.lines().position(|l| l.contains(needle)).unwrap();
@@ -3209,6 +3251,8 @@ mod tests {
     fn links_become_osc8_hyperlinks_in_scrollback() {
         let (mut app, mut terminal) = printed(60, 20, 0);
         app.block(Who::Fern, "docs at https://fern.dev/start now");
+        // A later message moves it out of the live row into scrollback.
+        app.block(Who::User, "thanks");
         app.flush_pending(&mut terminal).unwrap();
         let backend = terminal.backend();
         let cells: Vec<String> = backend
@@ -3363,5 +3407,50 @@ mod tests {
             "{:?}",
             transcript(&app)
         );
+    }
+
+    #[test]
+    fn the_input_box_never_jumps_up_during_a_turn() {
+        // At the bottom of the screen (6 messages fill it) and mid-screen (1).
+        for messages in [6, 1] {
+            let (mut app, mut terminal) = printed(60, 14, messages);
+            let (cmds, _rx) = mpsc::unbounded_channel();
+            let height = app.viewport_height();
+            let box_row = |terminal: &Terminal<TestBackend>| {
+                let (_, screen) = rows(terminal);
+                screen.iter().position(|r| r.starts_with('╭')).unwrap()
+            };
+            let mut seen = vec![box_row(&terminal)];
+            let mut frame = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
+                app.flush_pending(terminal).unwrap();
+                assert_eq!(
+                    app.viewport_height(),
+                    height,
+                    "the pinned area keeps its height"
+                );
+                app.draw_frame(terminal).unwrap();
+                seen.push(box_row(terminal));
+            };
+            app.set_input("hi");
+            app.submit(&cmds);
+            frame(&mut app, &mut terminal);
+            app.on_event(Ev::Delta("hello there, ".into()));
+            frame(&mut app, &mut terminal);
+            app.on_event(Ev::Delta(
+                "this reply is long enough to wrap onto more rows".into(),
+            ));
+            frame(&mut app, &mut terminal);
+            app.on_event(Ev::TurnDone(Some(TurnMetrics::default())));
+            frame(&mut app, &mut terminal);
+            assert!(
+                seen.windows(2).all(|w| w[1] >= w[0]),
+                "{messages} messages: box rows {seen:?}"
+            );
+            // Idle again: the last line sits in the live row, one blank above the box.
+            let (_, screen) = rows(&terminal);
+            let at = box_row(&terminal);
+            assert!(screen[at - 1].is_empty(), "{screen:#?}");
+            assert!(!screen[at - 2].is_empty(), "{screen:#?}");
+        }
     }
 }
