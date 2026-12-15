@@ -22,6 +22,12 @@ use super::{
 pub trait Embed: Send + Sync {
     fn embed(&self, text: &str) -> Vec<f32>;
 
+    /// Whether `word` (lowercase) is a word the model knows whole; unknown
+    /// words may be misspellings. Default: every word is known.
+    fn knows_word(&self, _word: &str) -> bool {
+        true
+    }
+
     /// Embeds several texts at once (implementations may batch).
     fn embed_many(&self, texts: &[String]) -> Vec<Vec<f32>> {
         texts.iter().map(|t| self.embed(t)).collect()
@@ -33,20 +39,37 @@ pub trait Embed: Send + Sync {
 #[cfg(feature = "semantic")]
 pub struct StaticEmbedder {
     model: model2vec_rs::model::StaticModel,
+    /// Whole words in the tokenizer's vocabulary.
+    words: std::collections::HashSet<String>,
 }
 
 #[cfg(feature = "semantic")]
 impl StaticEmbedder {
     pub fn load(dir: impl AsRef<Path>) -> Result<Self, String> {
         let dir = dir.as_ref();
-        model2vec_rs::model::StaticModel::from_pretrained(dir, None, Some(true), None)
-            .map(|model| Self { model })
+        let model = model2vec_rs::model::StaticModel::from_pretrained(dir, None, Some(true), None)
             .map_err(|e| {
                 format!(
                     "couldn't load the embedding model from {}: {e}",
                     dir.display()
                 )
+            })?;
+        // Whole-word tokens ("open", "quite"): a word that isn't one may be a typo.
+        let words = std::fs::read_to_string(dir.join("tokenizer.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|t| {
+                t["model"]["vocab"].as_object().map(|v| {
+                    v.keys()
+                        .filter(|k| {
+                            !k.starts_with("##") && k.chars().all(|c| c.is_ascii_alphabetic())
+                        })
+                        .cloned()
+                        .collect()
+                })
             })
+            .unwrap_or_default();
+        Ok(Self { model, words })
     }
 }
 
@@ -58,6 +81,65 @@ impl Embed for StaticEmbedder {
 
     fn embed_many(&self, texts: &[String]) -> Vec<Vec<f32>> {
         self.model.encode(texts)
+    }
+
+    fn knows_word(&self, word: &str) -> bool {
+        self.words.is_empty() || self.words.contains(word)
+    }
+}
+
+/// Spelling fixes for requests, from the words tools are asked with: a word
+/// neither the model nor the tools' examples know ("opne", "timr", "volumn")
+/// becomes the most common example word one edit away (two for long words).
+/// Only the text used to find tools is corrected; arguments keep the user's
+/// words.
+#[derive(Debug, Default, Clone)]
+pub struct Vocabulary {
+    counts: std::collections::HashMap<String, u32>,
+}
+
+impl Vocabulary {
+    pub fn from_texts<'a>(texts: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut counts = std::collections::HashMap::new();
+        for text in texts {
+            for word in text
+                .to_lowercase()
+                .split(|c: char| !c.is_ascii_alphabetic())
+            {
+                if word.len() >= 3 {
+                    *counts.entry(word.to_owned()).or_insert(0) += 1;
+                }
+            }
+        }
+        Self { counts }
+    }
+
+    /// `text` with unknown words corrected (see [`Vocabulary`]).
+    pub fn correct(&self, text: &str, embedder: &dyn Embed) -> String {
+        text.split(' ')
+            .map(|word| {
+                let lower = word.to_lowercase();
+                let plain = lower.chars().all(|c| c.is_ascii_alphabetic());
+                if !plain
+                    || lower.len() < 4
+                    || self.counts.contains_key(&lower)
+                    || embedder.knows_word(&lower)
+                {
+                    return word.to_owned();
+                }
+                let max = if lower.len() >= 7 { 2 } else { 1 };
+                self.counts
+                    .iter()
+                    .filter(|(w, _)| w.len().abs_diff(lower.len()) <= max)
+                    .filter_map(|(w, n)| {
+                        let d = super::fast_router::edit_distance(&lower, w);
+                        (d <= max).then_some((d, std::cmp::Reverse(*n), w))
+                    })
+                    .min()
+                    .map_or_else(|| word.to_owned(), |(_, _, w)| w.clone())
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }
 
@@ -127,6 +209,8 @@ pub struct ToolIndex {
     effect: Option<Head>,
     /// Requests that need no tool.
     chat: Vec<Vec<f32>>,
+    /// Words of all of the above, for fixing misspelled requests.
+    vocabulary: Vocabulary,
 }
 
 /// How much the description counts next to the closest example.
@@ -187,6 +271,7 @@ impl ToolIndex {
         let chat_texts: Vec<String> = chat_examples().iter().map(|t| prepare(t)).collect();
         let chat_count = chat_texts.len();
         let texts: Vec<String> = [example_texts, counter_texts, chat_texts, desc_texts].concat();
+        let vocabulary = Vocabulary::from_texts(texts.iter().map(String::as_str));
         let mut vectors = embedder.embed_many(&texts).into_iter();
         let examples = example_meta
             .into_iter()
@@ -220,6 +305,7 @@ impl ToolIndex {
             descriptions,
             effect,
             chat,
+            vocabulary,
         }
     }
 
@@ -244,7 +330,17 @@ impl ToolIndex {
 
     /// Embeds `request` once, for the scoring methods below.
     pub fn embed(&self, request: &str) -> Vec<f32> {
-        self.embedder.embed(&prepare(request))
+        let text = self
+            .vocabulary
+            .correct(&prepare(request), self.embedder.as_ref());
+        self.embedder.embed(&text)
+    }
+
+    /// `request` as it's read for finding tools: lowercased, shorthand spelled
+    /// out, misspellings fixed ("opne safari" -> "open safari").
+    pub fn corrected(&self, request: &str) -> String {
+        self.vocabulary
+            .correct(&prepare(request), self.embedder.as_ref())
     }
 
     /// Whether `query` reads more like a tool request than small talk (see

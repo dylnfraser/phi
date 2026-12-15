@@ -691,3 +691,24 @@ fn failed_calls_retry_with_the_right_action() {
             .is_none()
     );
 }
+
+#[test]
+#[ignore = "needs weights/potion-base-8M; run with --ignored"]
+fn misspellings_are_fixed_for_finding_tools() {
+    let index = ToolIndex::build(
+        load_embedder("weights/potion-base-8M").unwrap(),
+        tools().iter(),
+    );
+    for (typed, read) in [
+        ("opne safari", "open safari"),
+        ("set a timr for 3 min", "set a timer for 3 min"),
+        ("turn the volumn down", "turn the volume down"),
+        ("remnd me to stretch", "remind me to stretch"),
+        ("whats the wether", "whats the weather"),
+        // Real words and names stay.
+        ("quite loud in here", "quite loud in here"),
+        ("play boygenius", "play boygenius"),
+    ] {
+        assert_eq!(index.corrected(typed), read, "{typed}");
+    }
+}

@@ -2752,7 +2752,8 @@ pub fn near_word(a: &str, b: &str) -> bool {
         && edit_distance(a, b) <= 1
 }
 
-fn edit_distance(a: &str, b: &str) -> usize {
+/// Edits (insert, delete, substitute, swap two neighbors) from `a` to `b`.
+pub fn edit_distance(a: &str, b: &str) -> usize {
     let a: Vec<u8> = a.bytes().collect();
     let b: Vec<u8> = b.bytes().collect();
     let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
