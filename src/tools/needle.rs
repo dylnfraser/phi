@@ -576,6 +576,8 @@ impl Needle {
             NeedleBackend::V2 { .. } => fallback_schema,
         };
 
+        // For argument checks on tools without hand-written ones.
+        let tools_for_checks = self.tools.clone();
         let raw_tool_call = tokio::task::spawn_blocking(move || match backend.as_ref() {
             NeedleBackend::V3(v3) => {
                 let opts = V3Options {
@@ -603,7 +605,7 @@ impl Needle {
                 if !calls.is_empty() {
                     let verdicts: Vec<Option<bool>> = calls
                         .iter()
-                        .map(|c| validate_call(c, &owned_query))
+                        .map(|c| check_call(&tools_for_checks, c, &owned_query))
                         .collect();
                     if config.validate_calls && verdicts.iter().all(Option::is_some) {
                         if verdicts.contains(&Some(false)) {
@@ -796,6 +798,22 @@ impl Needle {
             }
             None => shares_words,
         }
+    }
+
+    /// `call` without optional arguments the user didn't say (see
+    /// [`slots::drop_unsaid`](super::slots::drop_unsaid)).
+    pub fn without_unsaid_args(&self, mut call: ToolCall, query: &str) -> ToolCall {
+        if let Some(tool) = self.tools.get(&call.name) {
+            call.arguments = super::slots::drop_unsaid(tool.as_ref(), call.arguments, query);
+        }
+        call
+    }
+
+    /// Checks a call's arguments against the user's words (see
+    /// [`validate_call`]); tools without hand-written checks are checked by
+    /// their manifests' parameter kinds. `None`: nothing to check by.
+    pub fn check_call(&self, call: &ToolCall, query: &str) -> Option<bool> {
+        check_call(&self.tools, call, query)
     }
 
     /// Whether `text` is clearly small talk, when ranking by meaning (see
@@ -1221,6 +1239,20 @@ fn shorten(text: &str, max: usize) -> String {
         Some(i) => format!("{}…", &cut[..i]),
         None => cut,
     }
+}
+
+/// [`validate_call`], or for tools it has no rules for, the checks their
+/// manifests allow (see [`slots::check_args`](super::slots::check_args)).
+fn check_call(
+    tools: &BTreeMap<String, Arc<dyn Tool>>,
+    call: &ToolCall,
+    query: &str,
+) -> Option<bool> {
+    validate_call(call, query).or_else(|| {
+        tools
+            .get(&call.name)
+            .and_then(|tool| super::slots::check_args(tool.as_ref(), &call.arguments, query))
+    })
 }
 
 /// Whether `value` is taken from the user's words: some word of 3+ letters in

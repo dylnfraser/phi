@@ -661,6 +661,123 @@ fn trim_indices(words: &Words, phrasing: &Phrasing, idx: &[usize]) -> Vec<usize>
     }
 }
 
+/// Drops optional arguments that should come from the user's words but
+/// don't (a city the model added to "do i need a jacket"): the tool then
+/// uses its default rather than something the user never said. Required ones
+/// stay, for [`check_args`] to judge.
+pub fn drop_unsaid(tool: &dyn Tool, mut args: Value, query: &str) -> Value {
+    let manifest = manifest::for_tool(tool);
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let required: Vec<String> = manifest
+        .params_for(action.as_deref())
+        .iter()
+        .filter(|(_, required)| *required)
+        .map(|(name, _)| (*name).to_owned())
+        .collect();
+    let query = query.to_lowercase();
+    let unsaid: Vec<String> = manifest
+        .kinds
+        .iter()
+        .filter(|(name, kind)| {
+            matches!(
+                kind,
+                ParamKind::Query | ParamKind::Song | ParamKind::Place | ParamKind::Person
+            ) && !required.contains(name)
+        })
+        .filter_map(|(name, _)| {
+            let value = args.get(name.as_str())?.as_str()?.to_lowercase();
+            let said = value
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| w.len() >= 3)
+                .any(|w| query.contains(w));
+            (!value.trim().is_empty() && !said).then(|| name.clone())
+        })
+        .collect();
+    if let Some(obj) = args.as_object_mut() {
+        for name in unsaid {
+            obj.remove(&name);
+        }
+    }
+    args
+}
+
+/// Checks a call's arguments by their kinds, for tools without hand-written
+/// checks: the action is one the schema lists; required parameters for it are
+/// given; titles, search words, places, songs, names, and apps come from
+/// `query` (the user's words); dates parse; listed choices are listed; numbers
+/// are numbers. `None` when the tool's manifest declares no kinds or
+/// parameters, so there's nothing to check by.
+pub fn check_args(tool: &dyn Tool, args: &Value, query: &str) -> Option<bool> {
+    use crate::tools::productivity::parse_datetime_input;
+    let manifest = manifest::for_tool(tool);
+    if manifest.kinds.is_empty() && manifest.params.is_empty() {
+        return None;
+    }
+    let schema = tool.schema().parameters();
+    let text = |k: &str| {
+        args.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    let action = text("action");
+    if let Some(listed) = schema["properties"]["action"]["enum"].as_array()
+        && !listed.iter().any(|a| a.as_str() == action)
+    {
+        return Some(false);
+    }
+    let given = |k: &str| args.get(k).is_some_and(|v| !v.is_null() && v != "");
+    if manifest
+        .params_for(action)
+        .iter()
+        .any(|(name, required)| *required && !given(name))
+    {
+        return Some(false);
+    }
+    let query = query.to_lowercase();
+    let from_user = |value: &str| {
+        value
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 3)
+            .any(|w| query.contains(w))
+    };
+    for (name, kind) in &manifest.kinds {
+        if !given(name) {
+            continue;
+        }
+        let value = &args[name.as_str()];
+        let ok = match kind {
+            ParamKind::FreeText
+            | ParamKind::Query
+            | ParamKind::Song
+            | ParamKind::Place
+            | ParamKind::Person
+            | ParamKind::App => text(name).is_some_and(from_user),
+            ParamKind::Datetime | ParamKind::Date => text(name)
+                .is_some_and(|v| parse_datetime_input(v).is_ok() || normalize_when(v).is_some()),
+            ParamKind::Enum => match schema["properties"][name.as_str()]["enum"].as_array() {
+                Some(listed) => listed.contains(value),
+                None => true,
+            },
+            ParamKind::Number | ParamKind::Duration => {
+                value.is_number()
+                    || value
+                        .as_str()
+                        .is_some_and(|v| v.trim().parse::<f64>().is_ok())
+            }
+            ParamKind::Expression | ParamKind::CalendarName | ParamKind::Id => true,
+        };
+        if !ok {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -740,6 +857,68 @@ mod tests {
             fill(&timer, Some("set"), "set a timer for 10 minutes").args["seconds"],
             600
         );
+    }
+
+    #[test]
+    fn checks_a_new_tools_calls_by_kind() {
+        use crate::tools::manifest::{Manifest, ParamKind};
+        let manifest = Manifest {
+            kinds: [
+                ("song".to_owned(), ParamKind::Song),
+                ("when".to_owned(), ParamKind::Datetime),
+            ]
+            .into(),
+            params: [("".to_owned(), vec!["song!".to_owned(), "when".to_owned()])].into(),
+            ..Manifest::default()
+        };
+        let tool = Stub(
+            "karaoke",
+            ToolSchema::new(
+                "karaoke",
+                "Queue a karaoke song.",
+                json!({ "type": "object" }),
+            )
+            .with_manifest(manifest),
+        );
+        let ask = "queue bohemian rhapsody for 9pm";
+        assert_eq!(
+            check_args(
+                &tool,
+                &json!({ "song": "bohemian rhapsody", "when": "9pm" }),
+                ask
+            ),
+            Some(true)
+        );
+        // A song the user didn't say, a time that isn't one, nothing required.
+        assert_eq!(
+            check_args(&tool, &json!({ "song": "yesterday" }), ask),
+            Some(false)
+        );
+        assert_eq!(
+            check_args(
+                &tool,
+                &json!({ "song": "rhapsody", "when": "soonish" }),
+                ask
+            ),
+            Some(false)
+        );
+        assert_eq!(check_args(&tool, &json!({}), ask), Some(false));
+        // Without a manifest there's nothing to check by.
+        let bare = stub("bare", "Something.", json!({}));
+        assert_eq!(check_args(&bare, &json!({}), ask), None);
+    }
+
+    #[test]
+    fn drops_optional_values_nobody_said() {
+        let weather = stub("weather", "Get the weather.", json!({ "location": {} }));
+        let args = drop_unsaid(
+            &weather,
+            json!({ "location": "ohio" }),
+            "do i need a jacket",
+        );
+        assert_eq!(args, json!({}));
+        let args = drop_unsaid(&weather, json!({ "location": "paris" }), "weather in paris");
+        assert_eq!(args, json!({ "location": "paris" }));
     }
 
     #[test]

@@ -1281,6 +1281,7 @@ impl Model {
             .into_iter()
             .map(|call| crate::tools::fast_router::fill_calendar_name(call, grounding))
             .map(|call| without_unsaid_days(call, grounding))
+            .map(|call| self.needle.without_unsaid_args(call, grounding))
             .filter(|call| {
                 // A tool used in the previous turn is what "it" can mean
                 // ("turn it up a little" -> "way too loud, turn it down"),
@@ -1291,7 +1292,7 @@ impl Model {
                     }
                     _ => grounding.to_owned(),
                 };
-                crate::tools::needle::validate_call(call, &context) != Some(false)
+                self.needle.check_call(call, &context) != Some(false)
             })
             .collect()
     }
