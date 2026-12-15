@@ -727,9 +727,24 @@ impl Needle {
             .collect()
     }
 
-    /// Whether any registered tool plausibly relates to `text` (by words).
+    /// Whether any registered tool plausibly relates to `text`: it shares
+    /// words with one, or (when ranking by meaning) it reads more like a tool's
+    /// example requests than small talk ("i can barely hear this").
     pub fn has_relevant_tools(&self, text: &str) -> bool {
-        !is_trivial_query(text) && !rank_tools_lexical(text, self.tools.values()).is_empty()
+        if is_trivial_query(text) {
+            return false;
+        }
+        !rank_tools_lexical(text, self.tools.values()).is_empty()
+            || self
+                .tool_index()
+                .is_some_and(|index| index.looks_like_tool_request(&index.embed(text), None))
+    }
+
+    /// The probability that `text` asks to change something rather than look
+    /// something up, when ranking by meaning (`None` otherwise).
+    pub fn change_probability(&self, text: &str) -> Option<f32> {
+        let index = self.tool_index()?;
+        index.change_probability(&index.embed(text))
     }
 
     /// One line per tool: what Fern can actually do, from the tool schemas.
