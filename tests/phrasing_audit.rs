@@ -198,12 +198,12 @@ async fn everyday_phrasings_reach_the_right_tools() {
     for (request, expected) in CASES {
         let backend: Arc<dyn LlmBackend> =
             Arc::new(fern::OpenAiCompatBackend::new(config.to_backend_config()).unwrap());
-        let mut model = Model::with_components(
-            backend,
-            "you are a helpful assistant.",
-            Needle::without_engine(),
-        )
-        .with_conversational_replies(false);
+        let mut needle = Needle::without_engine();
+        if let Some(embedder) = config.semantic_embedder() {
+            needle = needle.with_embedder(embedder.unwrap());
+        }
+        let mut model = Model::with_components(backend, "you are a helpful assistant.", needle)
+            .with_conversational_replies(false);
         let calls = Arc::new(Mutex::new(Vec::new()));
         for (id, schema) in &schemas {
             model.register_tool(StandIn {

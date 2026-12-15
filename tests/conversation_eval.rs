@@ -495,6 +495,9 @@ fn session() -> Session {
         Arc::new(fern::OpenAiCompatBackend::new(config.to_backend_config()).unwrap());
     let mut needle =
         fern::Needle::load_with_config(&config.weights_path, config.to_needle_config()).unwrap();
+    if let Some(embedder) = config.semantic_embedder() {
+        needle = needle.with_embedder(embedder.unwrap());
+    }
     let calendar = Arc::new(StandInCalendar::new());
     let system = Arc::new(StandInSystem {
         level: Mutex::new(40),
