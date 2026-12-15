@@ -763,10 +763,48 @@ struct App {
     deferred: Option<Ev>,
     /// Messages sent while a turn was running, sent in order once it ends.
     queued: VecDeque<String>,
+    /// What the spinner says this turn, until a tool says what it's doing.
+    thinking: &'static str,
 }
+
+/// What the spinner says while Fern works, one picked at random per turn.
+const THINKING: &[&str] = &[
+    "thinking",
+    "pondering",
+    "mulling it over",
+    "photosynthesizing",
+    "unfurling",
+    "sprouting ideas",
+    "putting down roots",
+    "soaking up the sun",
+    "rustling",
+    "consulting the moss",
+    "rummaging",
+    "noodling",
+    "percolating",
+    "simmering",
+    "tinkering",
+    "untangling",
+    "connecting the dots",
+    "chewing on it",
+    "doing the math",
+    "foraging",
+];
 
 /// Queued messages shown above the input before the rest are summarized.
 const QUEUED_ROWS: usize = 3;
+
+/// A spinner phrase other than `previous`, picked at random.
+fn pick_thinking(previous: &str) -> &'static str {
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos() as usize);
+    let mut i = seed % THINKING.len();
+    if THINKING[i] == previous {
+        i = (i + 1) % THINKING.len();
+    }
+    THINKING[i]
+}
 
 /// Ctrl+R reverse history search.
 #[derive(Clone, Debug, Default)]
@@ -814,6 +852,7 @@ impl App {
             backlog: String::new(),
             deferred: None,
             queued: VecDeque::new(),
+            thinking: THINKING[0],
         }
     }
 
@@ -1464,6 +1503,7 @@ impl App {
     fn start_turn(&mut self) {
         self.busy = true;
         self.turn_started = Instant::now();
+        self.thinking = pick_thinking(self.thinking);
     }
 
     fn on_input(
@@ -1963,7 +2003,7 @@ impl App {
                 Span::raw(" "),
             ];
             spans.extend(shimmer(
-                self.activity.as_deref().unwrap_or("thinking"),
+                self.activity.as_deref().unwrap_or(self.thinking),
                 self.frame,
             ));
             spans.push(Span::styled(elapsed, fg(muted())));
@@ -3581,6 +3621,25 @@ mod tests {
             rx.try_recv().is_err(),
             "nothing queued is sent after stopping"
         );
+    }
+
+    #[test]
+    fn the_spinner_says_something_different_each_turn() {
+        for previous in THINKING {
+            let next = pick_thinking(previous);
+            assert_ne!(next, *previous);
+            assert!(THINKING.contains(&next));
+        }
+        let (cmds, _rx) = mpsc::unbounded_channel();
+        let mut app = sample_app();
+        app.set_input("hi");
+        app.submit(&cmds);
+        let shown = screen(&app, 60, app.viewport_height());
+        assert!(shown.contains(app.thinking), "{shown}");
+        // A running tool says what it's doing instead.
+        app.on_event(Ev::Activity("checking your calendar".into()));
+        let shown = screen(&app, 60, app.viewport_height());
+        assert!(shown.contains("checking your calendar"), "{shown}");
     }
 
     #[test]
