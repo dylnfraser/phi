@@ -42,14 +42,21 @@ or reminders. if their message changes it in any way, even with a single word li
 whatever stays the same. if the message isn't about changing an existing item, or asks \
 to add something new, call no_change";
 
+/// For edits to an item the user names, or their answer to "which one?".
+const NAMED_EDIT_PROMPT: &str = "the user may be changing an existing calendar event or \
+reminder: one they name, or the one they were just asked to pick (an answer like \"the \
+thursday one\"). if so, call the edit function with what they said, in their terms, \
+leaving out whatever stays the same. if the message isn't about changing an existing item, \
+or asks to add something new, call no_change";
+
 /// Messages longer than this aren't quick edits to the item in play.
 const ITEM_EDIT_MAX_WORDS: usize = 12;
 
 /// The one function the item-edit model may call. What changes follows
 /// from which fields are filled in (small models mislabel a separate
 /// "kind of change" field even when the values are right).
-fn item_edit_spec() -> serde_json::Value {
-    json!({
+fn item_edit_spec(named: bool) -> serde_json::Value {
+    let mut spec = json!({
         "type": "function",
         "function": {
             "name": "edit",
@@ -62,12 +69,23 @@ fn item_edit_spec() -> serde_json::Value {
                     "half": { "type": "string", "enum": ["am", "pm"], "description": "when they only say am or pm, morning or evening, with no time, e.g. pm for \"pm\"" },
                     "shift_minutes": { "type": "integer", "description": "to move it by an amount: 30 for \"half an hour later\", -60 for \"an hour earlier\"" },
                     "title": { "type": "string", "description": "the item's name if they name one, e.g. gym for \"make the gym one 8\"" },
+                    "which_day": { "type": "string", "description": "the day of the existing one they mean, if they say, e.g. thursday for \"the thursday one\"" },
+                    "reminder": { "type": "boolean", "description": "true if it's a reminder or task, not a calendar event" },
                     "new_title": { "type": "string", "description": "a new name, e.g. piano lesson for \"call it piano lesson\"" },
                     "delete": { "type": "boolean", "description": "true to remove it" }
                 }
             }
         }
-    })
+    });
+    if !named
+        && let Some(props) = spec
+            .pointer_mut("/function/parameters/properties")
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        props.remove("which_day");
+        props.remove("reminder");
+    }
+    spec
 }
 
 /// The tool picker's answer when no tool fits, or it needs to ask first.
@@ -110,6 +128,19 @@ fn which_item_fix(mut args: serde_json::Value) -> serde_json::Value {
         obj.insert("title".to_owned(), name);
     }
     args
+}
+
+/// What was understood before a "which one?" plus the answer's details.
+fn merge_edit(mut before: serde_json::Value, answer: serde_json::Value) -> serde_json::Value {
+    if let (Some(before), Some(answer)) = (before.as_object_mut(), answer.as_object()) {
+        for (key, value) in answer {
+            let empty = value.is_null() || value == "" || value == &json!(false);
+            if !empty {
+                before.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    before
 }
 
 /// Which item an edit is for: the one in play (by id), unless the user
@@ -377,6 +408,9 @@ pub struct Model {
     last_item_desc: String,
     /// The previous turn's read-only lookups, for "how about now" follow-ups.
     last_reads: Vec<ToolCall>,
+    /// An edit waiting for the user to say which item ("several match"):
+    /// the tool and what was understood so far, merged with their answer.
+    pending_edit: std::sync::Mutex<Option<(String, serde_json::Value)>>,
     /// Turns since the item was last changed; "it" stays in play for a few.
     item_age: u8,
     /// Where every tool call is logged (JSON lines), if anywhere.
@@ -438,6 +472,7 @@ impl Model {
             last_item: None,
             last_item_desc: String::new(),
             last_reads: Vec::new(),
+            pending_edit: std::sync::Mutex::new(None),
             item_age: u8::MAX,
             tool_log: None,
             action_router: ActionRouter::Auto,
@@ -789,9 +824,19 @@ impl Model {
         // Anything else about the item just changed ("pm", "make it the
         // evening one", "an hour later", "the 17th actually"): the model reads
         // it against the item's details.
-        if let Some(call) = self.llm_item_edit(req).await {
+        if let Some((call, understood)) = self.llm_item_edit(req).await {
             let by_title = call.arguments.get("title").is_some();
+            let tool = call.name.clone();
             let executions = self.needle.execute_calls(vec![call]).await?;
+            // "Several match, ask which one": keep what was understood, to
+            // combine with the answer ("the thursday one").
+            if executions
+                .iter()
+                .any(|e| e.output.as_str().contains("ask the user which one"))
+            {
+                *self.pending_edit.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some((tool, understood));
+            }
             // An edit to a named item that doesn't exist was probably
             // something else ("set up a meeting with jo"): route it normally.
             let not_found = executions
@@ -973,32 +1018,61 @@ impl Model {
     /// the time, and returns the change as absolute values, which are applied
     /// to the item by id. `None` when no item is in play, the message isn't
     /// about it, or the server can't help (then routing carries on).
-    async fn llm_item_edit(&self, req: &str) -> Option<ToolCall> {
-        let (tool, id) = self.last_item.clone()?;
-        if !self.item_just_changed(&tool)
-            || !self.llm_tool_calls
+    async fn llm_item_edit(&self, req: &str) -> Option<(ToolCall, serde_json::Value)> {
+        // An unanswered "which one?" is used once, by this message or not at all.
+        let pending = self
+            .pending_edit
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if !self.llm_tool_calls
             || self.action_router == ActionRouter::Needle
             || req.split_whitespace().count() > ITEM_EDIT_MAX_WORDS
             || crate::tools::needle::is_trivial_query(req)
         {
             return None;
         }
-        let kind = if tool == "reminders" {
-            "reminder"
-        } else {
-            "calendar event"
+        let in_play = self
+            .last_item
+            .clone()
+            .filter(|(tool, _)| self.item_just_changed(tool));
+        // Without an item in play or a pending question, only a clear request
+        // to change a named item ("move the gym to 8am", "cancel the yoga").
+        if in_play.is_none() && pending.is_none() && !crate::tools::fast_router::asks_to_edit(req) {
+            return None;
+        }
+        let context = match (&pending, &in_play) {
+            (Some((_, understood)), _) => {
+                format!("[the user was asked which item they meant, for this change: {understood}]")
+            }
+            (None, Some((tool, _))) => {
+                let kind = if tool == "reminders" {
+                    "reminder"
+                } else {
+                    "calendar event"
+                };
+                format!("[the {kind}: {}]", self.last_item_desc)
+            }
+            (None, None) => "[no item in play: the user names the one they mean]".to_owned(),
         };
         let request = format!(
-            "[the {kind}: {}]\n[now: {}]\nmessage: {req}",
-            self.last_item_desc,
+            "{context}\n[now: {}]\nmessage: {req}",
             chrono::Local::now().format("%A %Y-%m-%d %H:%M"),
         );
-        let messages = self.assemble_recent(ITEM_EDIT_PROMPT, Cow::Owned(request), TOOL_HISTORY);
+        let prompt = if pending.is_none() && in_play.is_some() {
+            ITEM_EDIT_PROMPT
+        } else {
+            NAMED_EDIT_PROMPT
+        };
+        let messages = self.assemble_recent(prompt, Cow::Owned(request), TOOL_HISTORY);
         let picker = self.tool_backend.as_ref().unwrap_or(&self.backend);
         // A call is required (enforced by the server's grammar), so it's
         // always well formed: small models otherwise sometimes write the
         // call as text. "Not an edit" is a function too.
-        let tools = serde_json::Value::Array(vec![item_edit_spec(), no_change_spec()]);
+        // Picking among several only makes sense away from the item in play;
+        // offered there, the model fills it for "do thursday" (a new day).
+        let named = prompt == NAMED_EDIT_PROMPT;
+        let tools = serde_json::Value::Array(vec![item_edit_spec(named), no_change_spec()]);
         let turn = tokio::time::timeout(
             SCHEDULE_CHECK_TIMEOUT,
             picker.complete_with_required_tool(&messages, &tools),
@@ -1007,9 +1081,46 @@ impl Model {
         .ok()?
         .ok()??;
         let call = turn.calls.iter().find(|c| c.name == "edit")?;
-        let args = which_item_fix(call.arguments.clone());
-        let target = edit_target(&id, &self.last_item_desc, &args);
-        item_edit_call(&tool, target, &args)
+        let mut args = which_item_fix(call.arguments.clone());
+        // The answer to "which one?" adds to what was understood before.
+        let mut tool = in_play.as_ref().map(|(t, _)| t.clone());
+        if let Some((pending_tool, understood)) = pending {
+            args = merge_edit(understood, args);
+            tool = Some(pending_tool);
+        }
+        let tool = tool.unwrap_or_else(|| {
+            let reminder = args.get("reminder").and_then(serde_json::Value::as_bool) == Some(true);
+            if reminder { "reminders" } else { "calendar" }.to_owned()
+        });
+        if !self.needle.tool_names().contains(&tool) {
+            return None;
+        }
+        let target = match &in_play {
+            Some((in_play_tool, id))
+                if *in_play_tool == tool && args.get("which_day").is_none() =>
+            {
+                edit_target(id, &self.last_item_desc, &args)
+            }
+            // Not the item in play: it must be named.
+            _ => {
+                let title = args
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)?
+                    .trim();
+                if title.is_empty() {
+                    return None;
+                }
+                let mut target = json!({ "title": title });
+                if let Some(day) = args.get("which_day").and_then(serde_json::Value::as_str)
+                    && crate::tools::productivity::parse_datetime_input(day).is_ok()
+                {
+                    target["start"] = json!(day);
+                }
+                target
+            }
+        };
+        let call = item_edit_call(&tool, target, &args)?;
+        Some((call, args))
     }
 
     /// Asks the tool model whether `req` is about the user's schedule, offering

@@ -2708,6 +2708,29 @@ pub fn asks_to_change(text: &str) -> bool {
         || norm.trim_start().starts_with("schedule ")
 }
 
+/// Whether a message asks to change or remove something that already
+/// exists ("move the gym to 8", "cancel the yoga"), as opposed to adding.
+pub fn asks_to_edit(text: &str) -> bool {
+    const EDITS: &[&str] = &[
+        "move",
+        "cancel",
+        "delete",
+        "remove",
+        "rename",
+        "reschedule",
+        "change",
+        "update",
+        "push",
+        "bump",
+        "postpone",
+        "shift",
+        "pull",
+    ];
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| EDITS.contains(&w))
+}
+
 /// For a question about the user's schedule ("what do i have tonight", "am i
 /// free friday", "any meetings tomorrow?"), the calendar read that answers it.
 /// Used when nothing else looked at the calendar, so the reply can't be made

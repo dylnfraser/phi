@@ -4600,3 +4600,53 @@ fn moving_to_a_part_of_the_day_keeps_the_day() {
         assert_eq!((when.date(), when.hour()), (fri_10am.date(), hour), "{raw}");
     }
 }
+
+#[tokio::test]
+async fn which_one_answers_complete_the_waiting_edit() {
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let log = Arc::clone(&seen);
+    let backend = Arc::new(MockBackend::new("which gym, tuesday's or thursday's?"));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    );
+    model.register_tool(FnTool::new(
+        "calendar",
+        ToolSchema::new("calendar", "Add, move, or delete calendar events.", json!({ "type": "object" })),
+        move |args| {
+            log.lock().unwrap().push(args.clone());
+            if args.get("start").is_none() {
+                Err("several calendar events match: gym Tue 7 AM; gym Thu 7 AM. ask the user which one".into())
+            } else {
+                Ok(ToolOutput::Direct("moved 'gym' on Home, Thu Dec 17, 8:00-9:00 AM".into()))
+            }
+        },
+    ));
+    let edit = |args: Value| ToolCall {
+        name: "edit".to_owned(),
+        arguments: args,
+    };
+    *backend.tool_calls.lock().unwrap() = vec![edit(json!({ "title": "gym", "time": "8am" }))];
+    model.prompt("move the gym to 8am").await.unwrap();
+    *backend.tool_calls.lock().unwrap() = vec![edit(json!({ "which_day": "thursday" }))];
+    model.prompt("the thursday one").await.unwrap();
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(
+        calls.last().unwrap(),
+        &json!({ "action": "move", "title": "gym", "start": "thursday", "new_start": "8am" }),
+        "the answer completes the earlier request: {calls:?}"
+    );
+    // The model is told what it's answering.
+    let request = backend
+        .tool_requests
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .unwrap();
+    assert!(
+        request.contains("[the user was asked which item they meant"),
+        "{request}"
+    );
+}
