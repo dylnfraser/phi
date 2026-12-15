@@ -712,3 +712,61 @@ fn misspellings_are_fixed_for_finding_tools() {
         assert_eq!(index.corrected(typed), read, "{typed}");
     }
 }
+
+/// Whether each tool's hand-written instant route could be retired: on every
+/// request (both splits) the route answers right, does the generic fast path
+/// (`confident_call`, any tool) make the same right call, and is it ever wrong
+/// where the route is right?
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs weights/potion-base-8M; run with --ignored --nocapture"]
+async fn route_parity() {
+    let tools = tools();
+    let mut needle = fern::Needle::without_engine()
+        .with_embedder(load_embedder("weights/potion-base-8M").unwrap());
+    for t in &tools {
+        needle.register_tool_arc(Arc::clone(t));
+    }
+    let by_id: BTreeMap<&str, &Arc<dyn Tool>> = tools.iter().map(|t| (t.id(), t)).collect();
+    let judge = |row: &Row, call: &fern::ToolCall| -> bool {
+        row.expect.len() == 1
+            && call_matches(&row.expect[0], &call.name, &call.arguments)
+            && by_id
+                .get(call.name.as_str())
+                .is_some_and(|t| args_match(t.as_ref(), &row.args, &call.arguments).is_empty())
+    };
+    // tool -> (route right, generic also right, generic wrong, generic none)
+    let mut by_tool: BTreeMap<String, (usize, usize, usize, usize)> = BTreeMap::new();
+    let mut notes = Vec::new();
+    for row in rows().iter().filter(|r| r.prev_tool.is_none()) {
+        let Some(FastRoute::ToolCalls(calls)) = try_fast_route(&row.request) else {
+            continue;
+        };
+        let [call] = calls.as_slice() else { continue };
+        if !judge(row, call) {
+            continue;
+        }
+        let entry = by_tool.entry(call.name.clone()).or_default();
+        entry.0 += 1;
+        match needle.confident_call_for(&row.request, None, false, Default::default()) {
+            Some(g) if judge(row, &g) => entry.1 += 1,
+            Some(g) => {
+                entry.2 += 1;
+                notes.push(format!(
+                    "WRONG {:?} -> {}{}",
+                    row.request, g.name, g.arguments
+                ));
+            }
+            None => {
+                entry.3 += 1;
+                notes.push(format!("none  {:?} ({})", row.request, call.name));
+            }
+        }
+    }
+    println!("tool: route right / generic same / generic wrong / generic none");
+    for (tool, (r, same, wrong, none)) in &by_tool {
+        println!("  {tool:<16} {r:>3} {same:>4} {wrong:>4} {none:>4}");
+    }
+    for n in notes {
+        println!("  {n}");
+    }
+}

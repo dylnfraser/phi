@@ -43,7 +43,11 @@ The training split is no longer a fair measure: some tool examples were written 
 ### End to end, against the LLM server
 
 - Phrasing audit: 74 of 74 (69 before tonight's news, research, and page rows).
-- Conversation eval (112 turns in 17 sessions, including memory, outside-text injection, dependent reminders, and list references): 112 of 112 in one full run, 111 in the next ("i'm so tired this morning" read the calendar). The LLM varies from run to run; the gym-renaming turns ("actually make the gym one 8") still fail now and then.
+- Conversation eval (113 turns in 17 sessions, including memory, outside-text injection, dependent reminders, and list references): 113 of 113 in the last two full runs. The LLM varies from run to run; the gym-renaming turns ("actually make the gym one 8") still fail now and then.
+
+### Retiring the hand-written routes (`route_parity`)
+
+A route can go once the generic fast path (`confident_call`, any tool) makes the same right call on every request the route gets right. It doesn't yet: of 132 such requests, the generic path makes the same call on 44, a wrong one on 3 ("add eggs to my reminders" as a list, "its too quiet" as volume down), and none on the rest. Only `system_state` is at parity, on 2 requests. The misses are mostly the action: "open spotify" ranks quit first (the margin check stops it), "set volume to 30" is just under the action margin, and "what's on my screen" ties with system state. So every route stays for now; this report is the check to rerun after improving actions.
 
 ## Small models as the tool picker
 
