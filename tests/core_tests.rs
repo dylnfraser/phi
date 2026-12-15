@@ -4216,4 +4216,14 @@ fn weather_places_and_forecasts_parse() {
         (tokyo.name.as_str(), tokyo.latitude, tokyo.longitude),
         ("Tokyo", 34.23, 139.29)
     );
+    // Weather follow-ups: a time isn't a place.
+    use fern::tools::fast_router::follow_up_route;
+    assert!(follow_up_route("how about now", "weather").is_none());
+    assert!(follow_up_route("and tomorrow?", "weather").is_none());
+    assert_eq!(
+        follow_up_route("what about paris", "weather")
+            .unwrap()
+            .arguments["location"],
+        "paris"
+    );
 }

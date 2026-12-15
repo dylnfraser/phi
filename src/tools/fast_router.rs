@@ -1058,7 +1058,24 @@ pub fn follow_up_route(query: &str, previous_tool: &str) -> Option<ToolCall> {
                     .find_map(|s| norm.starts_with(s).then_some(s.len()))
             })?;
             let location = original.get(idx..)?.trim();
-            (!location.is_empty() && calendar_span(&norm).is_none())
+            // "how about now", "and tomorrow?": a time, not a place.
+            let is_time = matches!(
+                location.to_ascii_lowercase().as_str(),
+                "now"
+                    | "right now"
+                    | "today"
+                    | "tonight"
+                    | "tomorrow"
+                    | "later"
+                    | "this weekend"
+                    | "the weekend"
+                    | "this week"
+                    | "next week"
+                    | "this morning"
+                    | "this afternoon"
+                    | "this evening"
+            ) || crate::tools::productivity::names_a_day(location);
+            (!location.is_empty() && !is_time && calendar_span(&norm).is_none())
                 .then(|| call("weather", json!({ "location": location })))
         }
         "reminders" if norm.contains("else") || norm.contains("more") || norm.contains("other") => {
