@@ -277,6 +277,175 @@ impl Tool for StandInCalendar {
     }
 }
 
+#[derive(Clone, Debug)]
+struct Reminder {
+    id: String,
+    title: String,
+    due: Option<NaiveDateTime>,
+    done: bool,
+}
+
+/// Behaves like the EventKit reminders tool (ids, read-back replies, undo),
+/// backed by a list in memory.
+struct StandInReminders {
+    schema: ToolSchema,
+    items: Mutex<Vec<Reminder>>,
+    undo: UndoSlot,
+}
+
+impl StandInReminders {
+    fn new() -> Self {
+        Self {
+            schema: fern::apple::RemindersTool::new().schema().clone(),
+            items: Mutex::new(Vec::new()),
+            undo: UndoSlot::default(),
+        }
+    }
+
+    fn describe(r: &Reminder) -> String {
+        match r.due {
+            Some(due) => format!("'{}' due {}", r.title, due.format("%a %b %-d, %-I:%M %p")),
+            None => format!("'{}'", r.title),
+        }
+    }
+
+    /// The one open reminder `args` mean, by id or title.
+    fn find(&self, args: &Value) -> Result<usize, String> {
+        let items = self.items.lock().unwrap();
+        if let Some(id) = args["id"].as_str() {
+            return items
+                .iter()
+                .position(|r| r.id == id)
+                .ok_or_else(|| "that reminder no longer exists".to_owned());
+        }
+        let title = args["title"].as_str().unwrap_or("").to_lowercase();
+        let matches: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                let t = r.title.to_lowercase();
+                !r.done && !title.is_empty() && (t.contains(&title) || title.contains(&t))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        match matches.as_slice() {
+            [i] => Ok(*i),
+            [] => Err(format!("no open reminder matches '{title}'")),
+            _ => Err("several reminders match. ask the user which one".to_owned()),
+        }
+    }
+
+    fn run(&self, args: &Value) -> Result<String, String> {
+        match args["action"].as_str().unwrap_or("") {
+            "create" => {
+                let title = args["title"].as_str().ok_or("missing title")?.to_owned();
+                let due = match args["due"].as_str() {
+                    Some(raw) => Some(upcoming(parse_datetime_input(raw)?, raw)),
+                    None => None,
+                };
+                let mut items = self.items.lock().unwrap();
+                let id = format!("r{}", items.len() + 1);
+                let r = Reminder {
+                    id: id.clone(),
+                    title,
+                    due,
+                    done: false,
+                };
+                let text = format!("added reminder {}", Self::describe(&r));
+                items.push(r);
+                self.undo.set(
+                    text.clone(),
+                    "reminders",
+                    json!({ "action": "delete", "id": id }),
+                );
+                Ok(text)
+            }
+            "list" => {
+                let items = self.items.lock().unwrap();
+                let open: Vec<String> = items
+                    .iter()
+                    .filter(|r| !r.done)
+                    .map(Self::describe)
+                    .collect();
+                Ok(if open.is_empty() {
+                    "no reminders".to_owned()
+                } else {
+                    open.join("; ")
+                })
+            }
+            "complete" => {
+                let i = self.find(args)?;
+                let mut items = self.items.lock().unwrap();
+                items[i].done = true;
+                let id = items[i].id.clone();
+                let text = format!("completed {}", Self::describe(&items[i]));
+                self.undo.set(
+                    text.clone(),
+                    "reminders",
+                    json!({ "action": "reopen", "id": id }),
+                );
+                Ok(text)
+            }
+            "reschedule" => {
+                let i = self.find(args)?;
+                let mut items = self.items.lock().unwrap();
+                let old = items[i].due.unwrap_or_else(|| Local::now().naive_local());
+                let due = match (args["due"].as_str(), args["shift_minutes"].as_i64()) {
+                    (Some(raw), _) => resolve_time_near(raw, old)?,
+                    (None, Some(m)) => old + Duration::minutes(m),
+                    _ => return Err("reschedule needs due or shift_minutes".to_owned()),
+                };
+                items[i].due = Some(due);
+                let id = items[i].id.clone();
+                let text = format!("moved reminder {}", Self::describe(&items[i]));
+                self.undo.set(
+                    text.clone(),
+                    "reminders",
+                    json!({ "action": "reschedule", "id": id }),
+                );
+                Ok(text)
+            }
+            "rename" => {
+                let i = self.find(args)?;
+                let new_title = args["new_title"].as_str().ok_or("missing new_title")?;
+                let mut items = self.items.lock().unwrap();
+                let old = std::mem::replace(&mut items[i].title, new_title.to_owned());
+                let id = items[i].id.clone();
+                let text = format!("renamed '{old}' to '{new_title}'");
+                self.undo.set(
+                    text.clone(),
+                    "reminders",
+                    json!({ "action": "rename", "id": id }),
+                );
+                Ok(text)
+            }
+            "delete" => {
+                let i = self.find(args)?;
+                let gone = self.items.lock().unwrap().remove(i);
+                Ok(format!("deleted reminder {}", Self::describe(&gone)))
+            }
+            other => Err(format!("unknown action '{other}'")),
+        }
+    }
+}
+
+impl Tool for StandInReminders {
+    fn id(&self) -> &str {
+        "reminders"
+    }
+    fn schema(&self) -> &ToolSchema {
+        &self.schema
+    }
+    fn take_undo(&self) -> Option<Undo> {
+        self.undo.take()
+    }
+    fn execute(&self, args: Value) -> BoxFuture<'_, Result<ToolOutput, String>> {
+        self.undo.clear();
+        let out = self.run(&args).map(ToolOutput::Direct);
+        Box::pin(async move { out })
+    }
+}
+
 /// A stand-in OS volume: setting 0 mutes, like macOS.
 struct StandInSystem {
     level: Mutex<u8>,
@@ -314,6 +483,7 @@ reply like a quick, warm friend texting back: lowercase, short, no filler.";
 struct Session {
     model: Model,
     calendar: Arc<StandInCalendar>,
+    reminders: Arc<StandInReminders>,
     system: Arc<StandInSystem>,
     /// Fern's latest reply, for checks on what it said.
     reply: Mutex<String>,
@@ -331,6 +501,8 @@ fn session() -> Session {
         muted: Mutex::new(false),
     });
     needle.register_tool_arc(Arc::clone(&calendar) as Arc<dyn Tool>);
+    let reminders = Arc::new(StandInReminders::new());
+    needle.register_tool_arc(Arc::clone(&reminders) as Arc<dyn Tool>);
     needle.register_tool(
         VolumeTool::new().with_backend(Arc::clone(&system) as Arc<dyn SystemBackend>),
     );
@@ -339,6 +511,7 @@ fn session() -> Session {
     Session {
         model,
         calendar,
+        reminders,
         system,
         reply: Mutex::new(String::new()),
     }
@@ -443,6 +616,59 @@ fn events_at(title: &'static str, at: Vec<DayAt>) -> Check {
             Err(format!("want '{title}' at {want:?}, have {events:?}"))
         }
     })
+}
+
+/// An open reminder titled `title` is due at `due` on `day`.
+fn reminder_at(title: &'static str, day: fn() -> chrono::NaiveDate, due: (u32, u32)) -> Check {
+    Box::new(move |s| {
+        let items = s.reminders.items.lock().unwrap();
+        let want = day().and_hms_opt(due.0, due.1, 0).unwrap();
+        match items
+            .iter()
+            .find(|r| r.title.eq_ignore_ascii_case(title) && !r.done)
+        {
+            Some(r) if r.due == Some(want) => Ok(()),
+            _ => Err(format!(
+                "want reminder '{title}' due {want}, have {items:?}"
+            )),
+        }
+    })
+}
+
+/// The reminder titled `title` is done.
+fn reminder_done(title: &'static str) -> Check {
+    Box::new(move |s| {
+        let items = s.reminders.items.lock().unwrap();
+        if items
+            .iter()
+            .any(|r| r.title.eq_ignore_ascii_case(title) && r.done)
+        {
+            Ok(())
+        } else {
+            Err(format!("want '{title}' done, have {items:?}"))
+        }
+    })
+}
+
+/// No reminder is titled `title`.
+fn no_reminder(title: &'static str) -> Check {
+    Box::new(move |s| {
+        let items = s.reminders.items.lock().unwrap();
+        if items.iter().any(|r| r.title.eq_ignore_ascii_case(title)) {
+            Err(format!("'{title}' should be gone, have {items:?}"))
+        } else {
+            Ok(())
+        }
+    })
+}
+
+/// The day "6 pm" with no day means: today if it's still ahead, else tomorrow.
+fn next_6pm_day() -> chrono::NaiveDate {
+    if Local::now().naive_local() <= today().and_hms_opt(18, 0, 0).unwrap() {
+        today()
+    } else {
+        tomorrow()
+    }
 }
 
 /// No event is titled `title`.
@@ -703,6 +929,50 @@ async fn real_sessions_end_in_the_right_state() {
                     has_event("meeting with jo", tomorrow, (10, 30)),
                 ),
                 ("i need to cancel the dentist", no_event("dentist")),
+            ],
+        ),
+        (
+            "a reminder, changed in plain words",
+            vec![
+                (
+                    "remind me to call mom at 6",
+                    reminder_at("call mom", next_6pm_day, (18, 0)),
+                ),
+                (
+                    "make it 7 instead",
+                    reminder_at("call mom", next_6pm_day, (19, 0)),
+                ),
+                (
+                    "actually push it to friday",
+                    reminder_at("call mom", next_friday, (19, 0)),
+                ),
+                (
+                    "rename it to call mom and dad",
+                    reminder_at("call mom and dad", next_friday, (19, 0)),
+                ),
+                ("mark it done", reminder_done("call mom and dad")),
+            ],
+        ),
+        (
+            "reminders by name",
+            vec![
+                (
+                    "remind me to water the plants tomorrow morning",
+                    reminder_at("water the plants", tomorrow, (9, 0)),
+                ),
+                (
+                    "remind me to pay rent on friday at 10am",
+                    reminder_at("pay rent", next_friday, (10, 0)),
+                ),
+                ("thanks", any()),
+                ("what time is it", any()),
+                ("ok", any()),
+                (
+                    "push the plants reminder to the evening",
+                    reminder_at("water the plants", tomorrow, (18, 0)),
+                ),
+                ("i already paid rent", reminder_done("pay rent")),
+                ("delete the plants one", no_reminder("water the plants")),
             ],
         ),
         (
