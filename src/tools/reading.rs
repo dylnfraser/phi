@@ -83,7 +83,26 @@ fn is_local_ip(ip: IpAddr) -> bool {
                 || (v6.segments()[0] & 0xfe00) == 0xfc00
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
                 || v6.to_ipv4_mapped().is_some_and(|v4| is_local_ip(IpAddr::V4(v4)))
+                || embedded_v4(v6).is_some_and(|v4| is_local_ip(IpAddr::V4(v4)))
         }
+    }
+}
+
+/// The IPv4 address inside an IPv6 one that only wraps it: IPv4-compatible
+/// (`::a.b.c.d`), NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`) or 6to4
+/// (`2002::/16`).
+fn embedded_v4(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let s = v6.segments();
+    let o = v6.octets();
+    let last = std::net::Ipv4Addr::new(o[12], o[13], o[14], o[15]);
+    let compatible = s[..6].iter().all(|&x| x == 0) && !(s[6] == 0 && s[7] <= 1);
+    let nat64 = s[0] == 0x64 && s[1] == 0xff9b && (s[2..6].iter().all(|&x| x == 0) || s[2] == 1);
+    if compatible || nat64 {
+        Some(last)
+    } else if s[0] == 0x2002 {
+        Some(std::net::Ipv4Addr::new(o[2], o[3], o[4], o[5]))
+    } else {
+        None
     }
 }
 
@@ -837,10 +856,15 @@ mod tests {
             "http://printer.local/",
             "http://169.254.169.254/latest/meta-data",
             "file:///etc/passwd",
+            "http://[::127.0.0.1]/",
+            "http://[64:ff9b::a9fe:a9fe]/",
+            "http://[64:ff9b:1::c0a8:101]/",
+            "http://[2002:c0a8:0101::1]/",
         ] {
             assert!(refuse_url(&Url::parse(bad).unwrap()).is_some(), "{bad}");
         }
         assert!(refuse_url(&Url::parse("https://93.184.215.14/").unwrap()).is_none());
+        assert!(refuse_url(&Url::parse("https://[64:ff9b::5db8:d70e]/").unwrap()).is_none());
     }
 
     #[test]
