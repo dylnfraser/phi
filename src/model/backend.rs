@@ -170,6 +170,18 @@ pub trait LlmBackend: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// Like [`LlmBackend::complete_with_tools`], but the model must call one
+    /// of `tools` (no text reply), which servers enforce with a grammar, so
+    /// the call is always well formed. Offer a "nothing to do" function for
+    /// the no case. Default: same as `complete_with_tools`.
+    fn complete_with_required_tool<'a>(
+        &'a self,
+        messages: &'a [MessageRef<'a>],
+        tools: &'a Value,
+    ) -> BoxFuture<'a, Result<Option<ToolTurn>, FernError>> {
+        self.complete_with_tools(messages, tools)
+    }
+
     /// Token usage reported for the most recent completion, if the server sent it.
     fn last_usage(&self) -> Option<TokenUsage> {
         None
@@ -653,48 +665,15 @@ impl LlmBackend for OpenAiCompatBackend {
         messages: &'a [MessageRef<'a>],
         tools: &'a Value,
     ) -> BoxFuture<'a, Result<Option<ToolTurn>, FernError>> {
-        Box::pin(async move {
-            // Streamed, so a plain-text answer can be cut off at its first
-            // word: Fern only wants the call, and a text reply here would be
-            // thrown away (it can take seconds to generate).
-            let payload = ToolChatRequest {
-                base: ChatRequest {
-                    model: &self.config.model,
-                    messages,
-                    max_tokens: Some(self.config.max_tokens.unwrap_or(384).min(160)),
-                    stream: true,
-                    cache_prompt: self.config.cache_prompt,
-                    stream_options: None,
-                    extra: &self.config.extra_body,
-                },
-                tools,
-                tool_choice: "auto",
-            };
-            let mut response = self.send(&payload, true).await?;
-            let mut parser = ToolStreamParser::default();
-            let mut buffer = String::new();
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|e| FernError::StreamInterrupted(e.to_string()))?
-            {
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
-                while let Some(pos) = buffer.find('\n') {
-                    let line = buffer[..pos].to_owned();
-                    buffer.drain(..=pos);
-                    match parser.feed(&line) {
-                        ToolStream::More => {}
-                        // Dropping the response closes the connection, which
-                        // stops the server generating.
-                        ToolStream::Text | ToolStream::Done => return Ok(Some(parser.finish())),
-                    }
-                }
-            }
-            if !buffer.is_empty() {
-                parser.feed(&buffer);
-            }
-            Ok(Some(parser.finish()))
-        })
+        Box::pin(self.tool_turn(messages, tools, "auto"))
+    }
+
+    fn complete_with_required_tool<'a>(
+        &'a self,
+        messages: &'a [MessageRef<'a>],
+        tools: &'a Value,
+    ) -> BoxFuture<'a, Result<Option<ToolTurn>, FernError>> {
+        Box::pin(self.tool_turn(messages, tools, "required"))
     }
 
     fn warmup_prefix<'a>(&'a self, system_prompt: &'a str) -> BoxFuture<'a, Result<(), FernError>> {
@@ -791,5 +770,56 @@ impl LlmBackend for OpenAiCompatBackend {
 
     fn model_name(&self) -> &str {
         &self.config.model
+    }
+}
+
+impl OpenAiCompatBackend {
+    /// One streamed tool-calling request (`tool_choice` "auto" or "required").
+    async fn tool_turn(
+        &self,
+        messages: &[MessageRef<'_>],
+        tools: &Value,
+        tool_choice: &'static str,
+    ) -> Result<Option<ToolTurn>, FernError> {
+        // Streamed, so a plain-text answer can be cut off at its first
+        // word: Fern only wants the call, and a text reply here would be
+        // thrown away (it can take seconds to generate).
+        let payload = ToolChatRequest {
+            base: ChatRequest {
+                model: &self.config.model,
+                messages,
+                max_tokens: Some(self.config.max_tokens.unwrap_or(384).min(160)),
+                stream: true,
+                cache_prompt: self.config.cache_prompt,
+                stream_options: None,
+                extra: &self.config.extra_body,
+            },
+            tools,
+            tool_choice,
+        };
+        let mut response = self.send(&payload, true).await?;
+        let mut parser = ToolStreamParser::default();
+        let mut buffer = String::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| FernError::StreamInterrupted(e.to_string()))?
+        {
+            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(pos) = buffer.find('\n') {
+                let line = buffer[..pos].to_owned();
+                buffer.drain(..=pos);
+                match parser.feed(&line) {
+                    ToolStream::More => {}
+                    // Dropping the response closes the connection, which
+                    // stops the server generating.
+                    ToolStream::Text | ToolStream::Done => return Ok(Some(parser.finish())),
+                }
+            }
+        }
+        if !buffer.is_empty() {
+            parser.feed(&buffer);
+        }
+        Ok(Some(parser.finish()))
     }
 }
