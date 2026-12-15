@@ -82,10 +82,39 @@ impl StandInCalendar {
             })
             .map(|(i, _)| i)
             .collect();
+        // Like the real tools: several by title, narrowed by the day (or the
+        // time, within 30 minutes) when one is given.
+        let matches: Vec<usize> = match (matches.len(), at, args["start"].as_str()) {
+            (2.., Some(at), Some(raw)) => {
+                let whole_day = !fern::tools::productivity::has_clock_time(raw);
+                let narrowed: Vec<usize> = matches
+                    .iter()
+                    .copied()
+                    .filter(|&i| {
+                        let e = &events[i];
+                        e.start.date() == at.date()
+                            && (whole_day || (e.start - at).num_minutes().abs() <= 30)
+                    })
+                    .collect();
+                if narrowed.is_empty() {
+                    matches
+                } else {
+                    narrowed
+                }
+            }
+            _ => matches,
+        };
         match matches.as_slice() {
             [i] => Ok(*i),
             [] => Err("no calendar event found".to_owned()),
-            _ => Err("several calendar events match. ask the user which one".to_owned()),
+            _ => Err(format!(
+                "several calendar events match: {}. ask the user which one",
+                matches
+                    .iter()
+                    .map(|&i| Self::describe(&events[i]))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )),
         }
     }
 
@@ -390,6 +419,32 @@ fn has_event(title: &'static str, day: fn() -> chrono::NaiveDate, start: (u32, u
     })
 }
 
+/// Events titled `title` start exactly at these times (any order).
+/// A day, and a start time on it.
+type DayAt = (fn() -> chrono::NaiveDate, (u32, u32));
+
+fn events_at(title: &'static str, at: Vec<DayAt>) -> Check {
+    Box::new(move |s| {
+        let events = s.calendar.events.lock().unwrap();
+        let mut have: Vec<NaiveDateTime> = events
+            .iter()
+            .filter(|e| e.title.eq_ignore_ascii_case(title))
+            .map(|e| e.start)
+            .collect();
+        let mut want: Vec<NaiveDateTime> = at
+            .iter()
+            .map(|(day, (h, m))| day().and_hms_opt(*h, *m, 0).unwrap())
+            .collect();
+        have.sort();
+        want.sort();
+        if have == want {
+            Ok(())
+        } else {
+            Err(format!("want '{title}' at {want:?}, have {events:?}"))
+        }
+    })
+}
+
 /// No event is titled `title`.
 fn no_event(title: &'static str) -> Check {
     Box::new(move |s| {
@@ -417,6 +472,15 @@ fn next_630pm_day() -> chrono::NaiveDate {
     } else {
         tomorrow()
     }
+}
+
+fn next_tuesday() -> chrono::NaiveDate {
+    use chrono::Datelike;
+    let mut d = today() + Duration::days(1);
+    while d.weekday() != chrono::Weekday::Tue {
+        d += Duration::days(1);
+    }
+    d
 }
 
 fn next_wednesday() -> chrono::NaiveDate {
@@ -639,6 +703,31 @@ async fn real_sessions_end_in_the_right_state() {
                     has_event("meeting with jo", tomorrow, (10, 30)),
                 ),
                 ("i need to cancel the dentist", no_event("dentist")),
+            ],
+        ),
+        (
+            "two events with the same name",
+            vec![
+                (
+                    "add gym to my calendar tuesday at 7am",
+                    events_at("gym", vec![(next_tuesday, (7, 0))]),
+                ),
+                (
+                    "add gym to my calendar thursday at 7am",
+                    events_at("gym", vec![(next_tuesday, (7, 0)), (next_thursday, (7, 0))]),
+                ),
+                ("thanks", any()),
+                ("what time is it", any()),
+                ("ok cool", any()),
+                // Which one? Nothing moves until it's clear.
+                (
+                    "move the gym to 8am",
+                    events_at("gym", vec![(next_tuesday, (7, 0)), (next_thursday, (7, 0))]),
+                ),
+                (
+                    "the thursday one",
+                    events_at("gym", vec![(next_tuesday, (7, 0)), (next_thursday, (8, 0))]),
+                ),
             ],
         ),
         (
