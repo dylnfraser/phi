@@ -54,6 +54,7 @@
   },
   "weather": {
     "effect": "read",
+    "external": true,
     "params": {"": ["location"]},
     "kinds": { "location": "place" },
     "examples": [
@@ -70,6 +71,7 @@
   },
   "wikipedia": {
     "effect": "read",
+    "external": true,
     "params": {"": ["topic!"]},
     "kinds": { "topic": "query" },
     "examples": [
@@ -81,6 +83,7 @@
   },
   "web_search": {
     "effect": "read",
+    "external": true,
     "params": {"": ["query!"]},
     "kinds": { "query": "query" },
     "examples": [
@@ -94,6 +97,7 @@
   },
   "git_status": {
     "effect": "read",
+    "external": true,
     "examples": [
       "show git status", "any uncommitted changes", "which branch is this", "what files did i change",
       "is my repo clean", "what's the current branch", "show me modified files in the repo", "anything staged"
@@ -101,6 +105,7 @@
   },
   "shell": {
     "effect": "destructive",
+    "external": true,
     "params": {"": ["command!"]},
     "kinds": { "command": "free_text" },
     "examples": [
@@ -181,6 +186,7 @@
   },
   "file_search": {
     "effect": "read",
+    "external": true,
     "params": {"": ["query!"]},
     "kinds": { "query": "query", "limit": "number" },
     "examples": [
@@ -191,6 +197,7 @@
   },
   "screen_ocr": {
     "effect": "read",
+    "external": true,
     "examples": [
       "what does my screen say", "read what's on screen", "what's this window showing", "read me the text on screen",
       "what does this error mean on my screen", "scan my screen", "what am i looking at"

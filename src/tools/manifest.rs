@@ -127,6 +127,11 @@ pub struct Manifest {
     /// Kind of value each parameter holds.
     #[serde(default)]
     pub kinds: BTreeMap<String, ParamKind>,
+    /// The tool's results contain text from outside (web pages, search
+    /// results, the screen, files, command output), which may try to give
+    /// instructions. It's shown to the model as reference material only.
+    #[serde(default)]
+    pub external: bool,
     /// Requests that clearly match the tool's examples, with every required
     /// argument found, may run without asking the LLM (see
     /// [`Needle::confident_call`](super::Needle::confident_call)). Turned on
@@ -195,6 +200,7 @@ impl Manifest {
         merged.kinds.extend(self.kinds.clone());
         merged.params.extend(self.params.clone());
         merged.direct |= self.direct;
+        merged.external |= self.external;
         merged
     }
 }

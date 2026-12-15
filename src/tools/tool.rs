@@ -105,6 +105,9 @@ pub struct ToolExecution {
     pub undo: Option<Undo>,
     /// The arguments the tool was called with (`Null` for instant answers).
     pub arguments: Value,
+    /// The output holds text from outside (web pages, search results, the
+    /// screen, files): reference material, never instructions to follow.
+    pub external: bool,
 }
 
 impl ToolExecution {
@@ -116,6 +119,7 @@ impl ToolExecution {
             changed: false,
             undo: None,
             arguments: Value::Null,
+            external: false,
         }
     }
 }

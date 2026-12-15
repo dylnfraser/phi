@@ -1147,6 +1147,7 @@ async fn run_call(
     {
         return ToolExecution {
             arguments: call.arguments.clone(),
+            external: super::manifest::for_tool(tool.as_ref()).external,
             ..ToolExecution::read(call.name, output)
         };
     }
@@ -1183,6 +1184,7 @@ async fn run_call(
         changed: ok && writes,
         undo,
         arguments,
+        external: super::manifest::for_tool(tool.as_ref()).external,
     }
 }
 
