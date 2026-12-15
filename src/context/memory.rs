@@ -533,13 +533,36 @@ impl MemoryIndex {
             .entries_snapshot()
             .into_iter()
             .filter(|(_, e)| !e.is_expired_at(now))
+            // Never a secret, whatever it's called.
+            .filter(|(k, _)| {
+                let k = k.to_lowercase();
+                ![
+                    "password", "passcode", "pin", "code", "secret", "ssn", "card", "account",
+                ]
+                .iter()
+                .any(|s| k.contains(s))
+            })
             .map(|(k, e)| (k, e.value))
             .collect();
         let name = |k: &str| k.replace('_', " ").to_lowercase();
-        // By name: "home" -> "home city", "sister" -> "sister".
+        // By name: "home" -> "home city", "sister" -> "sister". After the
+        // reference, only a word for a place may follow ("home city", not
+        // "home wifi password").
+        const PLACE_PARTS: &[&str] = &[
+            "city",
+            "town",
+            "address",
+            "location",
+            "place",
+            "area",
+            "neighborhood",
+            "zip",
+        ];
         if let Some(found) = entries.iter().find(|(k, _)| {
             let n = name(k);
-            n == reference || n.starts_with(&format!("{reference} "))
+            n == reference
+                || n.strip_prefix(&format!("{reference} "))
+                    .is_some_and(|rest| PLACE_PARTS.contains(&rest.trim()))
         }) {
             return Some(found.clone());
         }
