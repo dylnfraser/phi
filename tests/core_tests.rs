@@ -4301,7 +4301,37 @@ async fn edits_to_the_item_just_added_are_understood_by_the_model() {
         &json!({ "action": "move", "id": "e1", "new_start": "pm" })
     );
 
+    // An edit to a named item that doesn't exist falls through to normal
+    // routing (it was probably a request for something new).
+    let before = calendar.calls.lock().unwrap().len();
+    *backend.tool_calls.lock().unwrap() = vec![change(
+        json!({ "title": "meeting with jo", "time": "10am" }),
+    )];
+    model
+        .prompt("set up a meeting with jo tmrw 10am")
+        .await
+        .unwrap();
+    let calls = calendar.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls[before],
+        json!({ "action": "move", "title": "meeting with jo", "new_start": "10am" })
+    );
+    assert!(
+        model
+            .stats()
+            .last_turn
+            .as_ref()
+            .unwrap()
+            .tools_invoked
+            .is_empty(),
+        "the failed edit isn't the answer; normal routing takes the message"
+    );
     // Naming another item edits that one, by title, never the item in play.
+    calendar
+        .events
+        .lock()
+        .unwrap()
+        .push(("e9".into(), "gym".into(), "tomorrow at 7am".into()));
     *backend.tool_calls.lock().unwrap() = vec![change(json!({ "title": "gym", "time": "8" }))];
     model.prompt("actually make the gym one 8").await.unwrap();
     assert_eq!(
@@ -4312,15 +4342,16 @@ async fn edits_to_the_item_just_added_are_understood_by_the_model() {
     *backend.tool_calls.lock().unwrap() =
         vec![change(json!({ "new_title": "gym", "time": "8:00" }))];
     model.prompt("actually make the gym one 8").await.unwrap();
+    // The gym is the item in play now, so it's addressed by id.
     assert_eq!(
         calendar.calls.lock().unwrap().last().unwrap(),
-        &json!({ "action": "move", "title": "gym", "new_start": "8:00" })
+        &json!({ "action": "move", "id": "e9", "new_start": "8:00" })
     );
     *backend.tool_calls.lock().unwrap() = vec![change(json!({ "title": "gym", "delete": true }))];
     model.prompt("cancel the gym").await.unwrap();
     assert_eq!(
         calendar.calls.lock().unwrap().last().unwrap(),
-        &json!({ "action": "delete", "title": "gym" })
+        &json!({ "action": "delete", "id": "e9" })
     );
     // Not about the item: nothing changes.
     let before = calendar.calls.lock().unwrap().len();

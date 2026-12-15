@@ -20,8 +20,8 @@ details from earlier messages. pass dates and times the way the user said them \
 (\"tomorrow at 6pm\", \"thursday at 2pm\"); never add a day or date the user didn't \
 say: a time with no day (\"6:30pm\") is fine as is, it means the next one, so call the \
 tool without asking which day. to change something just added (\"it\", \"that\"), call move/rename/delete with \
-its title. use short titles in the user's words. if something required is missing, reply \
-with one short question instead of calling.";
+its title. use short titles in the user's words. if no tool fits, or something required \
+is missing, call no_tool.";
 
 /// For the schedule check: decide whether the message is about the user's
 /// schedule, and if so read the calendar. Short, so small models call the tool.
@@ -39,7 +39,8 @@ reply with just: no";
 const ITEM_EDIT_PROMPT: &str = "the user just added or changed an item in their calendar \
 or reminders. if their message changes it in any way, even with a single word like \
 \"pm\", call the edit function with what they said, in their terms, leaving out \
-whatever stays the same. if the message isn't about changing it, call no_change";
+whatever stays the same. if the message isn't about changing an existing item, or asks \
+to add something new, call no_change";
 
 /// Messages longer than this aren't quick edits to the item in play.
 const ITEM_EDIT_MAX_WORDS: usize = 12;
@@ -65,6 +66,18 @@ fn item_edit_spec() -> serde_json::Value {
                     "delete": { "type": "boolean", "description": "true to remove it" }
                 }
             }
+        }
+    })
+}
+
+/// The tool picker's answer when no tool fits, or it needs to ask first.
+fn no_tool_spec() -> serde_json::Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "no_tool",
+            "description": "No tool is needed, or details are missing and you'll ask the user.",
+            "parameters": { "type": "object", "properties": {} }
         }
     })
 }
@@ -777,8 +790,17 @@ impl Model {
         // evening one", "an hour later", "the 17th actually"): the model reads
         // it against the item's details.
         if let Some(call) = self.llm_item_edit(req).await {
-            self.set_router("item-edit");
-            return Ok((self.needle.execute_calls(vec![call]).await?, None));
+            let by_title = call.arguments.get("title").is_some();
+            let executions = self.needle.execute_calls(vec![call]).await?;
+            // An edit to a named item that doesn't exist was probably
+            // something else ("set up a meeting with jo"): route it normally.
+            let not_found = executions
+                .iter()
+                .all(|e| e.output.as_str().contains("' error: "));
+            if !(by_title && not_found) {
+                self.set_router("item-edit");
+                return Ok((executions, None));
+            }
         }
         // "what about tomorrow?" after a calendar answer, "and in paris?" after
         // the weather: same tool, new details, decided without a model.
@@ -896,6 +918,11 @@ impl Model {
         if specs.is_empty() {
             return Ok(None);
         }
+        // "No tool" is a function too, and a call is required (enforced by
+        // the server's grammar): small models otherwise sometimes write the
+        // call out as text ("create meeting with jo tomorrow 10:00 AM").
+        let mut specs = specs;
+        specs.push(no_tool_spec());
         let tools = serde_json::Value::Array(specs);
         // A short, focused prompt: the chatty persona makes small models reply
         // in text instead of calling the tool.
@@ -921,10 +948,11 @@ impl Model {
         }
         let messages = self.assemble_recent(TOOL_ROUTER_PROMPT, Cow::Owned(request), TOOL_HISTORY);
         let picker = self.tool_backend.as_ref().unwrap_or(&self.backend);
-        let calls = match picker.complete_with_tools(&messages, &tools).await {
+        let calls = match picker.complete_with_required_tool(&messages, &tools).await {
             Ok(Some(turn)) => turn.calls,
             _ => return Ok(None),
         };
+        let calls: Vec<ToolCall> = calls.into_iter().filter(|c| c.name != "no_tool").collect();
         Ok(Some(self.checked(calls, &grounding)))
     }
 
