@@ -33,7 +33,9 @@ tool for each. if no tool fits, or something required is missing, call no_tool."
 const SCHEDULE_CHECK_PROMPT: &str = "you decide whether the user's last message asks about \
 their own schedule: events, meetings, plans, or free time. if it does, call the calendar \
 tool to read the day or days it means, using [now] to work out dates. if it doesn't \
-(small talk, how they feel, a question about anything else), call no_tool";
+(small talk, how they feel, a question about anything else), call no_tool. saying how \
+they feel or how their day is going is small talk even when it names a time of day \
+(\"what a week\", \"rough night\")";
 
 /// For understanding changes to the item in play. The model only says what
 /// the user meant, in their terms; Fern's date code (the same the tools use
