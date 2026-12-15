@@ -4491,3 +4491,18 @@ fn new_requests_that_mention_a_day_are_not_follow_ups() {
     assert!(follow_up_route("tomorrow?", "calendar").is_some());
     assert!(follow_up_route("what about friday", "calendar").is_some());
 }
+
+#[test]
+fn reasoning_before_a_tool_call_is_cut_off() {
+    use fern::model::backend::{ToolStream, ToolStreamParser};
+    let mut parser = ToolStreamParser::default();
+    let line = |delta: &str| format!("data: {{\"choices\":[{{\"delta\":{delta}}}]}}");
+    assert_eq!(
+        parser.feed(&line("{\"role\":\"assistant\",\"content\":null}")),
+        ToolStream::More
+    );
+    assert_eq!(
+        parser.feed(&line("{\"reasoning_content\":\"1. Analyze\"}")),
+        ToolStream::Reasoning
+    );
+}

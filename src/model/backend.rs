@@ -57,10 +57,16 @@ impl BackendConfig {
             "reasoning_effort".to_owned(),
             Value::String("none".to_owned()),
         );
+        // Templates name the switch differently: Qwen-style `enable_thinking`,
+        // Gemma 4 `thinking`. Templates ignore the key they don't use.
         extra_body.insert(
             "chat_template_kwargs".to_owned(),
-            serde_json::json!({ "enable_thinking": false }),
+            serde_json::json!({ "enable_thinking": false, "thinking": false }),
         );
+        // The switches alone don't stop Gemma 4 reasoning when a tool call is
+        // required and the request is ambiguous (seconds of thought, then no
+        // call); a zero thinking budget does.
+        extra_body.insert("thinking_budget_tokens".to_owned(), serde_json::json!(0));
 
         Self {
             endpoint: "http://localhost:9931/v1/chat/completions".to_owned(),
@@ -313,6 +319,9 @@ pub enum ToolStream {
     More,
     /// The model is answering in text, not calling a tool: stop.
     Text,
+    /// The model started reasoning before calling (thinking it was asked
+    /// not to do): stop, it's slow and may run out of tokens.
+    Reasoning,
     /// The stream ended.
     Done,
 }
@@ -358,6 +367,14 @@ impl ToolStreamParser {
                     _ => {}
                 }
             }
+        }
+        if self.calls.is_empty()
+            && delta
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .is_some_and(|r| !r.trim().is_empty())
+        {
+            return ToolStream::Reasoning;
         }
         if let Some(text) = delta.get("content").and_then(Value::as_str) {
             self.text.push_str(text);
@@ -673,7 +690,15 @@ impl LlmBackend for OpenAiCompatBackend {
         messages: &'a [MessageRef<'a>],
         tools: &'a Value,
     ) -> BoxFuture<'a, Result<Option<ToolTurn>, FernError>> {
-        Box::pin(self.tool_turn(messages, tools, "required"))
+        Box::pin(async move {
+            // Forcing a call sometimes makes the model reason first (seconds,
+            // and it can run out of tokens before calling). The stream is cut
+            // at the first reasoning token and the request asked as usual.
+            match self.tool_turn(messages, tools, "required").await? {
+                None => self.tool_turn(messages, tools, "auto").await,
+                turn => Ok(turn),
+            }
+        })
     }
 
     fn warmup_prefix<'a>(&'a self, system_prompt: &'a str) -> BoxFuture<'a, Result<(), FernError>> {
@@ -814,6 +839,10 @@ impl OpenAiCompatBackend {
                     // Dropping the response closes the connection, which
                     // stops the server generating.
                     ToolStream::Text | ToolStream::Done => return Ok(Some(parser.finish())),
+                    // Only "required" requests are retried; for "auto",
+                    // whatever was assembled is the answer.
+                    ToolStream::Reasoning if tool_choice == "required" => return Ok(None),
+                    ToolStream::Reasoning => return Ok(Some(parser.finish())),
                 }
             }
         }
