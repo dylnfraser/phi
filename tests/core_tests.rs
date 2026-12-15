@@ -5102,3 +5102,28 @@ async fn requests_the_tool_model_works_out_are_learned() {
     );
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn todays_weekday_means_today_while_the_time_is_ahead() {
+    use chrono::NaiveDate;
+    use fern::tools::productivity::parse_datetime_from;
+    // Tuesday Dec 15 2026, 6:30 am.
+    let now = NaiveDate::from_ymd_opt(2026, 12, 15)
+        .unwrap()
+        .and_hms_opt(6, 30, 0)
+        .unwrap();
+    let at = |s: &str| {
+        parse_datetime_from(s, now)
+            .unwrap()
+            .format("%m-%d %H:%M")
+            .to_string()
+    };
+    assert_eq!(at("tuesday at 7am"), "12-15 07:00");
+    assert_eq!(at("tuesday 6am"), "12-22 06:00");
+    assert_eq!(at("tuesday"), "12-22 09:00");
+    assert_eq!(at("next tuesday at 7am"), "12-22 07:00");
+    assert_eq!(at("this tuesday at 8pm"), "12-15 20:00");
+    assert_eq!(at("wednesday at 7am"), "12-16 07:00");
+    assert_eq!(at("next wednesday at 7am"), "12-23 07:00");
+    assert_eq!(at("tuesday morning"), "12-15 09:00");
+}

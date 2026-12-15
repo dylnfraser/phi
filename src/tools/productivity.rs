@@ -492,6 +492,9 @@ fn parse_datetime_ordered(raw: &str, now: NaiveDateTime) -> Result<NaiveDateTime
     let mut default_time = NaiveTime::from_hms_opt(9, 0, 0).unwrap();
     let mut idx = 0usize;
     let mut matched_day = false;
+    // Today's own weekday ("tuesday at 7pm" on a Tuesday): today if that
+    // time is still ahead, otherwise a week from today.
+    let mut same_weekday = false;
 
     let is_next = tokens.get(idx).copied() == Some("next");
     if is_next || tokens.get(idx).copied() == Some("this") {
@@ -540,12 +543,11 @@ fn parse_datetime_ordered(raw: &str, now: NaiveDateTime) -> Result<NaiveDateTime
                     let cur = now.date().weekday().num_days_from_monday() as i64;
                     let tgt = wd.num_days_from_monday() as i64;
                     let mut diff = (tgt - cur).rem_euclid(7);
-                    if diff == 0 || is_next {
-                        if diff == 0 {
-                            diff = 7;
-                        } else if is_next && diff < 7 {
-                            diff += 7;
-                        }
+                    if diff == 0 {
+                        same_weekday = !is_next;
+                        diff = 7;
+                    } else if is_next {
+                        diff += 7;
                     }
                     date += chrono::Duration::days(diff);
                     matched_day = true;
@@ -559,10 +561,18 @@ fn parse_datetime_ordered(raw: &str, now: NaiveDateTime) -> Result<NaiveDateTime
     if !time_part.is_empty() {
         if let Some(parsed_time) = parse_natural_time(&time_part) {
             let parsed_time = day_part.map_or(parsed_time, |part| part.apply(parsed_time));
+            let today = now.date().and_time(parsed_time);
+            if same_weekday && today > now {
+                return Ok(today);
+            }
             return Ok(date.and_time(parsed_time));
         }
     } else if matched_day {
         let time = day_part.map_or(default_time, DayPart::default_time);
+        let today = now.date().and_time(time);
+        if same_weekday && day_part.is_some() && today > now {
+            return Ok(today);
+        }
         return Ok(date.and_time(time));
     }
 
