@@ -9,6 +9,7 @@
 //! reply streams in; Ctrl+C cancels the reply in progress.
 
 use std::{
+    collections::VecDeque,
     io,
     sync::Arc,
     time::{Duration, Instant},
@@ -760,7 +761,12 @@ struct App {
     backlog: String,
     /// A finished turn waiting for its backlog to be shown.
     deferred: Option<Ev>,
+    /// Messages sent while a turn was running, sent in order once it ends.
+    queued: VecDeque<String>,
 }
+
+/// Queued messages shown above the input before the rest are summarized.
+const QUEUED_ROWS: usize = 3;
 
 /// Ctrl+R reverse history search.
 #[derive(Clone, Debug, Default)]
@@ -807,6 +813,7 @@ impl App {
             smooth: false,
             backlog: String::new(),
             deferred: None,
+            queued: VecDeque::new(),
         }
     }
 
@@ -903,6 +910,7 @@ impl App {
                         Err(_) => break,
                     }
                 }
+                self.send_queued(&cmds);
                 dirty = true;
                 continue;
             }
@@ -942,12 +950,44 @@ impl App {
         // The input box grows with its text; the constants assume one line.
         let extra = self.input_rows() - 1;
         let menu = self.menu().len().min(MENU_ROWS) as u16;
+        let queued = self.queued_rows();
         if menu > 0 {
             // live row + gap + input box + suggestions + gap + key hints.
-            (menu + 7 + extra).min(cap)
+            (menu + 7 + extra + queued).min(cap)
         } else {
-            CHAT_HEIGHT + extra
+            (CHAT_HEIGHT + extra + queued).min(cap.max(CHAT_HEIGHT + extra))
         }
+    }
+
+    /// Rows for queued messages: up to [`QUEUED_ROWS`], plus one for "+N more".
+    fn queued_rows(&self) -> u16 {
+        let n = self.queued.len();
+        (n.min(QUEUED_ROWS) + usize::from(n > QUEUED_ROWS)) as u16
+    }
+
+    /// Sends the next queued message once the running turn has finished and
+    /// its reply is fully shown.
+    fn send_queued(&mut self, cmds: &UnboundedSender<Cmd>) {
+        if self.live_active() || self.editor.is_some() || self.confirm.is_some() {
+            return;
+        }
+        if let Some(next) = self.queued.pop_front() {
+            self.dispatch(next, cmds);
+        }
+    }
+
+    /// Stopping a turn doesn't send what was queued behind it: those
+    /// messages go back into the input box to edit or send again.
+    fn unqueue_into_input(&mut self) {
+        if self.queued.is_empty() {
+            return;
+        }
+        let mut parts: Vec<String> = self.queued.drain(..).collect();
+        let typed = self.input_text();
+        if !typed.trim().is_empty() {
+            parts.push(typed);
+        }
+        self.set_input(&parts.join("\n"));
     }
 
     /// Columns available for text inside the input box (borders and padding).
@@ -1378,14 +1418,6 @@ impl App {
         if trimmed.is_empty() {
             return;
         }
-        if self.busy {
-            self.block(
-                Who::System,
-                "still working on the last message (ctrl+c to stop it)",
-            );
-            self.separate_early();
-            return;
-        }
         if self.history.last().map(String::as_str) != Some(trimmed) {
             self.history.push(trimmed.to_owned());
             self.save_history_entry(trimmed);
@@ -1394,7 +1426,17 @@ impl App {
         let trimmed = trimmed.to_owned();
         self.set_input("");
         self.menu_dismissed = None;
+        // While a turn runs (or the one before it is still being shown),
+        // messages wait their turn instead of being turned away.
+        if self.live_active() || !self.queued.is_empty() {
+            self.queued.push_back(trimmed);
+            return;
+        }
+        self.dispatch(trimmed, cmds);
+    }
 
+    /// Runs a submitted message: a slash command or a prompt for the model.
+    fn dispatch(&mut self, trimmed: String, cmds: &UnboundedSender<Cmd>) {
         match parse_slash_command(&trimmed) {
             Some(SlashCommand::Exit) => self.quit = true,
             Some(SlashCommand::Config) => {
@@ -1407,18 +1449,21 @@ impl App {
             }
             Some(cmd) => {
                 self.separate_early();
-                self.busy = true;
-                self.turn_started = Instant::now();
+                self.start_turn();
                 let _ = cmds.send(Cmd::Slash(cmd));
             }
             None => {
                 self.block(Who::User, &trimmed);
                 self.separate_early();
-                self.busy = true;
-                self.turn_started = Instant::now();
+                self.start_turn();
                 let _ = cmds.send(Cmd::Prompt(trimmed));
             }
         }
+    }
+
+    fn start_turn(&mut self) {
+        self.busy = true;
+        self.turn_started = Instant::now();
     }
 
     fn on_input(
@@ -1521,6 +1566,7 @@ impl App {
             KeyCode::Char('c') if ctrl => {
                 if self.busy {
                     let _ = cancel.send(());
+                    self.unqueue_into_input();
                 } else if !self.input.is_empty() {
                     self.set_input("");
                 } else {
@@ -1571,6 +1617,7 @@ impl App {
             KeyCode::Esc => {
                 if self.busy {
                     let _ = cancel.send(());
+                    self.unqueue_into_input();
                 } else {
                     self.set_input("");
                 }
@@ -1802,14 +1849,17 @@ impl App {
         let area = f.area();
         let menu = self.menu();
         let box_height = self.input_rows() + 2;
+        let queued_height = self.queued_rows();
         if menu.is_empty() {
             // A blank row keeps streaming text from touching the input box.
-            let [live, _gap, input] = Layout::vertical([
+            let [queued, live, _gap, input] = Layout::vertical([
+                Constraint::Length(queued_height),
                 Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Length(box_height),
             ])
             .areas(area);
+            self.draw_queued(f, queued);
             self.draw_live(f, live);
             self.draw_input(f, input);
         } else {
@@ -1835,6 +1885,51 @@ impl App {
             ]));
             f.render_widget(Paragraph::new(Line::from(spans)), hints);
         }
+    }
+
+    /// Messages waiting for the running turn to finish, oldest first.
+    fn draw_queued(&self, f: &mut Frame, area: Rect) {
+        if area.height == 0 {
+            return;
+        }
+        let width = (area.width as usize)
+            .saturating_sub(INDENT.len() + 9)
+            .max(8);
+        let mut lines: Vec<Line> = self
+            .queued
+            .iter()
+            .take(QUEUED_ROWS)
+            .map(|text| {
+                let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let shown = if one_line.width() > width {
+                    let mut cut = String::new();
+                    for c in one_line.chars() {
+                        if cut.width() + c.width().unwrap_or(0) + 1 > width {
+                            break;
+                        }
+                        cut.push(c);
+                    }
+                    format!("{}…", cut.trim_end())
+                } else {
+                    one_line
+                };
+                Line::from(vec![
+                    Span::raw(INDENT),
+                    Span::styled("queued ", fg(subtle())),
+                    Span::styled(shown, fg(muted())),
+                ])
+            })
+            .collect();
+        if self.queued.len() > QUEUED_ROWS {
+            lines.push(Line::from(vec![
+                Span::raw(INDENT),
+                Span::styled(
+                    format!("+{} more", self.queued.len() - QUEUED_ROWS),
+                    fg(muted()),
+                ),
+            ]));
+        }
+        f.render_widget(Paragraph::new(lines), area);
     }
 
     /// One line above the input: the streaming reply's current row, a shell
@@ -3424,6 +3519,67 @@ mod tests {
         assert_eq!(
             describe_turn(&with_calls),
             "├─ calendar · delete \"piano\"\n├─ media_control · play · failed\n└─ 1.2s"
+        );
+    }
+
+    #[test]
+    fn messages_sent_while_busy_wait_their_turn() {
+        let (cmds, mut rx) = mpsc::unbounded_channel();
+        let mut app = sample_app();
+        app.set_input("first");
+        app.submit(&cmds);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Prompt(p)) if p == "first"));
+        // Sent while the first is running: queued and shown, not sent.
+        app.set_input("second");
+        app.submit(&cmds);
+        app.set_input("third");
+        app.submit(&cmds);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(app.input_text(), "");
+        let shown = screen(&app, 60, app.viewport_height());
+        assert!(shown.contains("queued second"), "{shown}");
+        assert!(shown.contains("queued third"), "{shown}");
+
+        // Nothing goes out until the turn is over.
+        app.send_queued(&cmds);
+        assert!(rx.try_recv().is_err());
+        app.on_event(Ev::Delta("done".into()));
+        app.on_event(Ev::TurnDone(None));
+        app.send_queued(&cmds);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Prompt(p)) if p == "second"));
+        assert!(app.busy);
+        assert!(
+            transcript(&app).ends_with("❯ second\n"),
+            "{:?}",
+            transcript(&app)
+        );
+        // One at a time.
+        assert!(rx.try_recv().is_err());
+        app.on_event(Ev::TurnDone(None));
+        app.send_queued(&cmds);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Prompt(p)) if p == "third"));
+        assert!(app.queued.is_empty());
+    }
+
+    #[test]
+    fn stopping_a_turn_puts_queued_messages_back_in_the_input() {
+        let (cmds, mut rx) = mpsc::unbounded_channel();
+        let (cancel, mut cancelled) = mpsc::unbounded_channel();
+        let mut app = sample_app();
+        app.set_input("first");
+        app.submit(&cmds);
+        app.set_input("second");
+        app.submit(&cmds);
+        app.set_input("half typed");
+        press(&mut app, key(KeyCode::Esc), &cmds, &cancel);
+        assert!(cancelled.try_recv().is_ok());
+        assert_eq!(app.input_text(), "second\nhalf typed");
+        app.on_event(Ev::TurnCancelled);
+        app.send_queued(&cmds);
+        let _ = rx.try_recv(); // "first"
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing queued is sent after stopping"
         );
     }
 
