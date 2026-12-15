@@ -395,6 +395,15 @@ fn next_630pm_day() -> chrono::NaiveDate {
     }
 }
 
+fn next_thursday() -> chrono::NaiveDate {
+    use chrono::Datelike;
+    let mut d = today() + Duration::days(1);
+    while d.weekday() != chrono::Weekday::Thu {
+        d += Duration::days(1);
+    }
+    d
+}
+
 fn next_friday() -> chrono::NaiveDate {
     use chrono::Datelike;
     let mut d = today() + Duration::days(1);
@@ -552,6 +561,41 @@ async fn real_sessions_end_in_the_right_state() {
                     event_is("piano lesson", "work", (20, 0), (21, 0)),
                 ),
                 ("remove it", no_events()),
+            ],
+        ),
+        (
+            "corrections in plain words",
+            vec![
+                (
+                    "add piano at 6 to my work calendar tmr",
+                    event_on("piano", "work", tomorrow, (18, 0), (19, 0)),
+                ),
+                (
+                    "no wait, 6 in the morning",
+                    event_on("piano", "work", tomorrow, (6, 0), (7, 0)),
+                ),
+                ("pm", event_on("piano", "work", tomorrow, (18, 0), (19, 0))),
+                (
+                    "make it start half an hour later",
+                    event_on("piano", "work", tomorrow, (18, 30), (19, 30)),
+                ),
+                (
+                    "hmm actually do thursday",
+                    event_on("piano", "work", next_thursday, (18, 30), (19, 30)),
+                ),
+                // Not edits: the event stays put.
+                (
+                    "how long do piano lessons usually take",
+                    event_on("piano", "work", next_thursday, (18, 30), (19, 30)),
+                ),
+                (
+                    "nice, i'm excited",
+                    event_on("piano", "work", next_thursday, (18, 30), (19, 30)),
+                ),
+                (
+                    "what's 15% of 84",
+                    event_on("piano", "work", next_thursday, (18, 30), (19, 30)),
+                ),
             ],
         ),
         (
