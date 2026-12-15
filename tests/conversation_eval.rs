@@ -588,6 +588,34 @@ async fn real_sessions_end_in_the_right_state() {
             ],
         ),
         (
+            "sloppy everyday requests",
+            vec![
+                (
+                    "pls put dentist on my calendar for friday 2pm",
+                    has_event("dentist", next_friday, (14, 0)),
+                ),
+                ("whats the time", any()),
+                ("thx", any()),
+                ("how r u", any()),
+                (
+                    "can you bump my dentist appt to 3:30",
+                    has_event("dentist", next_friday, (15, 30)),
+                ),
+                (
+                    "set up a meeting with jo tmrw 10am",
+                    has_event("meeting with jo", tomorrow, (10, 0)),
+                ),
+                ("cool thanks", any()),
+                ("what time is it", any()),
+                ("ok", any()),
+                (
+                    "push the meeting with jo back 30 min",
+                    has_event("meeting with jo", tomorrow, (10, 30)),
+                ),
+                ("i need to cancel the dentist", no_event("dentist")),
+            ],
+        ),
+        (
             "editing events by name",
             vec![
                 (
