@@ -1430,7 +1430,12 @@ impl Model {
             "called ",
         ];
         let lower = req.to_lowercase();
+        let asks = [
+            "did", "have", "has", "is", "was", "do", "does", "should", "can",
+        ]
+        .contains(&lower.split_whitespace().next().unwrap_or(""));
         if !DONE.iter().any(|w| lower.contains(w))
+            || asks
             || lower.trim_end().ends_with('?')
             || crate::tools::fast_router::mentions_clock_time(&lower)
             || crate::tools::fast_router::asks_to_edit(&lower)
