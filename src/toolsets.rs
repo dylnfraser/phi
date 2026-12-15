@@ -146,6 +146,8 @@ fn toolset_tools(
             Arc::new(WeatherTool::new()),
             Arc::new(WikipediaTool::new()),
             Arc::new(WebSearchTool::new().with_backend(config.search_backend())),
+            Arc::new(crate::tools::ReadPageTool::new()),
+            Arc::new(crate::tools::NewsTool::new(config.news_feeds.clone())),
         ],
         Toolset::Dev => vec![
             Arc::new(GitStatusTool::new(workdir.to_path_buf())),

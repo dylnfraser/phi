@@ -89,11 +89,35 @@
     "examples": [
       "search for best running shoes 2026", "look up flights to denver", "google the nearest pharmacy",
       "what time does target close", "find reviews for the new iphone", "what's happening in the world today",
-      "latest tech news", "who won the game last night", "what's the stock price of apple",
+      "who won the game last night", "what's the stock price of apple",
       "search how to fix a leaky faucet", "when does the new marvel movie come out", "find a good thai place nearby",
-      "what are today's top headlines", "search the web for rust async tutorials", "is the bridge closed today",
+      "search the web for rust async tutorials", "is the bridge closed today",
       "price of bitcoin right now"
     ]
+  },
+  "read_page": {
+    "effect": "read",
+    "external": true,
+    "params": {"": ["url!", "question"]},
+    "kinds": { "question": "query" },
+    "examples": [
+      "read this article https://example.com/story", "summarize the page at nytimes.com/2026/climate",
+      "what does that link say", "open the second result and tell me what it says", "read me the first one",
+      "more on the third headline", "what does example.com/guide say", "give me the gist of that page",
+      "tell me more about number 2", "read the article about the storm"
+    ]
+  },
+  "news": {
+    "effect": "read",
+    "external": true,
+    "params": {"": ["topic"]},
+    "kinds": { "topic": "query" },
+    "examples": [
+      "what's the news today", "any big news", "headlines please", "what's going on in the world",
+      "catch me up on the news", "news about the election", "any news on climate change", "tech news",
+      "what happened today", "sports headlines", "anything new with the stock market", "top stories right now"
+    ],
+    "counter": ["no news is good news", "i have some news for you"]
   },
   "git_status": {
     "effect": "read",

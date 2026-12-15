@@ -73,6 +73,7 @@ Run `fern --doctor` to see the effective toolsets, backends, and hotkey.
 | `conversational_tools` | `FERN_CONVERSATIONAL_TOOLS` | `["calendar", "reminders", "file_search", "memory", "notes"]` | Which tools' instant answers get phrased by the LLM (`all` for every tool). Exact results like math, timers, volume, and media stay verbatim by default: they're instant, and the LLM can't alter them. |
 | `toolsets` | `FERN_TOOLSETS` | every toolset available on this platform | Any of `core`, `web`, `dev`, `system`, `apple`, `caldav` (`macos` is an alias for `apple`). Unknown or unavailable names are skipped with a warning. If two toolsets provide the same tool id, the later one wins. |
 | `disabled_tools` | `FERN_DISABLED_TOOLS` | none | Tool ids to leave out, e.g. `["shell", "screen_ocr"]`. |
+| `news_feeds` | | BBC, NPR, the Guardian | News feeds (RSS, Atom, or JSON Feed addresses) the `news` tool reads. The same story from several feeds is shown once. |
 | `media_player` | `FERN_MEDIA_PLAYER` | macOS: `Music`; Linux: active MPRIS player | Default player for `media_control` when a request doesn't name one. On Linux this is a `playerctl` player name (`spotify`, `firefox`, `vlc`). Ignored on Windows. |
 | `ocr_backend` | `FERN_OCR_BACKEND` | `auto` | `auto` (Apple Vision on macOS, built-in Windows OCR on Windows, else Tesseract), `vision`, `windows`, or `tesseract`. |
 | `search_backend` | `FERN_SEARCH_BACKEND` | `duckduckgo` | `duckduckgo` (HTML results + Instant Answers, no key) or `searxng`. |

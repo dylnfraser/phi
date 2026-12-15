@@ -135,7 +135,7 @@ const CASES: &[(&str, &[&str])] = &[
     // search and facts
     ("who is the ceo of nvidia", &["web_search|wikipedia"]),
     ("search for cheap flights to boston", &["web_search"]),
-    ("whats the latest news", &["web_search"]),
+    ("whats the latest news", &["news|web_search"]),
     ("look up the population of japan", &["web_search|wikipedia"]),
     // math
     ("whats 15% of 84", &["calculator"]),

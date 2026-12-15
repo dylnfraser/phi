@@ -95,6 +95,8 @@ pub struct FernConfig {
     pub toolsets: Vec<String>,
     /// Tool ids to skip registering (e.g. `["shell", "screen_ocr"]`).
     pub disabled_tools: Vec<String>,
+    /// News feeds (RSS, Atom, or JSON Feed) for the `news` tool; empty: a few general ones.
+    pub news_feeds: Vec<String>,
 }
 
 impl Default for FernConfig {
@@ -155,6 +157,7 @@ impl Default for FernConfig {
             ],
             toolsets: crate::toolsets::Toolset::available_names(),
             disabled_tools: Vec::new(),
+            news_feeds: Vec::new(),
         }
     }
 }
@@ -439,6 +442,7 @@ impl FernConfig {
             "context_providers" => self.context_providers = parse_list(raw_val.trim()),
             "toolsets" => self.toolsets = parse_list(raw_val.trim()),
             "disabled_tools" => self.disabled_tools = parse_list(raw_val.trim()),
+            "news_feeds" => self.news_feeds = parse_list(raw_val.trim()),
             _ => return false,
         }
         true

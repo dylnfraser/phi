@@ -457,6 +457,14 @@ async fn report() {
                         .add(ok);
                 }
             }
+            if !tools_covered(row, &sem_ids[..3 + k - 1]) {
+                misses.push(format!(
+                    "not in top 3: want {} got {:?}  {:?}",
+                    row.expect.join("+"),
+                    &sem_ids[..3],
+                    row.request
+                ));
+            }
             if !tools_covered(row, &sem_ids[..k]) {
                 misses.push(format!(
                     "want {:<28} got {:<14} {:.2}  {:?}{}",

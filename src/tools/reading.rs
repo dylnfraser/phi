@@ -1,0 +1,677 @@
+//! Reading the web: whole pages (`read_page`) and news headlines from feeds
+//! (`news`). Both return text from outside, which Fern shows the model as
+//! reference material only (see the `external` manifest flag).
+//!
+//! Pages are fetched only from public http(s) addresses: local and private
+//! addresses are refused before connecting and after every redirect, so a
+//! page can't steer Fern at services on this machine or its network.
+
+use std::{
+    net::{IpAddr, ToSocketAddrs},
+    sync::Mutex,
+    time::Duration,
+};
+
+use reqwest::{Client, Url, redirect};
+use serde_json::{Value, json};
+
+use crate::{
+    BoxFuture,
+    tools::{Tool, ToolOutput, ToolSchema},
+};
+
+/// Links from the latest search results or headlines, so "read the second
+/// one" can name a page by its place in the list.
+static RECENT_LINKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Remembers `links` (in order) as the latest list the user saw.
+pub fn remember_links(links: Vec<String>) {
+    *RECENT_LINKS.lock().unwrap_or_else(|p| p.into_inner()) = links;
+}
+
+/// The link at a place in the latest list: "2", "#2", "second", "the 2nd one".
+pub fn recent_link(reference: &str) -> Option<String> {
+    let r = reference.trim().to_lowercase();
+    let r = r
+        .trim_start_matches("the ")
+        .trim_end_matches(" one")
+        .trim_start_matches('#');
+    const ORDINALS: [&str; 10] = [
+        "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
+        "tenth",
+    ];
+    let n = r
+        .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+        .parse::<usize>()
+        .ok()
+        .or_else(|| ORDINALS.iter().position(|o| *o == r).map(|i| i + 1))
+        .or_else(|| (r == "last").then(|| RECENT_LINKS.lock().map_or(0, |l| l.len())))?;
+    RECENT_LINKS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(n.checked_sub(1)?)
+        .cloned()
+}
+
+/// Whether `ip` is on this machine or a private network.
+fn is_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                // Carrier-grade NAT (100.64.0.0/10), used by some VPNs.
+                || (v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]))
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                // Unique local (fc00::/7) and link-local (fe80::/10).
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6.to_ipv4_mapped().is_some_and(|v4| is_local_ip(IpAddr::V4(v4)))
+        }
+    }
+}
+
+/// Why `url` can't be read, if it can't: not http(s), or on this machine or
+/// a private network (by name or by any address the name resolves to).
+pub fn refuse_url(url: &Url) -> Option<String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Some(format!(
+            "only web pages can be read, not {}: links",
+            url.scheme()
+        ));
+    }
+    let host = url
+        .host_str()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".lan")
+        || host.ends_with(".home.arpa")
+    {
+        return Some(format!("{host} is on this computer or its network"));
+    }
+    let literal = host.trim_start_matches('[').trim_end_matches(']');
+    let addrs: Vec<IpAddr> = match literal.parse::<IpAddr>() {
+        Ok(ip) => vec![ip],
+        Err(_) => (host.as_str(), url.port_or_known_default().unwrap_or(443))
+            .to_socket_addrs()
+            .map(|a| a.map(|s| s.ip()).collect())
+            .unwrap_or_default(),
+    };
+    addrs
+        .into_iter()
+        .any(is_local_ip)
+        .then(|| format!("{host} is on this computer or its network"))
+}
+
+/// The most a page may be, and how long fetching it may take.
+const MAX_PAGE_BYTES: usize = 3_000_000;
+/// About how much of a page reaches the model (in characters).
+const MAX_PAGE_TEXT: usize = 6_000;
+
+fn reading_client() -> Client {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(12))
+        .user_agent("Mozilla/5.0 (compatible; fern-assistant/0.1)")
+        // Each hop is checked like the first address.
+        .redirect(redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                attempt.error("too many redirects")
+            } else if let Some(why) = refuse_url(attempt.url()) {
+                attempt.error(why)
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
+async fn fetch_text(client: &Client, url: &Url) -> Result<(String, String), String> {
+    if let Some(why) = refuse_url(url) {
+        return Err(why);
+    }
+    let resp = client
+        .get(url.clone())
+        .send()
+        .await
+        .map_err(|e| format!("couldn't open {url}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("{url} returned {}", resp.status()));
+    }
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+    if !content_type.is_empty()
+        && !["html", "xml", "text", "rss", "atom", "json"]
+            .iter()
+            .any(|t| content_type.contains(t))
+    {
+        return Err(format!("{url} isn't a web page ({content_type})"));
+    }
+    let final_url = resp.url().to_string();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("couldn't read {url}: {e}"))?;
+    if bytes.len() > MAX_PAGE_BYTES {
+        return Err(format!("{url} is too big to read"));
+    }
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), final_url))
+}
+
+/// Where an HTML redirect page sends the reader (`<meta http-equiv="refresh"
+/// content="0; url=...">`), resolved against `base`.
+pub fn meta_refresh(html: &str, base: &Url) -> Option<Url> {
+    let lower = html.to_lowercase();
+    let at = lower
+        .find("http-equiv=\"refresh\"")
+        .or_else(|| lower.find("http-equiv='refresh'"))?;
+    let tag_start = lower[..at].rfind('<')?;
+    let tag_end = at + lower[at..].find('>')?;
+    let tag = &html[tag_start..tag_end];
+    let content_at = tag.to_lowercase().find("content=")? + "content=".len();
+    let content = tag[content_at..].trim_start_matches(['"', '\'']);
+    let content = &content[..content.find(['"', '\'']).unwrap_or(content.len())];
+    let url_at = content.to_lowercase().find("url=")? + "url=".len();
+    base.join(content[url_at..].trim()).ok()
+}
+
+/// Pages with less readable text than this (characters) are reported as
+/// empty: summarizing a cookie wall or a "loading..." shell invents content.
+const MIN_PAGE_TEXT: usize = 200;
+
+/// A page's readable parts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Page {
+    pub title: String,
+    pub site: Option<String>,
+    pub byline: Option<String>,
+    pub published: Option<String>,
+    /// Paragraphs of the main text.
+    pub paragraphs: Vec<String>,
+}
+
+/// The main text of `html` (navigation, ads, and footers left out).
+pub fn extract_page(html: &str, url: Option<&str>) -> Result<Page, String> {
+    let mut readability = dom_smoothie::Readability::new(html, url, None)
+        .map_err(|e| format!("couldn't read the page: {e}"))?;
+    let article = readability
+        .parse()
+        .map_err(|e| format!("couldn't find the page's text: {e}"))?;
+    let paragraphs: Vec<String> = article
+        .text_content
+        .split('\n')
+        .map(|p| p.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|p| p.chars().filter(|c| c.is_alphanumeric()).count() >= 20)
+        .collect();
+    Ok(Page {
+        title: article.title.trim().to_owned(),
+        site: article.site_name.filter(|s| !s.trim().is_empty()),
+        byline: article.byline.filter(|s| !s.trim().is_empty()),
+        published: article.published_time.filter(|s| !s.trim().is_empty()),
+        paragraphs,
+    })
+}
+
+fn words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The page as text for the model: its details, then the opening paragraphs
+/// and (with a `question`) the paragraphs sharing the most words with it, in
+/// page order, up to [`MAX_PAGE_TEXT`] characters.
+pub fn page_text(page: &Page, url: &str, question: Option<&str>) -> String {
+    let mut out = format!("title: {}\nurl: {url}", page.title);
+    for (label, value) in [
+        ("site", &page.site),
+        ("by", &page.byline),
+        ("published", &page.published),
+    ] {
+        if let Some(v) = value {
+            out.push_str(&format!("\n{label}: {}", v.trim()));
+        }
+    }
+    let asked: Vec<String> = question.map(words).unwrap_or_default();
+    let mut order: Vec<usize> = (0..page.paragraphs.len()).collect();
+    if !asked.is_empty() {
+        let score = |i: &usize| {
+            let p = words(&page.paragraphs[*i]);
+            asked.iter().filter(|w| p.contains(w)).count()
+        };
+        // The first two paragraphs set the scene; then the best matches.
+        let (lead, rest) = order.split_at(order.len().min(2));
+        let mut rest = rest.to_vec();
+        rest.sort_by_key(|i| std::cmp::Reverse(score(i)));
+        order = lead.iter().copied().chain(rest).collect();
+    }
+    let mut kept = Vec::new();
+    let mut used = 0;
+    for i in order {
+        let len = page.paragraphs[i].len();
+        if used + len > MAX_PAGE_TEXT && !kept.is_empty() {
+            continue;
+        }
+        used += len;
+        kept.push(i);
+    }
+    kept.sort_unstable();
+    out.push_str("\n\n");
+    let text: Vec<&str> = kept.iter().map(|&i| page.paragraphs[i].as_str()).collect();
+    out.push_str(&text.join("\n\n"));
+    if kept.len() < page.paragraphs.len() {
+        out.push_str("\n\n(parts of the page left out)");
+    }
+    out
+}
+
+/// Reads a web page: its title, site, date, and main text.
+pub struct ReadPageTool {
+    schema: ToolSchema,
+    client: Client,
+}
+
+impl Default for ReadPageTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReadPageTool {
+    pub fn new() -> Self {
+        Self {
+            schema: ToolSchema::new(
+                "read_page",
+                "Read a web page and return its main text, to summarize it or answer questions about it.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "url": {
+                            "type": "string",
+                            "description": "The page's address, or its number in the latest search results or headlines (\"2\")"
+                        },
+                        "question": {
+                            "type": "string",
+                            "description": "What the user wants to know from the page, if anything"
+                        }
+                    },
+                    "required": ["url"]
+                }),
+            ),
+            client: reading_client(),
+        }
+    }
+}
+
+impl Tool for ReadPageTool {
+    fn id(&self) -> &str {
+        "read_page"
+    }
+
+    fn schema(&self) -> &ToolSchema {
+        &self.schema
+    }
+
+    fn execute(&self, args: Value) -> BoxFuture<'_, Result<ToolOutput, String>> {
+        Box::pin(async move {
+            let given = args["url"].as_str().unwrap_or("").trim().to_owned();
+            if given.is_empty() {
+                return Err("missing 'url'".to_owned());
+            }
+            let address = recent_link(&given).unwrap_or(given);
+            let address = if address.contains("://") {
+                address
+            } else {
+                format!("https://{address}")
+            };
+            let url =
+                Url::parse(&address).map_err(|_| format!("'{address}' isn't a web address"))?;
+            let (mut html, mut final_url) = fetch_text(&self.client, &url).await?;
+            // A redirect page ("click here to be redirected"): follow it once.
+            if let Ok(base) = Url::parse(&final_url)
+                && let Some(next) = meta_refresh(&html, &base)
+            {
+                (html, final_url) = fetch_text(&self.client, &next).await?;
+            }
+            let page = extract_page(&html, Some(&final_url))?;
+            let text_len: usize = page.paragraphs.iter().map(String::len).sum();
+            if text_len < MIN_PAGE_TEXT {
+                return Err(format!(
+                    "{final_url} has almost no readable text (it may need a browser to load, or be behind a login)"
+                ));
+            }
+            Ok(ToolOutput::Context(page_text(
+                &page,
+                &final_url,
+                args["question"].as_str(),
+            )))
+        })
+    }
+}
+
+/// Feeds read when the user hasn't set `news_feeds`: general news from
+/// several sources.
+pub const DEFAULT_NEWS_FEEDS: &[&str] = &[
+    "https://feeds.bbci.co.uk/news/rss.xml",
+    "https://feeds.npr.org/1001/rss.xml",
+    "https://www.theguardian.com/world/rss",
+];
+
+/// One headline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Headline {
+    pub title: String,
+    pub link: String,
+    pub source: String,
+    pub summary: String,
+    /// Seconds since 1970, when the feed says.
+    pub published: Option<i64>,
+}
+
+/// The headlines in a feed (RSS, Atom, or JSON Feed).
+pub fn parse_feed(body: &str, fallback_source: &str) -> Vec<Headline> {
+    let Ok(feed) = feed_rs::parser::parse(body.as_bytes()) else {
+        return Vec::new();
+    };
+    let source = feed
+        .title
+        .map(|t| t.content.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| fallback_source.to_owned());
+    feed.entries
+        .into_iter()
+        .filter_map(|e| {
+            let title = e.title?.content.trim().to_owned();
+            let link = e.links.first()?.href.clone();
+            let summary = e
+                .summary
+                .map(|s| strip_tags(&s.content))
+                .unwrap_or_default();
+            let published = e.published.or(e.updated).map(|t| t.timestamp().as_second());
+            (!title.is_empty()).then(|| Headline {
+                title,
+                link,
+                source: source.clone(),
+                summary,
+                published,
+            })
+        })
+        .collect()
+}
+
+fn strip_tags(html: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Headlines about `topic` (all of them without one), newest first, with the
+/// same story from several sources kept once.
+pub fn pick_headlines(mut all: Vec<Headline>, topic: Option<&str>, max: usize) -> Vec<Headline> {
+    let wanted = topic.map(words).unwrap_or_default();
+    if !wanted.is_empty() {
+        all.retain(|h| {
+            let text = words(&format!("{} {}", h.title, h.summary));
+            // "parks" finds "park", "election" finds "elections".
+            wanted.iter().any(|w| {
+                text.iter().any(|t| {
+                    t == w
+                        || (t.len().min(w.len()) >= 4
+                            && (t.starts_with(w.as_str()) || w.starts_with(t.as_str())))
+                })
+            })
+        });
+    }
+    all.sort_by_key(|h| std::cmp::Reverse(h.published.unwrap_or(0)));
+    let mut kept: Vec<Headline> = Vec::new();
+    for h in all {
+        let these = words(&h.title);
+        let same_story = kept.iter().any(|k| {
+            let those = words(&k.title);
+            let shared = these.iter().filter(|w| those.contains(w)).count();
+            let smaller = these.len().min(those.len()).max(1);
+            shared * 10 >= smaller * 6
+        });
+        if !same_story {
+            kept.push(h);
+        }
+        if kept.len() == max {
+            break;
+        }
+    }
+    kept
+}
+
+/// The latest headlines from news feeds, optionally about a topic.
+pub struct NewsTool {
+    schema: ToolSchema,
+    client: Client,
+    feeds: Vec<String>,
+}
+
+impl NewsTool {
+    /// Reads `feeds` (RSS, Atom, or JSON Feed addresses); empty for the defaults.
+    pub fn new(feeds: Vec<String>) -> Self {
+        let feeds = if feeds.is_empty() {
+            DEFAULT_NEWS_FEEDS.iter().map(|f| (*f).to_owned()).collect()
+        } else {
+            feeds
+        };
+        Self {
+            schema: ToolSchema::new(
+                "news",
+                "Get the latest news headlines from news feeds, optionally about a topic.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "topic": {
+                            "type": "string",
+                            "description": "What the news should be about, if the user said (\"climate\", \"the election\")"
+                        }
+                    }
+                }),
+            ),
+            client: reading_client(),
+            feeds,
+        }
+    }
+}
+
+impl Tool for NewsTool {
+    fn id(&self) -> &str {
+        "news"
+    }
+
+    fn schema(&self) -> &ToolSchema {
+        &self.schema
+    }
+
+    fn execute(&self, args: Value) -> BoxFuture<'_, Result<ToolOutput, String>> {
+        Box::pin(async move {
+            let topic = args["topic"]
+                .as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty());
+            // All feeds at once; one that's slow or down is skipped.
+            let mut fetches = tokio::task::JoinSet::new();
+            for feed in self.feeds.clone() {
+                let client = self.client.clone();
+                fetches.spawn(async move {
+                    let Ok(url) = Url::parse(&feed) else {
+                        return Vec::new();
+                    };
+                    let host = url.host_str().unwrap_or(&feed).to_owned();
+                    match fetch_text(&client, &url).await {
+                        Ok((body, _)) => parse_feed(&body, &host),
+                        Err(_) => Vec::new(),
+                    }
+                });
+            }
+            let mut all: Vec<Headline> = Vec::new();
+            while let Some(done) = fetches.join_next().await {
+                all.extend(done.unwrap_or_default());
+            }
+            if all.is_empty() {
+                return Err("couldn't reach any news feeds".to_owned());
+            }
+            let picked = pick_headlines(all, topic, 8);
+            if picked.is_empty() {
+                return Ok(ToolOutput::Context(format!(
+                    "no headlines about '{}' right now",
+                    topic.unwrap_or("")
+                )));
+            }
+            remember_links(picked.iter().map(|h| h.link.clone()).collect());
+            let now = chrono::Utc::now().timestamp();
+            let lines: Vec<String> = picked
+                .iter()
+                .enumerate()
+                .map(|(i, h)| {
+                    let age = h
+                        .published
+                        .map(|t| {
+                            let mins = (now - t).max(0) / 60;
+                            if mins < 60 {
+                                format!(", {mins} min ago")
+                            } else if mins < 48 * 60 {
+                                format!(", {} h ago", mins / 60)
+                            } else {
+                                format!(", {} days ago", mins / 1440)
+                            }
+                        })
+                        .unwrap_or_default();
+                    format!("{}. {} ({}{age})", i + 1, h.title, h.source)
+                })
+                .collect();
+            Ok(ToolOutput::Context(format!(
+                "headlines{}:\n{}\n(to read one, call read_page with its number)",
+                topic.map(|t| format!(" about {t}")).unwrap_or_default(),
+                lines.join("\n")
+            )))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_local_and_private_addresses() {
+        for bad in [
+            "http://localhost:8080/admin",
+            "http://127.0.0.1/",
+            "http://192.168.1.1/",
+            "http://10.0.0.5/x",
+            "http://[::1]/",
+            "http://printer.local/",
+            "http://169.254.169.254/latest/meta-data",
+            "file:///etc/passwd",
+        ] {
+            assert!(refuse_url(&Url::parse(bad).unwrap()).is_some(), "{bad}");
+        }
+        assert!(refuse_url(&Url::parse("https://93.184.215.14/").unwrap()).is_none());
+    }
+
+    #[test]
+    fn extracts_the_main_text() {
+        let html = r#"<html><head><title>Lease terms explained</title></head><body>
+            <nav>Home | About | Contact</nav>
+            <article><h1>Lease terms explained</h1>
+            <p>A lease is a contract between a landlord and a tenant that sets the rent, the length of the stay, and the rules for both sides.</p>
+            <p>Most leases require a security deposit, usually one month of rent, which is returned when you move out if there is no damage.</p>
+            <p>Breaking a lease early often means paying a fee, though many states require landlords to try to find a new tenant first.</p>
+            </article><footer>Copyright 2026</footer></body></html>"#;
+        let page = extract_page(html, Some("https://example.com/lease")).unwrap();
+        assert!(
+            page.paragraphs
+                .iter()
+                .any(|p| p.contains("security deposit"))
+        );
+        assert!(!page.paragraphs.iter().any(|p| p.contains("Copyright")));
+        let text = page_text(
+            &page,
+            "https://example.com/lease",
+            Some("what about the deposit"),
+        );
+        assert!(text.starts_with("title: Lease terms explained\nurl: https://example.com/lease"));
+        assert!(text.contains("security deposit"));
+    }
+
+    #[test]
+    fn reads_feeds_and_keeps_each_story_once() {
+        let rss = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Daily News</title>
+            <item><title>City council approves new park</title><link>https://n.example/park</link>
+              <pubDate>Mon, 14 Dec 2026 10:00:00 GMT</pubDate><description>&lt;p&gt;The plan passed 7-2.&lt;/p&gt;</description></item>
+            <item><title>Storm brings snow to the region</title><link>https://n.example/storm</link>
+              <pubDate>Mon, 14 Dec 2026 12:00:00 GMT</pubDate></item>
+            </channel></rss>"#;
+        let mut items = parse_feed(rss, "n.example");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].source, "Daily News");
+        assert_eq!(items[0].summary, "The plan passed 7-2.");
+        // The same story from another feed.
+        items.push(Headline {
+            title: "Storm brings heavy snow to region".into(),
+            link: "https://other.example/storm".into(),
+            source: "Other".into(),
+            summary: String::new(),
+            published: Some(0),
+        });
+        let picked = pick_headlines(items.clone(), None, 8);
+        assert_eq!(picked.len(), 2);
+        assert_eq!(picked[0].title, "Storm brings snow to the region");
+        let park = pick_headlines(items, Some("parks"), 8);
+        assert_eq!(park.len(), 1);
+    }
+
+    #[test]
+    fn follows_html_redirect_pages() {
+        let base = Url::parse("https://blog.example/2024/post.html").unwrap();
+        let html = r#"<html><head><meta http-equiv="refresh" content="0; url=/posts/real-post/"></head><body>Click here</body></html>"#;
+        assert_eq!(
+            meta_refresh(html, &base).unwrap().as_str(),
+            "https://blog.example/posts/real-post/"
+        );
+        assert!(meta_refresh("<html><body>hi</body></html>", &base).is_none());
+    }
+
+    #[test]
+    fn names_pages_by_their_place_in_the_last_list() {
+        remember_links(vec!["https://a.example".into(), "https://b.example".into()]);
+        assert_eq!(recent_link("2").as_deref(), Some("https://b.example"));
+        assert_eq!(
+            recent_link("the second one").as_deref(),
+            Some("https://b.example")
+        );
+        assert_eq!(recent_link("#1").as_deref(), Some("https://a.example"));
+        assert_eq!(recent_link("last").as_deref(), Some("https://b.example"));
+        assert_eq!(recent_link("https://c.example"), None);
+    }
+}

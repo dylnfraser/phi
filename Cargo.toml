@@ -26,6 +26,8 @@ unicode-width = { version = "0.2", optional = true }
 rustyline = { version = "19.0.0", default-features = false }
 # Static embeddings for routing by meaning (the `semantic` feature).
 model2vec-rs = { version = "0.6", default-features = false, features = ["fancy-regex"], optional = true }
+dom_smoothie = "0.20"
+feed-rs = "3"
 
 [target.'cfg(unix)'.dependencies]
 # Reading the terminal's reply to the background-color query (theme detection).

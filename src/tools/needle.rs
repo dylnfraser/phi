@@ -1203,7 +1203,7 @@ pub fn result_ttl(call: &ToolCall) -> Option<Duration> {
         return None;
     }
     let secs = match call.name.as_str() {
-        "weather" | "web_search" => 600,
+        "weather" | "web_search" | "news" | "read_page" => 600,
         "wikipedia" => 86_400,
         "calendar" | "reminders" | "file_search" => 60,
         _ => return None,
@@ -1662,7 +1662,10 @@ pub fn is_read_only_call(call: &ToolCall) -> bool {
         "media_control" => action == "current",
         "volume" => action == "get",
         "memory" => matches!(action, "list" | "stale"),
-        _ => false,
+        // Other tools: as their manifests say.
+        name => {
+            super::manifest::builtin(name).is_some_and(|m| !m.effect_of(&call.arguments).changes())
+        }
     }
 }
 

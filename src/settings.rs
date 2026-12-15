@@ -237,6 +237,13 @@ pub const SETTINGS: &[SettingSpec] = &[
         "Tool ids to leave out (e.g. shell, screen_ocr).",
     ),
     spec(
+        "news_feeds",
+        "Tools",
+        List,
+        false,
+        "News feeds (RSS, Atom, or JSON Feed addresses) for headlines; empty: BBC, NPR, and the Guardian.",
+    ),
+    spec(
         "search_backend",
         "Tools",
         Choice(&["duckduckgo", "searxng"]),
@@ -407,6 +414,7 @@ impl FernConfig {
                 .unwrap_or_default(),
             "toolsets" => list(&self.toolsets),
             "disabled_tools" => list(&self.disabled_tools),
+            "news_feeds" => list(&self.news_feeds),
             "search_backend" => self.search_backend.clone(),
             "searxng_url" => opt(&self.searxng_url),
             "media_player" => opt(&self.media_player),

@@ -6,6 +6,7 @@ pub mod heads;
 pub mod manifest;
 pub mod needle;
 pub mod productivity;
+pub mod reading;
 pub mod semantic;
 pub mod slots;
 pub mod system;
@@ -19,6 +20,7 @@ pub use fast_router::{FastRoute, follow_up_route, try_fast_route};
 pub use manifest::{Effect, Manifest, ParamKind};
 pub use needle::{Needle, NeedleConfig};
 pub use productivity::{TimerTool, fuzzy_match_title};
+pub use reading::{NewsTool, ReadPageTool};
 pub use system::{
     AppLauncherTool, FileSearchTool, MediaControlTool, ScreenOcrTool, SystemStateTool, VolumeTool,
 };

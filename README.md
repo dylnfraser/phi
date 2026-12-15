@@ -161,7 +161,7 @@ On macOS, the first Calendar/Reminders request shows the system permission promp
 | Toolset | Tools | Platforms | Mode |
 |---|---|---|---|
 | `core` | `calculator` (`abacus`), `memory` (tiers & TTL), `timer` (async timers + desktop notifications), instant clock/date | all | Direct |
-| `web` | `weather` (`wttr.in`), `wikipedia`, `web_search` (DuckDuckGo or SearXNG) | all | LLM context |
+| `web` | `weather` (`wttr.in`), `wikipedia`, `web_search` (DuckDuckGo or SearXNG), `read_page` (a page's main text; public addresses only), `news` (headlines from RSS/Atom feeds) | all | LLM context |
 | `dev` | `git_status`, `shell` (destructive blocklist + approval: a y/n prompt in the terminal UI) | all | LLM context |
 | `system` | `volume`, `media_control`, `system_state`, `app_control`, `file_search`, `screen_ocr` | macOS, Linux, Windows | Direct (`screen_ocr`: LLM context) |
 | `apple` | `shortcuts`, `calendar` (view a day or range; add, move, delete; find events by title or time), `reminders` (add, list, complete, reschedule, delete), `notes` (create, search, read, append) | macOS (`macos` feature) | Direct |

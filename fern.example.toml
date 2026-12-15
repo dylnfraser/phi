@@ -60,6 +60,8 @@ conversational_tools = ["calendar", "reminders", "file_search", "memory", "notes
 # caldav = calendar & reminders on any CalDAV server (needs the caldav_* keys below)
 toolsets = ["core", "web", "dev", "system", "apple", "caldav"]
 disabled_tools = []
+# News feeds for headlines (RSS, Atom, or JSON Feed). Empty: BBC, NPR, and the Guardian.
+# news_feeds = ["https://feeds.bbci.co.uk/news/rss.xml"]
 
 # Default player for media_control: "Music"/"Spotify" on macOS, an MPRIS name like "spotify" on Linux.
 # media_player = "Spotify"

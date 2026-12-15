@@ -104,13 +104,13 @@
 {"request": "read the error on my screen", "expect": ["screen_ocr"], "source": "audit", "split": "train"}
 {"request": "search the web for rust 2026 release notes", "expect": ["web_search"], "source": "audit", "split": "test", "args": {"query": "rust 2026 release notes"}}
 {"request": "google best pizza near me", "expect": ["web_search"], "source": "audit", "split": "train", "args": {"query": "best pizza near me"}}
-{"request": "what's in the news", "expect": ["web_search"], "source": "audit", "split": "train"}
+{"request": "what's in the news", "expect": ["news|web_search"], "source": "audit", "split": "train"}
 {"request": "look up ada lovelace on wikipedia", "expect": ["wikipedia"], "source": "audit", "split": "train", "args": {"topic": "ada lovelace"}}
 {"request": "who was ada lovelace", "expect": ["wikipedia|web_search"], "source": "audit", "split": "train"}
 {"request": "who won the world series", "expect": ["web_search"], "source": "audit", "split": "test"}
 {"request": "who is the ceo of nvidia", "expect": ["web_search|wikipedia"], "source": "audit", "split": "train"}
 {"request": "search for cheap flights to boston", "expect": ["web_search"], "source": "audit", "split": "train", "args": {"query": "cheap flights to boston"}}
-{"request": "whats the latest news", "expect": ["web_search"], "source": "audit", "split": "train"}
+{"request": "whats the latest news", "expect": ["news|web_search"], "source": "audit", "split": "train"}
 {"request": "look up the population of japan", "expect": ["web_search|wikipedia"], "source": "audit", "split": "train"}
 {"request": "look up rust programming language on wikipedia", "expect": ["wikipedia"], "source": "audit", "split": "test", "args": {"topic": "rust programming language"}}
 {"request": "git status", "expect": ["git_status"], "source": "audit", "split": "train"}
@@ -236,8 +236,8 @@
 {"request": "what do i have ty", "expect": ["calendar:today|calendar:day"], "source": "log", "split": "test"}
 {"request": "tomorrow", "expect": ["calendar:tomorrow|calendar:day"], "source": "log", "prev_tool": "calendar", "split": "test"}
 {"request": "what do i have tdy", "expect": ["calendar:today|calendar:day"], "source": "log", "split": "test"}
-{"request": "search up news in ohio", "expect": ["web_search"], "source": "log", "split": "test"}
-{"request": "give me a summary of the headlines", "expect": ["web_search"], "source": "log", "split": "test"}
+{"request": "search up news in ohio", "expect": ["news|web_search"], "source": "log", "split": "test"}
+{"request": "give me a summary of the headlines", "expect": ["news|web_search"], "source": "log", "split": "test"}
 {"request": "add piano at 6 to my work calendar tmr", "expect": ["calendar:create"], "source": "log", "split": "test", "args": {"title": "piano", "start": "tomorrow at 6", "calendar": "work"}}
 {"request": "whats 234+2345m", "expect": ["calculator"], "source": "log", "split": "test"}
 {"request": "how much is one potato plus 10 potatoes", "expect": ["calculator"], "source": "log", "split": "test"}

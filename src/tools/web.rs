@@ -824,6 +824,12 @@ impl Tool for WebSearchTool {
                     }
                 }
             };
+            if let Ok(results) = &results {
+                // "read the second one" names a result by its place.
+                crate::tools::reading::remember_links(
+                    results.iter().map(|r| r.url.clone()).collect(),
+                );
+            }
             match (results, answer) {
                 (Ok(results), answer) => Ok(ToolOutput::Context(format_search_results(
                     &query,
