@@ -18,6 +18,11 @@ fn build_web_client() -> Client {
         .unwrap_or_else(|_| Client::new())
 }
 
+/// How long a DuckDuckGo search waits for the instant answer once the
+/// results are in. It's optional (and usually empty), so it shouldn't hold up
+/// the reply.
+const ANSWER_GRACE: Duration = Duration::from_millis(150);
+
 fn url_encode_segment(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
@@ -556,7 +561,18 @@ impl Tool for WebSearchTool {
                     (self.searxng_results(base_url, &query).await, None)
                 }
                 SearchBackend::DuckDuckGo => {
-                    tokio::join!(self.ddg_results(&query), self.instant_answer(&query))
+                    // Both at once; once the results are in, the instant
+                    // answer gets only a short grace period.
+                    let results = self.ddg_results(&query);
+                    let answer = self.instant_answer(&query);
+                    tokio::pin!(results, answer);
+                    tokio::select! {
+                        r = &mut results => {
+                            let a = tokio::time::timeout(ANSWER_GRACE, &mut answer).await;
+                            (r, a.ok().flatten())
+                        }
+                        a = &mut answer => (results.await, a),
+                    }
                 }
             };
             match (results, answer) {
