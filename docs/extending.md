@@ -123,6 +123,10 @@ To make it the default for an OS, add a module under `src/system/` and return it
 
 Helpers in [`platform.rs`](../src/platform.rs) are useful here: `run`/`run_cmd` (run a command, return stdout or a readable error), `powershell` (base64-encoded scripts, so quoting is safe), `which`, `notify`, and `Os::current()`.
 
+### Replacing the calendar tool
+
+Fern reads the calendar's listings to resolve "cancel the second one" and "20 minutes before the dentist". A replacement tool with the id `calendar` should list events as `Title (YYYY-MM-DD HH:MM-HH:MM)`, joined by `"; "` (an end on another day is written in full: `Party (2026-12-15 22:00-2026-12-16 01:00)`). The end may be left out (`Title (YYYY-MM-DD HH:MM)`), but then "after the party" can't be worked out. [`relative::listing_time`](../src/tools/relative.rs) writes the time part.
+
 ## Swap other components
 
 | Component | Trait / type | Built-ins |
