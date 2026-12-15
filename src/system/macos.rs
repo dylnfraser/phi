@@ -80,6 +80,9 @@ impl SystemBackend for MacOsSystem {
     ) -> BoxFuture<'_, SysResult<String>> {
         Box::pin(async move {
             let player = pick_player(player).await;
+            if !app_installed(&player) {
+                return Err(format!("{player} isn't installed"));
+            }
             let app = escape(&player);
             Ok(match action {
                 // Each action reports the player's state afterwards, not just
@@ -245,9 +248,29 @@ impl SystemBackend for MacOsSystem {
 
 /// The player to use: the one asked for (or configured), else Spotify if it's
 /// open, else Music.
+/// Whether an app called `name` is installed in the usual places. Checked on
+/// disk: asking AppleScript about a missing app can pop up a "Where is it?"
+/// dialog.
+fn app_installed(name: &str) -> bool {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let bundle = format!("{name}.app");
+    [
+        Some(std::path::PathBuf::from("/Applications")),
+        Some(std::path::PathBuf::from("/System/Applications")),
+        home.map(|h| h.join("Applications")),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|dir| dir.join(&bundle).exists())
+}
+
 async fn pick_player(player: Option<String>) -> String {
     if let Some(player) = player.filter(|p| !p.trim().is_empty()) {
-        return player;
+        // What people call it; the app is "Music".
+        return match player.trim().to_lowercase().as_str() {
+            "apple music" | "itunes" | "music app" => "Music".to_owned(),
+            _ => player,
+        };
     }
     let spotify_open = osascript("application \"Spotify\" is running")
         .await

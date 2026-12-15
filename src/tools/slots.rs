@@ -684,7 +684,11 @@ pub fn drop_unsaid(tool: &dyn Tool, mut args: Value, query: &str) -> Value {
         .filter(|(name, kind)| {
             matches!(
                 kind,
-                ParamKind::Query | ParamKind::Song | ParamKind::Place | ParamKind::Person
+                ParamKind::Query
+                    | ParamKind::Song
+                    | ParamKind::Place
+                    | ParamKind::Person
+                    | ParamKind::App
             ) && !required.contains(name)
         })
         .filter_map(|(name, _)| {
