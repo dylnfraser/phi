@@ -229,14 +229,18 @@ impl MediaControlTool {
         Self {
             schema: ToolSchema::new(
                 "media_control",
-                "Control media playback: play/pause, next track, previous track, or check the current song (e.g. in Spotify or Apple Music).",
+                "Play music (or a playlist, artist, album, or song by name), pause, skip, go back, or check the current song (e.g. in Spotify or Apple Music).",
                 json!({
                     "type": "object",
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["play_pause", "next", "previous", "current"],
-                            "description": "Playback action"
+                            "enum": ["play", "pause", "play_pause", "next", "previous", "current"],
+                            "description": "play starts or resumes (never pauses); play_pause toggles"
+                        },
+                        "query": {
+                            "type": "string",
+                            "description": "With play: what to play, as the user said it (a playlist, artist, album, or song); leave out to just play"
                         },
                         "app": {
                             "type": "string",
@@ -275,10 +279,19 @@ impl Tool for MediaControlTool {
             .unwrap_or_else(|| "play_pause".to_owned())
             .to_ascii_lowercase();
         let player = str_arg(&args, "app").or_else(|| self.default_player.clone());
+        let query = str_arg(&args, "query").filter(|q| !q.trim().is_empty());
 
         Box::pin(async move {
+            if action == "play"
+                && let Some(query) = query
+            {
+                let msg = self.backend.media_play(query, player).await?;
+                return Ok(wrap(self.direct, msg));
+            }
             let action = match action.as_str() {
-                "play_pause" | "play" | "pause" => MediaAction::PlayPause,
+                "play" => MediaAction::Play,
+                "pause" => MediaAction::Pause,
+                "play_pause" => MediaAction::PlayPause,
                 "next" => MediaAction::Next,
                 "previous" => MediaAction::Previous,
                 "current" => MediaAction::Current,

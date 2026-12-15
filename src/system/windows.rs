@@ -190,7 +190,10 @@ impl SystemBackend for WindowsSystem {
     ) -> BoxFuture<'_, SysResult<String>> {
         Box::pin(async move {
             let (vk, msg) = match action {
-                MediaAction::PlayPause => (0xB3, "toggled playback"),
+                // Windows only has the toggle key.
+                MediaAction::PlayPause | MediaAction::Play | MediaAction::Pause => {
+                    (0xB3, "toggled playback")
+                }
                 MediaAction::Next => (0xB0, "skipped to next track"),
                 MediaAction::Previous => (0xB1, "went to previous track"),
                 MediaAction::Current => {

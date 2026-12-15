@@ -374,12 +374,32 @@ fn try_media_route(norm: &str) -> Option<ToolCall> {
     let s = stripped.trim();
 
     let action = match s {
-        "play" | "pause" | "play pause" | "play/pause" | "pause music" | "play music"
-        | "resume music" | "resume" | "resume the music" | "resume playing" | "resume playback"
-        | "pause the music" | "pause it" | "pause this" | "stop the music" | "stop music"
-        | "stop playing" | "play the music" | "unpause" | "keep playing" | "play some music" => {
-            "play_pause"
-        }
+        "play pause" | "play/pause" => "play_pause",
+        "play"
+        | "play music"
+        | "resume music"
+        | "resume"
+        | "resume the music"
+        | "resume playing"
+        | "resume playback"
+        | "play the music"
+        | "unpause"
+        | "keep playing"
+        | "play some music"
+        | "play my music"
+        | "put on some music"
+        | "put some music on"
+        | "put on music"
+        | "play something"
+        | "play some songs"
+        | "start the music"
+        | "start music"
+        | "start playing music"
+        | "can you play something"
+        | "can you play some music"
+        | "play a song" => "play",
+        "pause" | "pause music" | "pause the music" | "pause it" | "pause this"
+        | "stop the music" | "stop music" | "stop playing" | "pause playback" => "pause",
         "next"
         | "next song"
         | "next track"
@@ -420,7 +440,36 @@ fn try_media_route(norm: &str) -> Option<ToolCall> {
         | "who sings this"
         | "what is this song"
         | "name this song" => "current",
-        _ => return None,
+        // "play taylor swift", "put on my workout playlist", "play lofi":
+        // play that, by name. Not "play a game" or "play with me".
+        other => {
+            let query = [
+                "play ",
+                "put on ",
+                "listen to ",
+                "can you play ",
+                "i want to hear ",
+            ]
+            .iter()
+            .find_map(|p| other.strip_prefix(p))?
+            .trim()
+            .trim_start_matches("some ")
+            .trim();
+            let not_music = ["game", "with me", "a joke", "pretend", "tag", "dead"]
+                .iter()
+                .any(|w| query.contains(w));
+            if query.is_empty() || not_music {
+                return None;
+            }
+            let mut arguments = json!({ "action": "play", "query": query });
+            if let Some(app) = app {
+                arguments["app"] = json!(app);
+            }
+            return Some(ToolCall {
+                name: "media_control".to_owned(),
+                arguments,
+            });
+        }
     };
 
     let arguments = match app {
@@ -2459,10 +2508,16 @@ pub fn expand_shorthand(text: &str) -> String {
         }
         _ => text.to_owned(),
     };
-    expand_words(&text, false)
+    // What follows "play" is a name ("the weeknd", "lofi"): spell-fixing it
+    // would turn artists into words.
+    let lower = text.trim_start().to_lowercase();
+    let names_follow = ["play ", "put on ", "listen to "]
+        .iter()
+        .any(|p| lower.starts_with(p));
+    expand_words(&text, false, !names_follow)
 }
 
-fn expand_words(text: &str, nouns: bool) -> String {
+fn expand_words(text: &str, nouns: bool, typos: bool) -> String {
     const MAP: &[(&str, &str)] = &[
         ("tn", "tonight"),
         ("tonite", "tonight"),
@@ -2519,7 +2574,7 @@ fn expand_words(text: &str, nouns: bool) -> String {
                 .chain(if nouns { NOUNS } else { &[] })
                 .find(|(short, _)| core.eq_ignore_ascii_case(short))
                 .map(|(_, long)| *long)
-                .or_else(|| correct_typo(core));
+                .or_else(|| typos.then(|| correct_typo(core)).flatten());
             match found {
                 Some(long) => {
                     changed = true;
@@ -2736,7 +2791,7 @@ pub fn asks_to_edit(text: &str) -> bool {
 /// Used when nothing else looked at the calendar, so the reply can't be made
 /// up from the conversation.
 pub fn schedule_lookup(query: &str) -> Option<ToolCall> {
-    let norm = expand_words(query, true)
+    let norm = expand_words(query, true, true)
         .to_lowercase()
         .trim()
         .trim_end_matches(['?', '!', '.'])

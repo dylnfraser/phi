@@ -259,9 +259,14 @@ impl SystemBackend for LinuxSystem {
             let target = player.as_deref().unwrap_or("the active player");
             Ok(match action {
                 // Each action reports the player's state afterwards.
-                MediaAction::PlayPause => {
+                MediaAction::PlayPause | MediaAction::Play | MediaAction::Pause => {
+                    let verb = match action {
+                        MediaAction::Play => "play",
+                        MediaAction::Pause => "pause",
+                        _ => "play-pause",
+                    };
                     let mut cmd = args.clone();
-                    cmd.push("play-pause");
+                    cmd.push(verb);
                     run_cmd("playerctl", &cmd).await?;
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                     let mut query = args.clone();

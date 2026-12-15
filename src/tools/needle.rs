@@ -1412,7 +1412,7 @@ pub fn intent_keywords(tool: &str) -> Option<&'static [&'static str]> {
         // Word starts: "loud" covers loud, louder, loudly.
         "volume" => &["volume", "mute", "loud", "quiet", "sound", "audio"],
         "media_control" => &[
-            "play", "pause", "song", "track", "music", "skip", "spotify", "playing",
+            "play", "pause", "song", "track", "music", "skip", "spotify", "playing", "listen",
         ],
         "system_state" => &["lock", "sleep", "display", "screen off"],
         "app_control" => &[

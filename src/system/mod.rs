@@ -34,6 +34,9 @@ use crate::{BoxFuture, platform::Os};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaAction {
     PlayPause,
+    /// Start or resume playback (not a toggle: never pauses).
+    Play,
+    Pause,
     Next,
     Previous,
     /// Returns a description of the current track.
@@ -92,6 +95,15 @@ pub trait SystemBackend: Send + Sync {
         _player: Option<String>,
     ) -> BoxFuture<'_, SysResult<String>> {
         unsupported("media control")
+    }
+
+    /// Plays something by name: a playlist, artist, album, or song.
+    fn media_play(
+        &self,
+        _query: String,
+        _player: Option<String>,
+    ) -> BoxFuture<'_, SysResult<String>> {
+        unsupported("playing music by name")
     }
 
     fn power(&self, _action: PowerAction) -> BoxFuture<'_, SysResult<()>> {

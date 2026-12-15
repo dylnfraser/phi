@@ -2019,7 +2019,7 @@ fn politeness_and_media_phrasings_route_instantly() {
         ("skip this song", "media_control", "next"),
         ("can you skip this song please", "media_control", "next"),
         ("next one", "media_control", "next"),
-        ("pause the music", "media_control", "play_pause"),
+        ("pause the music", "media_control", "pause"),
         ("what song is this?", "media_control", "current"),
         ("turn it down a bit", "volume", "down"),
         ("it's too loud", "volume", "down"),
@@ -4648,5 +4648,89 @@ async fn which_one_answers_complete_the_waiting_edit() {
     assert!(
         request.contains("[the user was asked which item they meant"),
         "{request}"
+    );
+}
+
+#[test]
+fn music_requests_route_to_play_pause_or_play_by_name() {
+    let route = |q: &str| match fern::tools::try_fast_route(q) {
+        Some(FastRoute::ToolCalls(c)) => Some((c[0].name.clone(), c[0].arguments.clone())),
+        _ => None,
+    };
+    for q in [
+        "play music",
+        "play some music",
+        "put on some music",
+        "resume",
+        "play something",
+    ] {
+        assert_eq!(route(q).unwrap().1, json!({ "action": "play" }), "{q}");
+    }
+    for q in ["pause the music", "stop the music", "pause"] {
+        assert_eq!(route(q).unwrap().1, json!({ "action": "pause" }), "{q}");
+    }
+    assert_eq!(
+        route("play taylor swift").unwrap().1,
+        json!({ "action": "play", "query": "taylor swift" })
+    );
+    assert_eq!(
+        route("put on my workout playlist").unwrap().1,
+        json!({ "action": "play", "query": "my workout playlist" })
+    );
+    assert_eq!(
+        route("play the weeknd on spotify").unwrap().1,
+        json!({ "action": "play", "query": "the weeknd", "app": "Spotify" })
+    );
+    // Names after "play" aren't spell-fixed ("weeknd" isn't "weekend").
+    assert_eq!(
+        fern::tools::fast_router::expand_shorthand("play the weeknd"),
+        "play the weeknd"
+    );
+    // Not music.
+    assert!(route("play a game with me").is_none());
+    assert_eq!(route("next song").unwrap().1, json!({ "action": "next" }));
+}
+
+#[tokio::test]
+async fn the_media_tool_plays_pauses_and_plays_by_name() {
+    use fern::{MediaControlTool, SystemBackend, system::MediaAction};
+    #[derive(Default)]
+    struct Player {
+        seen: Mutex<Vec<String>>,
+    }
+    impl SystemBackend for Player {
+        fn name(&self) -> &'static str {
+            "test"
+        }
+        fn media(
+            &self,
+            action: MediaAction,
+            _: Option<String>,
+        ) -> BoxFuture<'_, Result<String, String>> {
+            self.seen.lock().unwrap().push(format!("{action:?}"));
+            Box::pin(async { Ok("ok".to_owned()) })
+        }
+        fn media_play(
+            &self,
+            query: String,
+            _: Option<String>,
+        ) -> BoxFuture<'_, Result<String, String>> {
+            self.seen.lock().unwrap().push(format!("play {query}"));
+            Box::pin(async { Ok("ok".to_owned()) })
+        }
+    }
+    let player = Arc::new(Player::default());
+    let tool = MediaControlTool::new().with_backend(Arc::clone(&player) as Arc<dyn SystemBackend>);
+    for args in [
+        json!({ "action": "play" }),
+        json!({ "action": "pause" }),
+        json!({ "action": "play_pause" }),
+        json!({ "action": "play", "query": "lofi beats" }),
+    ] {
+        tool.execute(args).await.unwrap();
+    }
+    assert_eq!(
+        player.seen.lock().unwrap().clone(),
+        vec!["Play", "Pause", "PlayPause", "play lofi beats"]
     );
 }
