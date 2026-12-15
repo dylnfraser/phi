@@ -1033,9 +1033,13 @@ pub fn follow_up_route(query: &str, previous_tool: &str) -> Option<ToolCall> {
         "and what about",
         "any others",
     ];
-    let is_follow_up =
-        STARTERS.iter().any(|s| norm.starts_with(s)) || calendar_span(&norm).is_some();
-    if !is_follow_up {
+    // A follow-up asks about something ("and tomorrow?"); a request to add
+    // or change something that mentions a day ("set up a meeting with jo
+    // tomorrow") is a new request. Without a starter, only a short message
+    // ("tomorrow?", "friday then") is a follow-up.
+    let starter = STARTERS.iter().any(|s| norm.starts_with(s));
+    let short_span = calendar_span(&norm).is_some() && norm.split_whitespace().count() <= 3;
+    if !(starter || short_span) || asks_to_change(&norm) {
         return None;
     }
     let call = |name: &str, arguments: serde_json::Value| ToolCall {
@@ -2664,6 +2668,34 @@ fn edit_distance(a: &str, b: &str) -> usize {
     d[a.len()][b.len()]
 }
 
+/// Whether a message asks to add or change something ("set up a meeting",
+/// "move the dentist"), as opposed to asking about it.
+pub fn asks_to_change(text: &str) -> bool {
+    const CHANGES: &[&str] = &[
+        "add",
+        "create",
+        "move",
+        "cancel",
+        "delete",
+        "remove",
+        "put",
+        "book",
+        "rename",
+        "reschedule",
+        "set",
+        "change",
+        "update",
+        "push",
+        "bump",
+        "postpone",
+        "plan",
+    ];
+    let norm = text.to_lowercase();
+    norm.split(|c: char| !c.is_alphanumeric())
+        .any(|w| CHANGES.contains(&w))
+        || norm.trim_start().starts_with("schedule ")
+}
+
 /// For a question about the user's schedule ("what do i have tonight", "am i
 /// free friday", "any meetings tomorrow?"), the calendar read that answers it.
 /// Used when nothing else looked at the calendar, so the reply can't be made
@@ -2701,27 +2733,7 @@ pub fn schedule_lookup(query: &str) -> Option<ToolCall> {
         "whens my",
     ];
     // Asking to change the calendar isn't a question about it.
-    const CHANGES: &[&str] = &[
-        "add",
-        "create",
-        "move",
-        "cancel",
-        "delete",
-        "remove",
-        "put",
-        "book",
-        "rename",
-        "reschedule",
-        "set",
-        "change",
-        "update",
-        "push",
-    ];
-    let changes = norm
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|w| CHANGES.contains(&w))
-        || norm.starts_with("schedule ");
-    if changes || !ASKS.iter().any(|a| norm.contains(a)) {
+    if asks_to_change(&norm) || !ASKS.iter().any(|a| norm.contains(a)) {
         return None;
     }
     let arguments = if let Some(day) = named_day(&norm) {

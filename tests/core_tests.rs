@@ -4448,3 +4448,15 @@ async fn how_about_now_repeats_the_last_weather_lookup() {
     assert!(fern::tools::fast_router::asks_for_now("and right now"));
     assert!(!fern::tools::fast_router::asks_for_now("and tomorrow?"));
 }
+
+#[test]
+fn new_requests_that_mention_a_day_are_not_follow_ups() {
+    use fern::tools::fast_router::follow_up_route;
+    assert!(follow_up_route("set up a meeting with jo tomorrow 10am", "calendar").is_none());
+    assert!(follow_up_route("and add lunch tomorrow at noon", "calendar").is_none());
+    assert!(follow_up_route("i'm so tired tomorrow will be long", "calendar").is_none());
+    // Still follow-ups.
+    assert!(follow_up_route("and tomorrow?", "calendar").is_some());
+    assert!(follow_up_route("tomorrow?", "calendar").is_some());
+    assert!(follow_up_route("what about friday", "calendar").is_some());
+}
