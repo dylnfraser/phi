@@ -367,6 +367,191 @@ impl Tool for ReadPageTool {
     }
 }
 
+/// `(title, url)` for each numbered result in a `web_search` reply
+/// ("1. Title (https://...) - snippet").
+pub fn result_links(search_output: &str) -> Vec<(String, String)> {
+    search_output
+        .lines()
+        .filter_map(|line| {
+            let (number, rest) = line.split_once(". ")?;
+            number.trim().parse::<usize>().ok()?;
+            let open = rest.find(" (http")?;
+            let close = open + rest[open..].find(')')?;
+            Some((
+                rest[..open].trim().to_owned(),
+                rest[open + 2..close].to_owned(),
+            ))
+        })
+        .collect()
+}
+
+/// Up to `max` links, one per site (the same site twice adds little).
+pub fn one_per_site(links: Vec<(String, String)>, max: usize) -> Vec<(String, String)> {
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for (title, url) in links {
+        let Ok(parsed) = Url::parse(&url) else {
+            continue;
+        };
+        let site = parsed
+            .host_str()
+            .unwrap_or("")
+            .trim_start_matches("www.")
+            .to_owned();
+        if site.is_empty() || seen.contains(&site) {
+            continue;
+        }
+        seen.push(site);
+        out.push((title, url));
+        if out.len() == max {
+            break;
+        }
+    }
+    out
+}
+
+/// The `n` paragraphs of `page` sharing the most words with `question`, in
+/// page order (none if nothing matches).
+pub fn best_passages(page: &Page, question: &str, n: usize) -> Vec<String> {
+    let asked = words(question);
+    let mut scored: Vec<(usize, usize)> = page
+        .paragraphs
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let have = words(p);
+            (i, asked.iter().filter(|w| have.contains(w)).count())
+        })
+        .filter(|(_, score)| *score > 0)
+        .collect();
+    scored.sort_by_key(|(i, score)| (std::cmp::Reverse(*score), *i));
+    let mut picked: Vec<usize> = scored.into_iter().take(n).map(|(i, _)| i).collect();
+    picked.sort_unstable();
+    picked
+        .into_iter()
+        .map(|i| {
+            let p = &page.paragraphs[i];
+            if p.len() > 700 {
+                let cut: String = p.chars().take(700).collect();
+                format!("{}…", cut.trim_end())
+            } else {
+                p.clone()
+            }
+        })
+        .collect()
+}
+
+/// Pages read for one question, and how long that may take in all.
+const RESEARCH_PAGES: usize = 4;
+const RESEARCH_TIME: Duration = Duration::from_secs(15);
+
+/// Looks into a question across a few sources: searches, reads the top
+/// pages from different sites at once, and returns the passages that bear on
+/// the question, numbered by source.
+pub struct ResearchTool {
+    schema: ToolSchema,
+    search: crate::tools::WebSearchTool,
+    client: Client,
+}
+
+impl ResearchTool {
+    pub fn new(search: crate::tools::WebSearchTool) -> Self {
+        Self {
+            schema: ToolSchema::new(
+                "research",
+                "Look into a question that needs several sources (comparisons, recommendations, \"what do experts say\"): reads a few web pages and returns the relevant passages, numbered by source.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "question": {
+                            "type": "string",
+                            "description": "The question to look into, in the user's words"
+                        }
+                    },
+                    "required": ["question"]
+                }),
+            ),
+            search,
+            client: reading_client(),
+        }
+    }
+}
+
+impl Tool for ResearchTool {
+    fn id(&self) -> &str {
+        "research"
+    }
+
+    fn schema(&self) -> &ToolSchema {
+        &self.schema
+    }
+
+    fn execute(&self, args: Value) -> BoxFuture<'_, Result<ToolOutput, String>> {
+        Box::pin(async move {
+            let question = args["question"].as_str().unwrap_or("").trim().to_owned();
+            if question.is_empty() {
+                return Err("missing 'question'".to_owned());
+            }
+            let found = self.search.execute(json!({ "query": question })).await?;
+            let sources = one_per_site(result_links(found.as_str()), RESEARCH_PAGES);
+            if sources.is_empty() {
+                return Err(format!("no web results for '{question}'"));
+            }
+            remember_links(sources.iter().map(|(_, u)| u.clone()).collect());
+            // All pages at once; whatever's read when time is up is used.
+            let mut reads = tokio::task::JoinSet::new();
+            for (i, (title, url)) in sources.iter().cloned().enumerate() {
+                let client = self.client.clone();
+                let question = question.clone();
+                reads.spawn(async move {
+                    let Ok(parsed) = Url::parse(&url) else {
+                        return (i, title, url, Vec::new());
+                    };
+                    let passages = match fetch_text(&client, &parsed).await {
+                        Ok((html, final_url)) => extract_page(&html, Some(&final_url))
+                            .map(|page| best_passages(&page, &question, 3))
+                            .unwrap_or_default(),
+                        Err(_) => Vec::new(),
+                    };
+                    (i, title, url, passages)
+                });
+            }
+            let mut read = Vec::new();
+            let deadline = tokio::time::sleep(RESEARCH_TIME);
+            tokio::pin!(deadline);
+            loop {
+                tokio::select! {
+                    next = reads.join_next() => match next {
+                        Some(Ok(done)) => read.push(done),
+                        Some(Err(_)) => {}
+                        None => break,
+                    },
+                    () = &mut deadline => break,
+                }
+            }
+            read.sort_by_key(|(i, ..)| *i);
+            let with_text: Vec<_> = read.into_iter().filter(|(.., p)| !p.is_empty()).collect();
+            if with_text.is_empty() {
+                return Ok(found);
+            }
+            let mut out = String::from("sources:");
+            for (n, (_, title, url, _)) in with_text.iter().enumerate() {
+                out.push_str(&format!("\n[{}] {title} ({url})", n + 1));
+            }
+            out.push_str("\n\npassages:");
+            for (n, (.., passages)) in with_text.iter().enumerate() {
+                for p in passages {
+                    out.push_str(&format!("\n[{}] {p}", n + 1));
+                }
+            }
+            out.push_str(
+                "\n\n(answer only from these passages, citing sources like [1]; if they disagree or don't answer the question, say so)",
+            );
+            Ok(ToolOutput::Context(out))
+        })
+    }
+}
+
 /// Feeds read when the user hasn't set `news_feeds`: general news from
 /// several sources.
 pub const DEFAULT_NEWS_FEEDS: &[&str] = &[
@@ -649,6 +834,40 @@ mod tests {
         assert_eq!(picked[0].title, "Storm brings snow to the region");
         let park = pick_headlines(items, Some("parks"), 8);
         assert_eq!(park.len(), 1);
+    }
+
+    #[test]
+    fn picks_sources_and_passages_for_research() {
+        let results = "instant answer: x\n1. Roomba review (https://www.example.com/roomba) - snippet\n2. Stick vacs (https://vacs.example.org/a) - s\n3. More roomba (https://example.com/other) - s\nno link here";
+        let links = result_links(results);
+        assert_eq!(links.len(), 3);
+        let picked = one_per_site(links, 4);
+        assert_eq!(
+            picked.iter().map(|(_, u)| u.as_str()).collect::<Vec<_>>(),
+            [
+                "https://www.example.com/roomba",
+                "https://vacs.example.org/a"
+            ]
+        );
+        let page = Page {
+            title: "t".into(),
+            site: None,
+            byline: None,
+            published: None,
+            paragraphs: vec![
+                "Robot vacuums work best on hard floors in small apartments.".into(),
+                "Our company was founded in 1999.".into(),
+                "Stick vacuums are lighter and better for stairs.".into(),
+            ],
+        };
+        let best = best_passages(
+            &page,
+            "robot vacuum or stick vacuum for a small apartment",
+            2,
+        );
+        assert_eq!(best.len(), 2);
+        assert!(best[0].starts_with("Robot vacuums"));
+        assert!(best[1].starts_with("Stick vacuums"));
     }
 
     #[test]

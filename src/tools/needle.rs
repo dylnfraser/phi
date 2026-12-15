@@ -1342,7 +1342,7 @@ pub fn result_ttl(call: &ToolCall) -> Option<Duration> {
         return None;
     }
     let secs = match call.name.as_str() {
-        "weather" | "web_search" | "news" | "read_page" => 600,
+        "weather" | "web_search" | "news" | "read_page" | "research" => 600,
         "wikipedia" => 86_400,
         "calendar" | "reminders" | "file_search" => 60,
         _ => return None,

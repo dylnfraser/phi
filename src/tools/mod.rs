@@ -20,7 +20,7 @@ pub use fast_router::{FastRoute, follow_up_route, try_fast_route};
 pub use manifest::{Effect, Manifest, ParamKind};
 pub use needle::{Needle, NeedleConfig};
 pub use productivity::{TimerTool, fuzzy_match_title};
-pub use reading::{NewsTool, ReadPageTool};
+pub use reading::{NewsTool, ReadPageTool, ResearchTool};
 pub use system::{
     AppLauncherTool, FileSearchTool, MediaControlTool, ScreenOcrTool, SystemStateTool, VolumeTool,
 };

@@ -108,6 +108,20 @@
       "tldr this article", "what does this page say", "give me the short version of what i'm reading"
     ]
   },
+  "research": {
+    "effect": "read",
+    "external": true,
+    "params": {"": ["question!"]},
+    "kinds": { "question": "query" },
+    "examples": [
+      "look into whether a roomba or a stick vacuum is better for a small apartment",
+      "research the best budget laptop for a student", "what do experts say about intermittent fasting",
+      "compare the kindle and the kobo", "dig into which electric car has the best range for the price",
+      "find out the pros and cons of solar panels for a house", "is it worth getting an air fryer",
+      "which running shoes are best for flat feet, look at a few reviews"
+    ],
+    "counter": ["search for pizza near me", "who won the game last night"]
+  },
   "news": {
     "effect": "read",
     "external": true,
