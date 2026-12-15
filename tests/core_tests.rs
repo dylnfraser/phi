@@ -4158,3 +4158,62 @@ async fn tool_connections_are_warmed_for_what_is_being_typed() {
     settle().await;
     assert_eq!(search.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn weather_places_and_forecasts_parse() {
+    use fern::tools::web::{Place, describe_open_meteo, place_from_wttr, weather_code_text};
+    let wttr = json!({ "nearest_area": [{
+        "areaName": [{ "value": "Springfield" }],
+        "country": [{ "value": "United States of America" }],
+        "region": [{ "value": "Ohio" }],
+        "latitude": "40.822", "longitude": "-74.160"
+    }]});
+    let place = place_from_wttr(&wttr, "").unwrap();
+    assert_eq!(
+        place,
+        Place {
+            name: "Springfield".into(),
+            latitude: 40.822,
+            longitude: -74.16,
+            fahrenheit: true
+        }
+    );
+    let forecast = json!({ "current": {
+        "temperature_2m": 55.6, "apparent_temperature": 51.9, "weather_code": 63
+    }});
+    assert_eq!(
+        describe_open_meteo(&place, &forecast).unwrap(),
+        "Springfield: moderate rain, 56°F (feels like 52°F)"
+    );
+    // Celsius outside the US, and no "feels like" when it's about the same.
+    let tokyo = Place {
+        name: "Tokyo".into(),
+        latitude: 35.69,
+        longitude: 139.69,
+        fahrenheit: false,
+    };
+    let mild = json!({ "current": {
+        "temperature_2m": 12.2, "apparent_temperature": 11.5, "weather_code": 2
+    }});
+    assert_eq!(
+        describe_open_meteo(&tokyo, &mild).unwrap(),
+        "Tokyo: partly cloudy, 12°C"
+    );
+    assert_eq!(weather_code_text(95), "thunderstorms");
+    assert!(place_from_wttr(&json!({}), "").is_none());
+    // A named place keeps its name and the coordinates wttr.in used (its
+    // nearest station area can be somewhere else entirely).
+    let named = json!({
+        "request": [{ "query": "Lat 34.23 and Lon 139.29", "type": "LatLon" }],
+        "nearest_area": [{
+            "areaName": [{ "value": "Shikinejima" }],
+            "country": [{ "value": "Japan" }],
+            "latitude": "34.327", "longitude": "139.218"
+        }]
+    });
+    let tokyo = place_from_wttr(&named, "tokyo").unwrap();
+    assert_eq!(
+        (tokyo.name.as_str(), tokyo.latitude, tokyo.longitude),
+        ("Tokyo", 34.23, 139.29)
+    );
+}

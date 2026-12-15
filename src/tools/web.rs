@@ -1,4 +1,8 @@
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use reqwest::Client;
 use serde::Deserialize;
@@ -47,9 +51,26 @@ fn url_encode_segment(input: &str) -> String {
 }
 
 /// Fetches concise local weather forecasts from `wttr.in` without needing an API key.
+/// Real-time weather. The first check for a place asks wttr.in (which also
+/// finds "here" from the IP address) and, in the background, notes that
+/// place's coordinates; later checks ask Open-Meteo by coordinates, which is
+/// several times faster. Any Open-Meteo failure falls back to wttr.in.
 pub struct WeatherTool {
     schema: ToolSchema,
     client: Client,
+    /// Coordinates by requested location (lowercased; "" is "here").
+    places: Arc<Mutex<HashMap<String, Place>>>,
+    /// Whether wttr.in answers in °F, which it decides by where the user is.
+    fahrenheit: Arc<Mutex<Option<bool>>>,
+}
+
+/// Where a requested location is, and how to report it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    pub name: String,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub fahrenheit: bool,
 }
 
 impl WeatherTool {
@@ -69,7 +90,187 @@ impl WeatherTool {
                 }),
             ),
             client: build_web_client(),
+            places: Arc::default(),
+            fahrenheit: Arc::default(),
         }
+    }
+
+    /// The forecast from Open-Meteo for a known place.
+    async fn open_meteo(&self, place: &Place) -> Result<String, String> {
+        // The units wttr.in used, so answers don't switch between them.
+        let mut place = place.clone();
+        if let Some(fahrenheit) = *self.fahrenheit.lock().unwrap_or_else(|p| p.into_inner()) {
+            place.fahrenheit = fahrenheit;
+        }
+        let place = &place;
+        let unit = if place.fahrenheit {
+            "fahrenheit"
+        } else {
+            "celsius"
+        };
+        let url = format!(
+            "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}\
+             &current=temperature_2m,apparent_temperature,weather_code&temperature_unit={unit}",
+            place.latitude, place.longitude
+        );
+        let body: Value = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        describe_open_meteo(place, &body).ok_or_else(|| "unexpected forecast".to_owned())
+    }
+
+    /// The one-line report from wttr.in (`Springfield: 🌧 +56°F`).
+    async fn wttr(&self, location: &str) -> Result<String, String> {
+        let url = format!("https://wttr.in/{}?format=3", url_encode_segment(location));
+        let resp = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("weather request failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("weather service returned {}", resp.status()));
+        }
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("failed reading weather body: {e}"))?;
+        Ok(text.trim().to_owned())
+    }
+
+    /// Notes where `location` is, in the background (wttr.in's JSON has the
+    /// coordinates but is slow, so nothing waits for it).
+    fn learn_place(&self, location: &str) {
+        let client = self.client.clone();
+        let places = Arc::clone(&self.places);
+        let key = location.to_lowercase();
+        let requested = location.to_owned();
+        let url = format!("https://wttr.in/{}?format=j1", url_encode_segment(location));
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let Ok(resp) = client.get(&url).send().await else {
+                    return;
+                };
+                let Ok(body) = resp.json::<Value>().await else {
+                    return;
+                };
+                if let Some(place) = place_from_wttr(&body, &requested) {
+                    places
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(key, place);
+                }
+            });
+        }
+    }
+}
+
+/// The place in a wttr.in `format=j1` response for `requested` ("" for
+/// "here"): the coordinates wttr.in itself used, and the name asked for (or,
+/// for "here", the nearest area's). °F for the United States unless wttr.in's
+/// own answers say otherwise.
+pub fn place_from_wttr(body: &Value, requested: &str) -> Option<Place> {
+    let area = body.get("nearest_area")?.get(0)?;
+    let text = |key: &str| {
+        area.get(key)?
+            .get(0)?
+            .get("value")?
+            .as_str()
+            .map(str::to_owned)
+    };
+    let number = |key: &str| area.get(key)?.as_str()?.parse::<f64>().ok();
+    // "Lat 34.23 and Lon 139.29": where wttr.in looked.
+    let used = body
+        .get("request")
+        .and_then(|r| r.get(0))
+        .and_then(|r| r.get("query"))
+        .and_then(Value::as_str)
+        .and_then(|q| {
+            let mut nums = q.split_whitespace().filter_map(|w| w.parse::<f64>().ok());
+            Some((nums.next()?, nums.next()?))
+        });
+    let (latitude, longitude) = match used {
+        Some(coords) => coords,
+        None => (number("latitude")?, number("longitude")?),
+    };
+    let name = if requested.trim().is_empty() {
+        text("areaName")?
+    } else {
+        title_case(requested.trim())
+    };
+    Some(Place {
+        name,
+        latitude,
+        longitude,
+        fahrenheit: text("country").is_some_and(|c| c == "United States of America"),
+    })
+}
+
+fn title_case(text: &str) -> String {
+    text.split(' ')
+        .map(|w| {
+            let mut chars = w.chars();
+            chars
+                .next()
+                .map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `Springfield: moderate rain, 56°F (feels like 52°F)` from an Open-Meteo
+/// `current` response.
+pub fn describe_open_meteo(place: &Place, body: &Value) -> Option<String> {
+    let current = body.get("current")?;
+    let temp = current.get("temperature_2m")?.as_f64()?;
+    let unit = if place.fahrenheit { "°F" } else { "°C" };
+    let mut out = format!("{}: ", place.name);
+    if let Some(code) = current.get("weather_code").and_then(Value::as_u64) {
+        out.push_str(&format!("{}, ", weather_code_text(code)));
+    }
+    out.push_str(&format!("{temp:.0}{unit}"));
+    if let Some(feels) = current.get("apparent_temperature").and_then(Value::as_f64)
+        && (feels - temp).abs() >= 2.0
+    {
+        out.push_str(&format!(" (feels like {feels:.0}{unit})"));
+    }
+    Some(out)
+}
+
+/// WMO weather interpretation codes, as Open-Meteo reports them.
+pub fn weather_code_text(code: u64) -> &'static str {
+    match code {
+        0 => "clear",
+        1 => "mostly clear",
+        2 => "partly cloudy",
+        3 => "overcast",
+        45 | 48 => "fog",
+        51 => "light drizzle",
+        53 => "drizzle",
+        55 => "heavy drizzle",
+        56 | 57 => "freezing drizzle",
+        61 => "light rain",
+        63 => "moderate rain",
+        65 => "heavy rain",
+        66 | 67 => "freezing rain",
+        71 => "light snow",
+        73 => "snow",
+        75 => "heavy snow",
+        77 => "snow grains",
+        80 => "light showers",
+        81 => "showers",
+        82 => "heavy showers",
+        85 | 86 => "snow showers",
+        95 => "thunderstorms",
+        96 | 99 => "thunderstorms with hail",
+        _ => "unsettled",
     }
 }
 
@@ -85,7 +286,12 @@ impl Tool for WeatherTool {
     }
 
     fn warm(&self) -> BoxFuture<'_, ()> {
-        Box::pin(preconnect(&self.client, "https://wttr.in/"))
+        Box::pin(async move {
+            tokio::join!(
+                preconnect(&self.client, "https://wttr.in/"),
+                preconnect(&self.client, "https://api.open-meteo.com/"),
+            );
+        })
     }
 
     /// wttr.in closes idle connections within about two seconds.
@@ -106,22 +312,26 @@ impl Tool for WeatherTool {
             .to_owned();
 
         Box::pin(async move {
-            let encoded = url_encode_segment(&location);
-            let url = format!("https://wttr.in/{encoded}?format=3");
-            let resp = self
-                .client
-                .get(&url)
-                .send()
-                .await
-                .map_err(|e| format!("weather request failed: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("weather service returned {}", resp.status()));
+            let known = self
+                .places
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&location.to_lowercase())
+                .cloned();
+            if let Some(place) = &known
+                && let Ok(report) = self.open_meteo(place).await
+            {
+                return Ok(ToolOutput::Context(report));
             }
-            let text = resp
-                .text()
-                .await
-                .map_err(|e| format!("failed reading weather body: {e}"))?;
-            Ok(ToolOutput::Context(text.trim().to_owned()))
+            if known.is_none() {
+                self.learn_place(&location);
+            }
+            let report = self.wttr(&location).await?;
+            if report.contains("°F") || report.contains("°C") {
+                *self.fahrenheit.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(report.contains("°F"));
+            }
+            Ok(ToolOutput::Context(report))
         })
     }
 }
