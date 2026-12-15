@@ -1374,8 +1374,12 @@ impl Model {
                     return None;
                 }
                 let mut target = json!({ "title": title });
+                // Only a day the user said: the model sometimes copies
+                // today's weekday from [now] as "which one".
+                let said = self.recent_user_text(req);
                 if let Some(day) = args.get("which_day").and_then(serde_json::Value::as_str)
                     && crate::tools::productivity::parse_datetime_input(day).is_ok()
+                    && day_was_said(day, &said)
                 {
                     target["start"] = json!(day);
                 }
@@ -1386,8 +1390,6 @@ impl Model {
         Some((call, args))
     }
 
-    /// A recent event or reminder the message mentions by a word of its
-    /// title ("i already paid rent" -> "pay rent"), newest first.
     /// "i already paid rent", "bought the milk", "done with the dry
     /// cleaning": a reminder from this conversation, named, and said to be
     /// done (with no new time, which would make it a reschedule).
@@ -1422,6 +1424,8 @@ impl Model {
         })
     }
 
+    /// A recent event or reminder the message mentions by a word of its
+    /// title ("i already paid rent" -> "pay rent"), newest first.
     fn mentioned_item(&self, req: &str) -> Option<(String, String)> {
         let words: Vec<String> = req
             .to_lowercase()
@@ -2956,6 +2960,29 @@ pub fn rename_follow_up(req: &str) -> Option<String> {
 }
 
 /// Appended when a reply claims a change that didn't happen.
+/// Whether the user said `day` ("thursday", "the 17th") in `said`: each of
+/// its words by its first three letters ("thurs" counts), numbers as they are.
+fn day_was_said(day: &str, said: &str) -> bool {
+    let said: Vec<String> = said
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect();
+    day.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty() && !matches!(*w, "on" | "the" | "at" | "of" | "next" | "this"))
+        .all(|w| {
+            if w.chars().all(|c| c.is_ascii_digit()) {
+                said.iter()
+                    .any(|s| s.trim_end_matches(|c: char| c.is_alphabetic()) == w)
+            } else {
+                let stem: String = w.chars().take(3).collect();
+                said.iter().any(|s| s.starts_with(&stem))
+            }
+        })
+}
+
 /// Key in [`Model::event_times`] for the time the request itself gives
 /// relative to an event.
 const REQUESTED_TIME: &str = "\u{0}requested";
@@ -3592,5 +3619,17 @@ mod failure_note_tests {
         );
         assert_eq!(failure_note(&[failed, worked], "sunny out"), None);
         assert_eq!(failure_note(&[], "hi"), None);
+    }
+}
+
+#[cfg(test)]
+mod day_said_tests {
+    use super::day_was_said;
+
+    #[test]
+    fn days_must_be_ones_the_user_said() {
+        assert!(day_was_said("thursday", "the thurs one"));
+        assert!(day_was_said("Dec 17", "the one on dec 17th"));
+        assert!(!day_was_said("Tuesday", "ok cool\nmove the gym to 8am"));
     }
 }

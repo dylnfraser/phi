@@ -26,7 +26,7 @@
 | 7. Learning from use | Done (log part, opt-in) | `learn_from_log` (off by default): a request the tool model or Needle worked out, with one call that went through, is saved as an example for that tool and action (`learned_examples.json`, up to 500); undone right away, it becomes a counter-example. Added to the tool index at startup. Not done: synthetic data generated with a large model (the manifests' examples were written by hand instead); retraining after corrections like "no, I meant…". |
 | 8, 10e | Not started | |
 
-Fixed on December 15: "push the plants reminder to the evening" (the tool descriptions now say a part of the day keeps the day) and "i already paid rent" right after another reminder changed (a reminder named and said to be done is completed directly; naming another item takes the edit away from the item in play).
+Fixed on December 15: "move the gym to 8am" with two gym events moving one instead of asking (the edit model copied today's weekday from [now] as which one; a day the user didn't say is now ignored), and "push the plants reminder to the evening" (the tool descriptions now say a part of the day keeps the day) and "i already paid rent" right after another reminder changed (a reminder named and said to be done is completed directly; naming another item takes the edit away from the item in play).
 
 ## Goal
 
