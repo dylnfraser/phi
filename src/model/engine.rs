@@ -1544,7 +1544,7 @@ impl Model {
             .filter_map(|(i, phrase)| {
                 let (minutes, reference) = relative_time(&phrase)?;
                 let (_, start) = pick_event(&events, &reference, now)?;
-                let time = shifted(*start, minutes);
+                let time = shifted(*start, minutes)?;
                 // The request's own phrase also stands for "the time asked for".
                 let key = if i == 0
                     && crate::tools::relative::relative_phrase(request).as_deref()
@@ -1575,6 +1575,13 @@ impl Model {
                 .as_ref()
                 .is_some_and(|t| t.tools_invoked.iter().any(|used| used == tool))
         };
+        // The request itself (the last line of what the user said) gives a
+        // time relative to an event that wasn't found: no call may run at a
+        // time the model guessed instead.
+        let request = grounding.lines().last().unwrap_or(grounding);
+        let unresolved = crate::tools::relative::relative_phrase(request).is_some()
+            && !times.contains_key(REQUESTED_TIME);
+        let single = calls.len() == 1;
         calls
             .into_iter()
             .map(|call| crate::tools::fast_router::fill_calendar_name(call, grounding))
@@ -1591,7 +1598,9 @@ impl Model {
                     }
                     // The time the user asked for, worked out from the
                     // calendar, goes in the call's time (due, start).
-                    if let Some(time) = times.get(REQUESTED_TIME)
+                    // (Only for a single call: with several, which one it's for
+                    // isn't known.)
+                    if let Some(time) = times.get(REQUESTED_TIME).filter(|_| single)
                         && let Some(tool) = self.needle.tool(&call.name)
                     {
                         let m = crate::tools::manifest::for_tool(tool.as_ref());
@@ -1606,12 +1615,7 @@ impl Model {
                     }
                     // A time also put in the title ("leave 20 minutes before
                     // dentist") comes out of it, once the call has the time.
-                    let has_time = ["due", "start", "new_start"].iter().any(|k| {
-                        args.get(*k)
-                            .and_then(serde_json::Value::as_str)
-                            .is_some_and(|v| !v.trim().is_empty())
-                    });
-                    if resolved || has_time {
+                    if resolved {
                         for key in ["title", "label", "body"] {
                             if let Some(short) = args
                                 .get(key)
@@ -1624,6 +1628,25 @@ impl Model {
                     }
                 }
                 call
+            })
+            .filter(|call| {
+                !unresolved || {
+                    let has_time = self.needle.tool(&call.name).is_some_and(|tool| {
+                        let m = crate::tools::manifest::for_tool(tool.as_ref());
+                        m.kinds.iter().any(|(name, kind)| {
+                            matches!(
+                                kind,
+                                crate::tools::manifest::ParamKind::Datetime
+                                    | crate::tools::manifest::ParamKind::Date
+                            ) && call
+                                .arguments
+                                .get(name)
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|v| !v.trim().is_empty())
+                        })
+                    });
+                    !has_time
+                }
             })
             .filter(|call| {
                 // A tool used in the previous turn is what "it" can mean

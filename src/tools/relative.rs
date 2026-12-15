@@ -46,7 +46,7 @@ pub fn relative_time(value: &str) -> Option<(i64, String)> {
                 "thirty" => 30.0,
                 "forty" => 40.0,
                 "forty-five" => 45.0,
-                n => n.parse().ok()?,
+                n => n.parse().ok().filter(|n: &f64| n.is_finite() && *n > 0.0)?,
             };
             let per = if unit.starts_with("hour") || unit.starts_with("hr") {
                 60.0
@@ -55,7 +55,12 @@ pub fn relative_time(value: &str) -> Option<(i64, String)> {
             } else {
                 return None;
             };
-            (n * per).round() as i64
+            // More than a week before an event is a different kind of request.
+            let minutes = (n * per).round();
+            if !(1.0..=7.0 * 24.0 * 60.0).contains(&minutes) {
+                return None;
+            }
+            minutes as i64
         }
         ["half", "an", unit] if unit.starts_with("hour") => 30,
         ["an", "hour", "and", "a", "half"] => 90,
@@ -153,7 +158,8 @@ pub fn pick_event<'a>(
     now: NaiveDateTime,
 ) -> Option<&'a (String, NaiveDateTime)> {
     let filler = [
-        "my", "the", "a", "an", "next", "upcoming", "first", "our", "this", "that",
+        "my", "the", "a", "an", "next", "upcoming", "first", "our", "this", "that", "with", "at",
+        "for", "of", "to", "and", "in", "on", "from",
     ];
     let wanted: Vec<String> = reference
         .split(|c: char| !c.is_alphanumeric())
@@ -180,10 +186,11 @@ pub fn pick_event<'a>(
 }
 
 /// The time `minutes` from `start`, as the tools take it.
-pub fn shifted(start: NaiveDateTime, minutes: i64) -> String {
-    (start + Duration::minutes(minutes))
-        .format("%Y-%m-%d %H:%M")
-        .to_string()
+pub fn shifted(start: NaiveDateTime, minutes: i64) -> Option<String> {
+    let shift = Duration::try_minutes(minutes)?;
+    start
+        .checked_add_signed(shift)
+        .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
 }
 
 #[cfg(test)]
@@ -213,6 +220,9 @@ mod tests {
         );
         assert_eq!(r("tomorrow at 6"), None);
         assert_eq!(r("before"), None);
+        assert_eq!(r("1e15 minutes before my meeting"), None);
+        assert_eq!(r("-20 minutes before my meeting"), None);
+        assert_eq!(r("9999999999 hours before the dentist"), None);
         assert_eq!(r("lots of time before lunch"), None);
     }
 
@@ -255,6 +265,17 @@ mod tests {
         );
         // Already started: not the "next" one.
         assert!(pick_event(&events, "gym", now).is_none());
-        assert_eq!(shifted(at("2026-12-16 14:00"), -20), "2026-12-16 13:40");
+        assert_eq!(
+            shifted(at("2026-12-16 14:00"), -20).as_deref(),
+            Some("2026-12-16 13:40")
+        );
+        // "with" alone doesn't make "Lunch with Bob" the call with sarah.
+        let calls = listed_events(
+            "events: Lunch with Bob (2026-12-15 12:00); Call with Sarah (2026-12-15 15:00)",
+        );
+        assert_eq!(
+            pick_event(&calls, "my call with sarah", now).unwrap().0,
+            "Call with Sarah"
+        );
     }
 }
