@@ -128,6 +128,8 @@ pub struct Needle {
         Arc<crate::context::MemoryIndex>,
     )>,
     memory_store: Option<crate::context::MemoryStore>,
+    /// What's on screen, for "this" ("summarize this").
+    screen: Option<Arc<dyn crate::context::screen::ScreenSource>>,
     /// Built from the registered tools on first use after a change, or ahead
     /// of time with [`prepare_tool_index`](Needle::prepare_tool_index).
     tool_index: Arc<RwLock<IndexSlot>>,
@@ -248,6 +250,7 @@ impl Needle {
             tool_index: Arc::default(),
             memory: None,
             memory_store: None,
+            screen: None,
         })
     }
 
@@ -277,7 +280,69 @@ impl Needle {
             tool_index: Arc::default(),
             memory: None,
             memory_store: None,
+            screen: None,
         }
+    }
+
+    /// Lets "this" in a call ("summarize this", "remind me about this")
+    /// mean the page in front of the user.
+    pub fn with_screen(mut self, screen: Arc<dyn crate::context::screen::ScreenSource>) -> Self {
+        self.screen = Some(screen);
+        self
+    }
+
+    /// `call` with "this" ("this page", "the article i'm reading") replaced
+    /// by the page on screen: its address for a `url`, its title for text,
+    /// with the address added as `notes` when the tool takes notes. The
+    /// screen is read only when a call refers to it.
+    pub async fn with_screen_references(&self, mut call: ToolCall) -> ToolCall {
+        use super::manifest::{self, ParamKind};
+        use crate::context::screen::is_this_reference;
+        let (Some(screen), Some(tool)) = (&self.screen, self.tools.get(&call.name)) else {
+            return call;
+        };
+        let m = manifest::for_tool(tool.as_ref());
+        let refs: Vec<String> = call
+            .arguments
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(key, value)| {
+                value.as_str().is_some_and(is_this_reference)
+                    && (key.as_str() == "url"
+                        || matches!(m.kind(key), Some(ParamKind::FreeText | ParamKind::Query)))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        if refs.is_empty() {
+            return call;
+        }
+        let Some(item) = screen.current().await else {
+            return call;
+        };
+        let takes_notes = tool.schema().parameters()["properties"]
+            .get("notes")
+            .is_some();
+        let Some(args) = call.arguments.as_object_mut() else {
+            return call;
+        };
+        for key in refs {
+            let value = if key == "url" {
+                item.url.clone()
+            } else {
+                Some(item.title.clone()).filter(|t| !t.is_empty())
+            };
+            if let Some(value) = value {
+                args.insert(key, serde_json::Value::String(value));
+            }
+        }
+        if takes_notes
+            && !args.contains_key("notes")
+            && let Some(url) = &item.url
+        {
+            args.insert("notes".to_owned(), serde_json::Value::String(url.clone()));
+        }
+        call
     }
 
     /// Uses saved memories: references in calls ("weather at home", "text my
@@ -1066,10 +1131,12 @@ impl Needle {
             .cache_tool_results
             .then(|| Arc::clone(&self.results));
 
-        let calls: Vec<ToolCall> = calls
-            .into_iter()
-            .map(|call| self.with_memory_references(call))
-            .collect();
+        let mut resolved = Vec::with_capacity(calls.len());
+        for call in calls {
+            let call = self.with_memory_references(call);
+            resolved.push(self.with_screen_references(call).await);
+        }
+        let calls = resolved;
         for call in &calls {
             report_activity(call);
         }

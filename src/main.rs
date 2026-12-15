@@ -73,6 +73,9 @@ async fn run() -> Result<(), FernError> {
         None => None,
     };
     let mut needle = Needle::load_with_config(&config.weights_path, config.to_needle_config())?;
+    if config.screen_context {
+        needle = needle.with_screen(Arc::new(fern::context::screen::BrowserTabs));
+    }
     match config.semantic_embedder() {
         Some(Ok(embedder)) => needle = needle.with_embedder(embedder),
         // Keyword ranking still works; say why meaning-based ranking is off.

@@ -104,7 +104,8 @@
       "read this article https://example.com/story", "summarize the page at nytimes.com/2026/climate",
       "what does that link say", "open the second result and tell me what it says", "read me the first one",
       "more on the third headline", "what does example.com/guide say", "give me the gist of that page",
-      "tell me more about number 2", "read the article about the storm"
+      "tell me more about number 2", "read the article about the storm", "summarize this",
+      "tldr this article", "what does this page say", "give me the short version of what i'm reading"
     ]
   },
   "news": {
@@ -251,7 +252,7 @@
       ["remind me at 8 to take my meds", "create"], ["add buy bread to my list", "create"],
       ["put pick up dry cleaning on my to do list", "create"], ["remind me in 2 hours to move the car", "create"],
       ["don't let me forget the gym bag", "create"], ["make sure i call the bank friday", "create"],
-      ["alarm for 6:30 am", "create"], ["wake me up at 7 tomorrow", "create"], ["add a todo to renew my passport", "create"],
+      ["alarm for 6:30 am", "create"], ["remind me about this tomorrow", "create"], ["wake me up at 7 tomorrow", "create"], ["add a todo to renew my passport", "create"],
       ["what's on my todo list", "list"], ["what do i need to do today", "list"], ["list my reminders", "list"],
       ["anything i'm forgetting", "list"], ["show my tasks", "list"],
       ["i paid the rent, check it off", "complete"], ["mark email jen as done", "complete"], ["done with the dry cleaning", "complete"],
@@ -312,7 +313,7 @@
     "examples": [
       ["write down that the plumber comes tuesday", "create"], ["new note: gift ideas for dad", "create"],
       ["make a note of the parking spot, 4b", "create"], ["note this: book club picks sapiens", "create"],
-      ["start a note called packing list", "create"],
+      ["start a note called packing list", "create"], ["save this page to my notes", "create"],
       ["jot down the wifi code", "create"], ["note to self: pick up batteries", "create"], ["take a note: call the vet", "create"],
       ["add socks to my packing list note", "append"], ["append milk to the grocery note", "append"],
       ["find my note about the plumber", "search"], ["search notes for recipes", "search"], ["do i have a note about passwords", "search"],

@@ -244,6 +244,13 @@ pub const SETTINGS: &[SettingSpec] = &[
         "News feeds (RSS, Atom, or JSON Feed addresses) for headlines; empty: BBC, NPR, and the Guardian.",
     ),
     spec(
+        "screen_context",
+        "Tools",
+        Bool,
+        false,
+        "Let \"this\" (\"summarize this\", \"remind me about this\") mean the page open in your browser. Read only when you refer to it; incognito windows are skipped.",
+    ),
+    spec(
         "memory_autosave",
         "Memory",
         Choice(&["ask", "quiet", "off"]),
@@ -429,6 +436,7 @@ impl FernConfig {
             "toolsets" => list(&self.toolsets),
             "disabled_tools" => list(&self.disabled_tools),
             "news_feeds" => list(&self.news_feeds),
+            "screen_context" => self.screen_context.to_string(),
             "memory_autosave" => self.memory_autosave.name().to_owned(),
             "search_backend" => self.search_backend.clone(),
             "searxng_url" => opt(&self.searxng_url),

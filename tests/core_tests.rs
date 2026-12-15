@@ -4928,3 +4928,76 @@ async fn repeated_hints_lead_to_one_question_about_home() {
     }
     let _ = std::fs::remove_file(&path);
 }
+
+#[tokio::test]
+async fn this_means_the_page_on_screen() {
+    use fern::context::screen::{ScreenItem, ScreenSource};
+    struct Tab;
+    impl ScreenSource for Tab {
+        fn current(&self) -> BoxFuture<'_, Option<ScreenItem>> {
+            Box::pin(async {
+                Some(ScreenItem {
+                    app: "Safari".into(),
+                    title: "Lease terms explained".into(),
+                    url: Some("https://example.com/lease".into()),
+                })
+            })
+        }
+    }
+    struct Recorder(&'static str, ToolSchema, Arc<Mutex<Vec<Value>>>);
+    impl Tool for Recorder {
+        fn id(&self) -> &str {
+            self.0
+        }
+        fn schema(&self) -> &ToolSchema {
+            &self.1
+        }
+        fn execute(&self, args: Value) -> BoxFuture<'_, Result<ToolOutput, String>> {
+            self.2.lock().unwrap().push(args);
+            Box::pin(async { Ok(ToolOutput::Direct("ok".into())) })
+        }
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let reminders_schema = ToolSchema::new(
+        "reminders",
+        "Reminders.",
+        json!({ "type": "object", "properties": { "action": {}, "title": {}, "due": {}, "notes": {} } }),
+    );
+    let mut needle = Needle::without_engine().with_screen(Arc::new(Tab));
+    needle.register_tool(Recorder(
+        "read_page",
+        fern::tools::ReadPageTool::new().schema().clone(),
+        Arc::clone(&seen),
+    ));
+    needle.register_tool(Recorder("reminders", reminders_schema, Arc::clone(&seen)));
+    let call = |name: &str, args: Value| ToolCall {
+        name: name.into(),
+        arguments: args,
+    };
+    needle
+        .execute_calls(vec![call("read_page", json!({ "url": "this page" }))])
+        .await
+        .unwrap();
+    needle
+        .execute_calls(vec![call(
+            "reminders",
+            json!({ "action": "create", "title": "this", "due": "tomorrow" }),
+        )])
+        .await
+        .unwrap();
+    // A real title stays as it is.
+    needle
+        .execute_calls(vec![call(
+            "reminders",
+            json!({ "action": "create", "title": "call mom" }),
+        )])
+        .await
+        .unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0], json!({ "url": "https://example.com/lease" }));
+    assert_eq!(
+        seen[1],
+        json!({ "action": "create", "title": "Lease terms explained", "due": "tomorrow", "notes": "https://example.com/lease" })
+    );
+    assert_eq!(seen[2], json!({ "action": "create", "title": "call mom" }));
+}

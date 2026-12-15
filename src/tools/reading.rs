@@ -306,7 +306,7 @@ impl ReadPageTool {
                     "properties": {
                         "url": {
                             "type": "string",
-                            "description": "The page's address, or its number in the latest search results or headlines (\"2\")"
+                            "description": "The page's address, its number in the latest search results or headlines (\"2\"), or \"this\" for the page open in the browser"
                         },
                         "question": {
                             "type": "string",
