@@ -2,7 +2,10 @@ use std::io::{self, BufRead, Write};
 
 use crate::{
     Ambient, DEFAULT_STALE_DAYS, FernConfig, FernError, MemoryTier, Model,
-    cli::theme::{self, accent, accent_alt, muted},
+    cli::{
+        history,
+        theme::{self, accent, accent_alt, muted},
+    },
     context::MemoryStore,
     voice::{SentenceChunker, SttProvider, TtsEngine},
 };
@@ -480,6 +483,72 @@ pub fn apply_command(
     Some(Ok(lines))
 }
 
+/// Where REPL input comes from: in a terminal, a line editor (↑/↓ history,
+/// Ctrl+R search, cursor movement) sharing the full-screen UI's saved
+/// history; otherwise (pipes, scripts) plain lines, which aren't saved.
+enum LineReader {
+    Editor {
+        editor: Box<rustyline::DefaultEditor>,
+        history: std::path::PathBuf,
+    },
+    Plain(io::StdinLock<'static>),
+}
+
+impl LineReader {
+    fn new(config: &FernConfig) -> Self {
+        use std::io::IsTerminal;
+        if io::stdin().is_terminal()
+            && io::stdout().is_terminal()
+            && let Ok(mut editor) = rustyline::DefaultEditor::new()
+        {
+            let path = history::history_path(config);
+            for entry in history::load(&path) {
+                let _ = editor.add_history_entry(entry);
+            }
+            return Self::Editor {
+                editor: Box::new(editor),
+                history: path,
+            };
+        }
+        Self::Plain(io::stdin().lock())
+    }
+
+    /// The next line, without its newline; `None` at the end of input
+    /// (Ctrl+D). Ctrl+C at the prompt clears the line.
+    fn read(&mut self) -> io::Result<Option<String>> {
+        use rustyline::error::ReadlineError;
+        match self {
+            Self::Plain(reader) => {
+                print!("\n{}", theme::paint_bold("❯ ", accent_alt()));
+                io::stdout().flush()?;
+                let mut line = String::new();
+                Ok((reader.read_line(&mut line)? > 0).then_some(line))
+            }
+            Self::Editor { editor, .. } => {
+                println!();
+                let styled = theme::paint_bold("❯ ", accent_alt());
+                // Reading blocks; let the runtime move other tasks off this thread.
+                match tokio::task::block_in_place(|| editor.readline(&("❯ ", styled.as_str()))) {
+                    Ok(line) => Ok(Some(line)),
+                    Err(ReadlineError::Interrupted) => Ok(Some(String::new())),
+                    Err(ReadlineError::Eof) => Ok(None),
+                    Err(err) => Err(io::Error::other(err)),
+                }
+            }
+        }
+    }
+
+    /// Adds a submitted line to the history (in memory and on disk), unless
+    /// it repeats the previous one.
+    fn remember(&mut self, entry: &str) {
+        if let Self::Editor { editor, history } = self
+            && editor.add_history_entry(entry).unwrap_or(false)
+        {
+            history::append(history, entry);
+        }
+    }
+}
+
 /// Runs the interactive Fern terminal REPL with streaming output, slash commands,
 /// persistent memory controls, optional voice input (`/listen`), and TTS playback.
 /// Used when stdin isn't a terminal, with `--plain`, or without the `tui` feature.
@@ -517,25 +586,18 @@ pub async fn run_repl(
         }
     };
 
-    let stdin = io::stdin();
-    let mut reader = stdin.lock();
-    let mut line = String::new();
-
+    let mut input = LineReader::new(config);
     loop {
-        print!("\n{}", theme::paint_bold("❯ ", accent_alt()));
-        io::stdout().flush()?;
-
-        line.clear();
-        let bytes = reader.read_line(&mut line)?;
-        if bytes == 0 {
+        let Some(line) = input.read()? else {
             println!();
             break;
-        }
+        };
 
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
+        input.remember(trimmed);
 
         if let Some(cmd) = parse_slash_command(trimmed) {
             if let Some(result) = apply_command(model, memory, config, &cmd) {

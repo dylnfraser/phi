@@ -23,6 +23,7 @@ chrono = "0.4.45"
 abacus = { git = "https://github.com/SimplyPickles/abacus", branch = "main", default-features = false, features = ["units", "currencies", "date"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "layout-cache", "scrolling-regions"], optional = true }
 unicode-width = { version = "0.2", optional = true }
+rustyline = { version = "19.0.0", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 # Reading the terminal's reply to the background-color query (theme detection).
