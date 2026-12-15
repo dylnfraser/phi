@@ -5,35 +5,74 @@
 
 use chrono::{Duration, NaiveDateTime};
 
-/// "20 minutes before my next meeting" -> (-20, "my next meeting");
-/// "when the dentist starts" -> (0, "the dentist"). `None` for anything else.
-pub fn relative_time(value: &str) -> Option<(i64, String)> {
+/// A time given relative to an event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Relative {
+    /// Minutes from the event's start (or end), negative for before.
+    pub minutes: i64,
+    /// The words naming the event ("my next meeting").
+    pub reference: String,
+    /// Counted from when the event ends ("after the dentist").
+    pub from_end: bool,
+}
+
+fn rel(minutes: i64, reference: &str, from_end: bool) -> Option<Relative> {
+    let reference = reference.trim();
+    (!reference.is_empty()).then(|| Relative {
+        minutes,
+        reference: reference.to_owned(),
+        from_end,
+    })
+}
+
+/// "20 minutes before my next meeting" -> -20 from the start of "my next
+/// meeting"; "when the dentist starts" -> its start; "10 minutes after the
+/// gym" and "when the gym ends" -> from its end. `None` for anything else.
+pub fn relative_time(value: &str) -> Option<Relative> {
     let v = value
         .trim()
         .trim_end_matches(['.', '?', '!'])
         .to_lowercase();
     let words: Vec<&str> = v.split_whitespace().collect();
     // "when X starts", "at the start of X", "as X starts".
-    for (lead, tail) in [
-        ("when ", " starts"),
-        ("as ", " starts"),
-        ("when ", " begins"),
+    for (lead, tail, from_end) in [
+        ("when ", " starts", false),
+        ("as ", " starts", false),
+        ("when ", " begins", false),
+        ("when ", " ends", true),
+        ("when ", " finishes", true),
+        ("when ", " is over", true),
+        ("once ", " ends", true),
+        ("once ", " is over", true),
     ] {
         if let Some(rest) = v.strip_prefix(lead).and_then(|r| r.strip_suffix(tail)) {
-            return Some((0, rest.trim().to_owned()));
+            return rel(0, rest, from_end);
         }
     }
     if let Some(rest) = v.strip_prefix("at the start of ") {
-        return Some((0, rest.trim().to_owned()));
+        return rel(0, rest, false);
     }
-    let before = words.iter().position(|w| *w == "before")?;
-    let reference = words[before + 1..].join(" ");
-    if reference.is_empty() {
-        return None;
+    if let Some(rest) = v.strip_prefix("at the end of ") {
+        return rel(0, rest, true);
     }
-    let amount = &words[..before];
-    let minutes = match amount {
-        [] | ["right"] | ["just"] => 0,
+    let (pivot, from_end) = words
+        .iter()
+        .position(|w| *w == "before")
+        .map(|i| (i, false))
+        .or_else(|| words.iter().position(|w| *w == "after").map(|i| (i, true)))?;
+    let reference = words[pivot + 1..].join(" ");
+    let minutes = amount_minutes(&words[..pivot])?;
+    rel(
+        if from_end { minutes } else { -minutes },
+        &reference,
+        from_end,
+    )
+}
+
+/// "20 minutes", "an hour", "half an hour" (or nothing, "right") in minutes.
+fn amount_minutes(amount: &[&str]) -> Option<i64> {
+    Some(match amount {
+        [] | ["right"] | ["just"] | ["straight"] => 0,
         [n, unit] | ["about", n, unit] => {
             let n: f64 = match *n {
                 "a" | "an" | "one" => 1.0,
@@ -55,7 +94,7 @@ pub fn relative_time(value: &str) -> Option<(i64, String)> {
             } else {
                 return None;
             };
-            // More than a week before an event is a different kind of request.
+            // More than a week from an event is a different kind of request.
             let minutes = (n * per).round();
             if !(1.0..=7.0 * 24.0 * 60.0).contains(&minutes) {
                 return None;
@@ -65,8 +104,28 @@ pub fn relative_time(value: &str) -> Option<(i64, String)> {
         ["half", "an", unit] if unit.starts_with("hour") => 30,
         ["an", "hour", "and", "a", "half"] => 90,
         _ => return None,
+    })
+}
+
+/// Whether a relative `phrase` surely names an event, so a call mustn't run
+/// at a guessed time when no such event is found. "after work" or "after
+/// lunch" may be a plain part of the day; "after the dentist", "10 minutes
+/// after gym" and "before lunch" (the event form Fern has always read) name
+/// one.
+pub fn names_an_event(phrase: &str) -> bool {
+    let Some(r) = relative_time(phrase) else {
+        return false;
     };
-    Some((-minutes, reference))
+    let lower = phrase.trim().to_lowercase();
+    let bare_after = lower.starts_with("after ")
+        || lower.starts_with("right after ")
+        || lower.starts_with("just after ")
+        || lower.starts_with("straight after ");
+    !bare_after
+        || r.reference
+            .split_whitespace()
+            .next()
+            .is_some_and(|w| matches!(w, "the" | "my" | "our" | "this" | "that"))
 }
 
 /// Whether `text` gives a time relative to an event ("remind me to leave 20
@@ -83,9 +142,7 @@ pub fn relative_phrase(text: &str) -> Option<String> {
     (0..words.len()).find_map(|i| {
         let phrase = words[i..].join(" ");
         relative_time(&phrase)
-            .is_some_and(|(_, reference)| {
-                !reference.is_empty() && super::fast_router::normalize_when(&reference).is_none()
-            })
+            .is_some_and(|r| super::fast_router::normalize_when(&r.reference).is_none())
             .then_some(phrase)
     })
 }
@@ -97,19 +154,37 @@ pub fn without_relative_time(text: &str) -> Option<String> {
     let words: Vec<&str> = text.split_whitespace().collect();
     (1..words.len())
         .find(|&i| {
-            relative_time(&words[i..].join(" ")).is_some_and(|(_, reference)| {
-                !reference.is_empty() && super::fast_router::normalize_when(&reference).is_none()
-            })
+            relative_time(&words[i..].join(" "))
+                .is_some_and(|r| super::fast_router::normalize_when(&r.reference).is_none())
         })
         .map(|i| words[..i].join(" "))
 }
 
 /// `(title, start)` for each event in a calendar listing ("events (next 7
-/// days): Gym (2026-12-15 07:00); Dentist (2026-12-16 14:00)").
+/// days): Gym (2026-12-15 07:00-08:00); Dentist (2026-12-16 14:00)").
 pub fn listed_events(listing: &str) -> Vec<(String, NaiveDateTime)> {
+    listed_spans(listing)
+        .into_iter()
+        .map(|e| (e.title, e.start))
+        .collect()
+}
+
+/// An event in a calendar listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Span {
+    pub title: String,
+    pub start: NaiveDateTime,
+    /// When it ends, if the listing said.
+    pub end: Option<NaiveDateTime>,
+}
+
+/// Each event in a calendar listing, with its end when given ("Gym
+/// (2026-12-15 07:00-08:00)", or "-2026-12-16 09:00" on another day).
+pub fn listed_spans(listing: &str) -> Vec<Span> {
+    const STAMP: &str = "%Y-%m-%d %H:%M";
     let body = listing.split_once("): ").map_or(listing, |(_, rest)| rest);
-    // Each event ends with " (YYYY-MM-DD HH:MM)"; its title is everything
-    // since the previous one (titles may contain "; ").
+    // Each event ends with " (YYYY-MM-DD HH:MM[-end])"; its title is
+    // everything since the previous one (titles may contain "; ").
     let mut events = Vec::new();
     let mut from = 0;
     let mut search = 0;
@@ -121,18 +196,48 @@ pub fn listed_events(listing: &str) -> Vec<(String, NaiveDateTime)> {
         let Some(stamp) = body.get(stamp_start..stamp_end) else {
             break;
         };
-        if body.get(stamp_end..stamp_end + 1) != Some(")") {
-            continue;
-        }
-        let Ok(when) = NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M") else {
+        let Ok(start) = NaiveDateTime::parse_from_str(stamp, STAMP) else {
             continue;
         };
+        let Some(close) = body[stamp_end..].find(')').map(|i| stamp_end + i) else {
+            break;
+        };
+        let end = match &body[stamp_end..close] {
+            "" => None,
+            tail => {
+                let Some(tail) = tail.strip_prefix('-') else {
+                    continue;
+                };
+                if let Ok(t) = chrono::NaiveTime::parse_from_str(tail, "%H:%M") {
+                    Some(start.date().and_time(t)).filter(|e| *e >= start)
+                } else if let Ok(e) = NaiveDateTime::parse_from_str(tail, STAMP) {
+                    Some(e).filter(|e| *e >= start)
+                } else {
+                    continue;
+                }
+            }
+        };
         let title = body[from..open].trim().trim_start_matches(';').trim();
-        events.push((title.to_owned(), when));
-        from = stamp_end + 1;
+        events.push(Span {
+            title: title.to_owned(),
+            start,
+            end,
+        });
+        from = close + 1;
         search = from;
     }
     events
+}
+
+/// How a listing shows an event's time: "2026-12-15 07:00-08:00", or
+/// "2026-12-15 22:00-2026-12-16 01:00" when it ends on another day.
+pub fn listing_time(start: NaiveDateTime, end: Option<NaiveDateTime>) -> String {
+    let from = start.format("%Y-%m-%d %H:%M");
+    match end.filter(|e| *e > start) {
+        Some(e) if e.date() == start.date() => format!("{from}-{}", e.format("%H:%M")),
+        Some(e) => format!("{from}-{}", e.format("%Y-%m-%d %H:%M")),
+        None => from.to_string(),
+    }
 }
 
 /// Words that name events in general ("my next meeting" is whatever's next).
@@ -157,6 +262,34 @@ pub fn pick_event<'a>(
     reference: &str,
     now: NaiveDateTime,
 ) -> Option<&'a (String, NaiveDateTime)> {
+    pick(
+        events,
+        reference,
+        |(_, start)| *start > now,
+        |(title, start)| (title, *start),
+    )
+}
+
+/// The event `r` means among `spans`, and the time it gives ("10 minutes
+/// after the gym" -> ten minutes after the gym ends). An event still going
+/// counts for times after it; one without a listed end doesn't.
+pub fn resolve(spans: &[Span], r: &Relative, now: NaiveDateTime) -> Option<String> {
+    let base = |s: &Span| if r.from_end { s.end } else { Some(s.start) };
+    let event = pick(
+        spans,
+        &r.reference,
+        |s| base(s).is_some_and(|t| t > now),
+        |s| (&s.title, s.start),
+    )?;
+    shifted(base(event)?, r.minutes)
+}
+
+fn pick<'a, T>(
+    events: &'a [T],
+    reference: &str,
+    ahead: impl Fn(&T) -> bool,
+    key: impl Fn(&T) -> (&String, NaiveDateTime),
+) -> Option<&'a T> {
     let filler = [
         "my", "the", "a", "an", "next", "upcoming", "first", "our", "this", "that", "with", "at",
         "for", "of", "to", "and", "in", "on", "from",
@@ -167,10 +300,10 @@ pub fn pick_event<'a>(
         .map(str::to_lowercase)
         .collect();
     let any = wanted.is_empty() || wanted.iter().all(|w| ANY_EVENT.contains(&w.as_str()));
-    let mut upcoming: Vec<&(String, NaiveDateTime)> =
-        events.iter().filter(|(_, t)| *t > now).collect();
-    upcoming.sort_by_key(|(_, t)| *t);
-    upcoming.into_iter().find(|(title, _)| {
+    let mut upcoming: Vec<&T> = events.iter().filter(|e| ahead(e)).collect();
+    upcoming.sort_by_key(|e| key(e).1);
+    upcoming.into_iter().find(|e| {
+        let title = key(e).0;
         any || {
             let title = title.to_lowercase();
             wanted
@@ -203,27 +336,79 @@ mod tests {
 
     #[test]
     fn reads_times_relative_to_events() {
-        let r = |v: &str| relative_time(v);
+        let r = |v: &str| relative_time(v).map(|r| (r.minutes, r.reference, r.from_end));
+        let s = |m: i64, reference: &str, end: bool| Some((m, reference.to_owned(), end));
         assert_eq!(
             r("20 minutes before my next meeting"),
-            Some((-20, "my next meeting".into()))
+            s(-20, "my next meeting", false)
         );
         assert_eq!(
             r("an hour before the dentist"),
-            Some((-60, "the dentist".into()))
+            s(-60, "the dentist", false)
         );
-        assert_eq!(r("half an hour before gym"), Some((-30, "gym".into())));
-        assert_eq!(r("before my flight"), Some((0, "my flight".into())));
-        assert_eq!(
-            r("when the standup starts"),
-            Some((0, "the standup".into()))
-        );
+        assert_eq!(r("half an hour before gym"), s(-30, "gym", false));
+        assert_eq!(r("before my flight"), s(0, "my flight", false));
+        assert_eq!(r("when the standup starts"), s(0, "the standup", false));
+        assert_eq!(r("10 minutes after the gym"), s(10, "the gym", true));
+        assert_eq!(r("right after my meeting"), s(0, "my meeting", true));
+        assert_eq!(r("an hour after the dentist"), s(60, "the dentist", true));
+        assert_eq!(r("when the standup ends"), s(0, "the standup", true));
+        assert_eq!(r("once class is over"), s(0, "class", true));
         assert_eq!(r("tomorrow at 6"), None);
         assert_eq!(r("before"), None);
+        assert_eq!(r("after"), None);
         assert_eq!(r("1e15 minutes before my meeting"), None);
         assert_eq!(r("-20 minutes before my meeting"), None);
         assert_eq!(r("9999999999 hours before the dentist"), None);
         assert_eq!(r("lots of time before lunch"), None);
+        assert_eq!(r("lots of time after lunch"), None);
+    }
+
+    #[test]
+    fn only_some_after_phrases_surely_name_an_event() {
+        assert!(names_an_event("after the dentist"));
+        assert!(names_an_event("10 minutes after gym"));
+        assert!(names_an_event("when the standup ends"));
+        assert!(names_an_event("20 minutes before the dentist"));
+        assert!(!names_an_event("after work"));
+        assert!(!names_an_event("right after lunch"));
+    }
+
+    #[test]
+    fn counts_times_after_an_event_from_its_end() {
+        let spans = listed_spans(
+            "events (next 7 days): Gym (2026-12-15 07:00-08:30); Dentist (2026-12-16 14:00); Party (2026-12-15 22:00-2026-12-16 01:00)",
+        );
+        assert_eq!(spans.len(), 3);
+        assert_eq!(spans[0].end, Some(at("2026-12-15 08:30")));
+        assert_eq!(spans[1].end, None);
+        assert_eq!(spans[2].end, Some(at("2026-12-16 01:00")));
+        assert_eq!(listed_events("Gym (2026-12-15 07:00-08:30)")[0].0, "Gym");
+        let now = at("2026-12-15 08:00");
+        let when = |p: &str| resolve(&spans, &relative_time(p).unwrap(), now);
+        // Still going: it ends ahead, so "after" counts.
+        assert_eq!(
+            when("10 minutes after the gym").as_deref(),
+            Some("2026-12-15 08:40")
+        );
+        assert_eq!(
+            when("15 minutes before the dentist").as_deref(),
+            Some("2026-12-16 13:45")
+        );
+        // No end listed: no guess.
+        assert_eq!(when("after the dentist"), None);
+        assert_eq!(
+            when("when the party is over").as_deref(),
+            Some("2026-12-16 01:00")
+        );
+        assert_eq!(
+            listing_time(at("2026-12-15 07:00"), Some(at("2026-12-15 08:30"))),
+            "2026-12-15 07:00-08:30"
+        );
+        assert_eq!(
+            listing_time(at("2026-12-15 07:00"), None),
+            "2026-12-15 07:00"
+        );
     }
 
     #[test]

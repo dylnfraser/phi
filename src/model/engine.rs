@@ -1521,7 +1521,7 @@ impl Model {
     async fn event_times(&self, calls: &[ToolCall], request: &str) -> HashMap<String, String> {
         use crate::tools::{
             manifest::{self, ParamKind},
-            relative::{listed_events, pick_event, relative_time, shifted},
+            relative::{listed_spans, relative_time, resolve},
         };
         let mut phrases: Vec<String> = Vec::new();
         // The user's own words decide: a model doing the arithmetic itself
@@ -1538,7 +1538,9 @@ impl Model {
                 if matches!(kind, ParamKind::Datetime | ParamKind::Date)
                     && let Some(value) =
                         call.arguments.get(name).and_then(serde_json::Value::as_str)
-                    && relative_time(value).is_some()
+                    && relative_time(value).is_some_and(|r| {
+                        crate::tools::fast_router::normalize_when(&r.reference).is_none()
+                    })
                 {
                     phrases.push(value.to_owned());
                 }
@@ -1556,16 +1558,14 @@ impl Model {
         };
         let events: Vec<_> = executions
             .iter()
-            .flat_map(|e| listed_events(e.output.as_str()))
+            .flat_map(|e| listed_spans(e.output.as_str()))
             .collect();
         let now = chrono::Local::now().naive_local();
         phrases
             .into_iter()
             .enumerate()
             .filter_map(|(i, phrase)| {
-                let (minutes, reference) = relative_time(&phrase)?;
-                let (_, start) = pick_event(&events, &reference, now)?;
-                let time = shifted(*start, minutes)?;
+                let time = resolve(&events, &relative_time(&phrase)?, now)?;
                 // The request's own phrase also stands for "the time asked for".
                 let key = if i == 0
                     && crate::tools::relative::relative_phrase(request).as_deref()
@@ -1600,7 +1600,8 @@ impl Model {
         // time relative to an event that wasn't found: no call may run at a
         // time the model guessed instead.
         let request = grounding.lines().last().unwrap_or(grounding);
-        let unresolved = crate::tools::relative::relative_phrase(request).is_some()
+        let unresolved = crate::tools::relative::relative_phrase(request)
+            .is_some_and(|p| crate::tools::relative::names_an_event(&p))
             && !times.contains_key(REQUESTED_TIME);
         let single = calls.len() == 1;
         calls

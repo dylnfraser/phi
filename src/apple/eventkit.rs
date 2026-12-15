@@ -299,7 +299,13 @@ mod imp {
             .map_err(err)?;
         Ok(events
             .iter()
-            .map(|e| format!("{} ({})", e.title, e.start_date.format("%Y-%m-%d %H:%M")))
+            .map(|e| {
+                let when = crate::tools::relative::listing_time(
+                    naive(e.start_date),
+                    Some(naive(e.end_date)),
+                );
+                format!("{} ({when})", e.title)
+            })
             .collect::<Vec<_>>()
             .join("; "))
     }

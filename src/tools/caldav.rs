@@ -283,15 +283,28 @@ pub fn format_utc(dt: DateTime<Utc>) -> String {
     dt.format("%Y%m%dT%H%M%SZ").to_string()
 }
 
-/// Formats events as `"SUMMARY (YYYY-MM-DD HH:MM)"` sorted by start, joined by `"; "`.
+/// Formats events as `"SUMMARY (YYYY-MM-DD HH:MM-HH:MM)"` sorted by start, joined by `"; "`.
 /// Events without a parseable start are listed last without a time.
 pub fn format_event_list(events: &[IcalComponent]) -> String {
-    let mut rows: Vec<(Option<DateTime<Local>>, String)> =
-        events.iter().map(|e| (e.start(), e.summary())).collect();
-    rows.sort_by_key(|(start, _)| (start.is_none(), *start));
+    type Row = (Option<DateTime<Local>>, Option<DateTime<Local>>, String);
+    let mut rows: Vec<Row> = events
+        .iter()
+        .map(|e| {
+            // All-day events end at midnight after; that isn't a useful end.
+            let end = e
+                .get("DTEND")
+                .filter(|p| !is_date_value(p))
+                .and_then(parse_ical_datetime);
+            (e.start(), end, e.summary())
+        })
+        .collect();
+    rows.sort_by_key(|(start, _, _)| (start.is_none(), *start));
     rows.into_iter()
-        .map(|(start, title)| match start {
-            Some(s) => format!("{title} ({})", s.format("%Y-%m-%d %H:%M")),
+        .map(|(start, end, title)| match start {
+            Some(s) => format!(
+                "{title} ({})",
+                crate::tools::relative::listing_time(s.naive_local(), end.map(|e| e.naive_local()))
+            ),
             None => title,
         })
         .collect::<Vec<_>>()

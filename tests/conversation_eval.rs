@@ -247,8 +247,14 @@ impl StandInCalendar {
                     .unwrap()
                     .iter()
                     .filter(|e| e.start.date() >= from && e.start.date() < to)
-                    // As the real tools list them: "Title (YYYY-MM-DD HH:MM)".
-                    .map(|e| format!("{} ({})", e.title, e.start.format("%Y-%m-%d %H:%M")))
+                    // As the real tools list them: "Title (YYYY-MM-DD HH:MM-HH:MM)".
+                    .map(|e| {
+                        format!(
+                            "{} ({})",
+                            e.title,
+                            fern::tools::relative::listing_time(e.start, Some(e.end))
+                        )
+                    })
                     .collect();
                 Ok(if listed.is_empty() {
                     "no calendar events".to_owned()
@@ -1335,6 +1341,10 @@ async fn real_sessions_end_in_the_right_state() {
                 (
                     "remind me to leave 20 minutes before the dentist",
                     reminder_starting_at("leave", next_friday, (13, 40)),
+                ),
+                (
+                    "and remind me to buy floss 10 minutes after the dentist",
+                    reminder_starting_at("buy floss", next_friday, (15, 10)),
                 ),
             ],
         ),
