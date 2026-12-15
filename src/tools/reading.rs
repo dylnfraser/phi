@@ -90,8 +90,14 @@ fn is_local_ip(ip: IpAddr) -> bool {
 /// Why `url` can't be read, if it can't: not http(s), or on this machine or
 /// a private network (by name or by any address the name resolves to).
 pub fn refuse_url(url: &Url) -> Option<String> {
+    vet_url(url).err()
+}
+
+/// The addresses `url` may be fetched from, all public, or why it can't be
+/// read. A name that can't be looked up is refused too.
+pub fn vet_url(url: &Url) -> Result<Vec<std::net::SocketAddr>, String> {
     if !matches!(url.scheme(), "http" | "https") {
-        return Some(format!(
+        return Err(format!(
             "only web pages can be read, not {}: links",
             url.scheme()
         ));
@@ -109,20 +115,24 @@ pub fn refuse_url(url: &Url) -> Option<String> {
         || host.ends_with(".lan")
         || host.ends_with(".home.arpa")
     {
-        return Some(format!("{host} is on this computer or its network"));
+        return Err(format!("{host} is on this computer or its network"));
     }
+    let port = url.port_or_known_default().unwrap_or(443);
     let literal = host.trim_start_matches('[').trim_end_matches(']');
-    let addrs: Vec<IpAddr> = match literal.parse::<IpAddr>() {
-        Ok(ip) => vec![ip],
-        Err(_) => (host.as_str(), url.port_or_known_default().unwrap_or(443))
+    let addrs: Vec<std::net::SocketAddr> = match literal.parse::<IpAddr>() {
+        Ok(ip) => vec![std::net::SocketAddr::new(ip, port)],
+        Err(_) => (host.as_str(), port)
             .to_socket_addrs()
-            .map(|a| a.map(|s| s.ip()).collect())
+            .map(Iterator::collect)
             .unwrap_or_default(),
     };
-    addrs
-        .into_iter()
-        .any(is_local_ip)
-        .then(|| format!("{host} is on this computer or its network"))
+    if addrs.is_empty() {
+        return Err(format!("couldn't look up {host}"));
+    }
+    if addrs.iter().any(|a| is_local_ip(a.ip())) {
+        return Err(format!("{host} is on this computer or its network"));
+    }
+    Ok(addrs)
 }
 
 /// The most a page may be, and how long fetching it may take.
@@ -131,6 +141,12 @@ const MAX_PAGE_BYTES: usize = 3_000_000;
 const MAX_PAGE_TEXT: usize = 6_000;
 
 fn reading_client() -> Client {
+    reading_client_builder()
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
+fn reading_client_builder() -> reqwest::ClientBuilder {
     Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(12))
@@ -145,14 +161,25 @@ fn reading_client() -> Client {
                 attempt.follow()
             }
         }))
-        .build()
-        .unwrap_or_else(|_| Client::new())
 }
 
-async fn fetch_text(client: &Client, url: &Url) -> Result<(String, String), String> {
-    if let Some(why) = refuse_url(url) {
-        return Err(why);
-    }
+async fn fetch_text(_shared: &Client, url: &Url) -> Result<(String, String), String> {
+    // Looked up once, off the async threads, and the connection made only to
+    // the addresses checked (a name can't answer the check with a public
+    // address and the connection with a local one).
+    let checked = url.clone();
+    let addrs = tokio::task::spawn_blocking(move || vet_url(&checked))
+        .await
+        .map_err(|e| e.to_string())??;
+    let host = url.host_str().unwrap_or("").to_owned();
+    let client = if host.parse::<IpAddr>().is_ok() || host.starts_with('[') {
+        reading_client()
+    } else {
+        reading_client_builder()
+            .resolve_to_addrs(&host, &addrs)
+            .build()
+            .map_err(|e| e.to_string())?
+    };
     let resp = client
         .get(url.clone())
         .send()
@@ -188,17 +215,18 @@ async fn fetch_text(client: &Client, url: &Url) -> Result<(String, String), Stri
 /// Where an HTML redirect page sends the reader (`<meta http-equiv="refresh"
 /// content="0; url=...">`), resolved against `base`.
 pub fn meta_refresh(html: &str, base: &Url) -> Option<Url> {
-    let lower = html.to_lowercase();
+    // ASCII-only lowercasing keeps byte positions the same as in `html`.
+    let lower = html.to_ascii_lowercase();
     let at = lower
         .find("http-equiv=\"refresh\"")
         .or_else(|| lower.find("http-equiv='refresh'"))?;
     let tag_start = lower[..at].rfind('<')?;
     let tag_end = at + lower[at..].find('>')?;
     let tag = &html[tag_start..tag_end];
-    let content_at = tag.to_lowercase().find("content=")? + "content=".len();
+    let content_at = tag.to_ascii_lowercase().find("content=")? + "content=".len();
     let content = tag[content_at..].trim_start_matches(['"', '\'']);
     let content = &content[..content.find(['"', '\'']).unwrap_or(content.len())];
-    let url_at = content.to_lowercase().find("url=")? + "url=".len();
+    let url_at = content.to_ascii_lowercase().find("url=")? + "url=".len();
     base.join(content[url_at..].trim()).ok()
 }
 
@@ -890,6 +918,17 @@ mod tests {
             "https://blog.example/posts/real-post/"
         );
         assert!(meta_refresh("<html><body>hi</body></html>", &base).is_none());
+    }
+
+    #[test]
+    fn redirect_pages_with_any_text_dont_panic() {
+        let base = Url::parse("https://example.com/").unwrap();
+        let html =
+            "<p>İstanbul \u{212A}elvin</p><meta http-equiv=\"refresh\" content=\"0; url=/next\">";
+        assert_eq!(
+            meta_refresh(html, &base).unwrap().as_str(),
+            "https://example.com/next"
+        );
     }
 
     #[test]
