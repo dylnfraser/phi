@@ -4293,6 +4293,35 @@ async fn edits_to_the_item_just_added_are_understood_by_the_model() {
         &json!({ "action": "rename", "id": "e1", "new_title": "piano lesson" })
     );
 
+    // Naming the item in play is the same as "it".
+    *backend.tool_calls.lock().unwrap() = vec![change(json!({ "title": "Piano", "half": "pm" }))];
+    model.prompt("the piano one is pm").await.unwrap();
+    assert_eq!(
+        calendar.calls.lock().unwrap().last().unwrap(),
+        &json!({ "action": "move", "id": "e1", "new_start": "pm" })
+    );
+
+    // Naming another item edits that one, by title, never the item in play.
+    *backend.tool_calls.lock().unwrap() = vec![change(json!({ "title": "gym", "time": "8" }))];
+    model.prompt("actually make the gym one 8").await.unwrap();
+    assert_eq!(
+        calendar.calls.lock().unwrap().last().unwrap(),
+        &json!({ "action": "move", "title": "gym", "new_start": "8" })
+    );
+    // The model sometimes puts the item it means in new_title.
+    *backend.tool_calls.lock().unwrap() =
+        vec![change(json!({ "new_title": "gym", "time": "8:00" }))];
+    model.prompt("actually make the gym one 8").await.unwrap();
+    assert_eq!(
+        calendar.calls.lock().unwrap().last().unwrap(),
+        &json!({ "action": "move", "title": "gym", "new_start": "8:00" })
+    );
+    *backend.tool_calls.lock().unwrap() = vec![change(json!({ "title": "gym", "delete": true }))];
+    model.prompt("cancel the gym").await.unwrap();
+    assert_eq!(
+        calendar.calls.lock().unwrap().last().unwrap(),
+        &json!({ "action": "delete", "title": "gym" })
+    );
     // Not about the item: nothing changes.
     let before = calendar.calls.lock().unwrap().len();
     *backend.tool_calls.lock().unwrap() = vec![];

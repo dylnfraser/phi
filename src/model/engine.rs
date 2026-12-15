@@ -60,6 +60,7 @@ fn item_edit_spec() -> serde_json::Value {
                     "time": { "type": "string", "description": "a new clock time as the user said it, e.g. 6am for \"6 in the morning\", 7 pm, 6:30" },
                     "half": { "type": "string", "enum": ["am", "pm"], "description": "when they only say am or pm, morning or evening, with no time, e.g. pm for \"pm\"" },
                     "shift_minutes": { "type": "integer", "description": "to move it by an amount: 30 for \"half an hour later\", -60 for \"an hour earlier\"" },
+                    "title": { "type": "string", "description": "the item's name if they name one, e.g. gym for \"make the gym one 8\"" },
                     "new_title": { "type": "string", "description": "a new name, e.g. piano lesson for \"call it piano lesson\"" },
                     "delete": { "type": "boolean", "description": "true to remove it" }
                 }
@@ -80,12 +81,77 @@ fn no_change_spec() -> serde_json::Value {
     })
 }
 
+/// A new time with a "new name" but no item name: small models sometimes
+/// put the item they mean in `new_title` ("make the gym one 8" ->
+/// new_title=gym, time=8). Renaming and moving in one message is rare, so
+/// that name is taken as which item.
+fn which_item_fix(mut args: serde_json::Value) -> serde_json::Value {
+    let has = |key: &str| args.get(key).is_some_and(|v| !v.is_null() && v != "");
+    let moves = has("time") || has("day") || has("half") || has("shift_minutes");
+    if moves
+        && has("new_title")
+        && !has("title")
+        && let Some(obj) = args.as_object_mut()
+        && let Some(name) = obj.remove("new_title")
+    {
+        obj.insert("title".to_owned(), name);
+    }
+    args
+}
+
+/// Which item an edit is for: the one in play (by id), unless the user
+/// named a different one ("make the gym one 8" while the dentist is in
+/// play), which is then looked up by its title. Never the item in play by
+/// mistake.
+fn edit_target(id: &str, item_desc: &str, args: &serde_json::Value) -> serde_json::Value {
+    let named = args
+        .get("title")
+        .and_then(serde_json::Value::as_str)
+        .map(|t| t.trim().to_lowercase())
+        .filter(|t| !t.is_empty());
+    let in_play = item_title(item_desc).to_lowercase();
+    match named {
+        Some(named)
+            if !in_play.is_empty() && !in_play.contains(&named) && !named.contains(&in_play) =>
+        {
+            json!({ "title": named })
+        }
+        _ => json!({ "id": id }),
+    }
+}
+
+/// The current title in a change confirmation: "added 'sam's party' on
+/// Work, ..." -> "sam's party", "renamed 'a' to 'b' on Work" -> "b".
+fn item_title(desc: &str) -> &str {
+    let quoted = match desc.find("' to '") {
+        Some(at) => &desc[at + "' to '".len()..],
+        None => desc.split_once('\'').map_or("", |(_, rest)| rest),
+    };
+    match quoted.find("' on ") {
+        Some(end) => &quoted[..end],
+        None => quoted.rsplit_once('\'').map_or(quoted, |(title, _)| title),
+    }
+}
+
+fn with_target(mut call: serde_json::Value, target: &serde_json::Value) -> serde_json::Value {
+    if let (Some(call), Some(target)) = (call.as_object_mut(), target.as_object()) {
+        for (k, v) in target {
+            call.insert(k.clone(), v.clone());
+        }
+    }
+    call
+}
+
 /// The tool call for an item edit the model returned, resolved by Fern's
 /// own date code: a day and/or time as the user said it becomes `new_start`
 /// (the tools keep the rest, e.g. a new day keeps the time), "am"/"pm" flips
 /// the half of the day, and a shift moves it by minutes. Anything the parser
 /// can't read is dropped. Reminders reschedule their due time.
-fn item_edit_call(tool: &str, id: &str, args: &serde_json::Value) -> Option<ToolCall> {
+fn item_edit_call(
+    tool: &str,
+    target: serde_json::Value,
+    args: &serde_json::Value,
+) -> Option<ToolCall> {
     use crate::tools::productivity::parse_datetime_input;
     let text = |key: &str| {
         args.get(key)
@@ -101,9 +167,9 @@ fn item_edit_call(tool: &str, id: &str, args: &serde_json::Value) -> Option<Tool
     };
     let is_half = |v: &str| matches!(v.to_lowercase().replace('.', "").as_str(), "am" | "pm");
     let arguments = if args.get("delete").and_then(serde_json::Value::as_bool) == Some(true) {
-        json!({ "action": "delete", "id": id })
+        with_target(json!({ "action": "delete" }), &target)
     } else if let Some(title) = text("new_title") {
-        json!({ "action": "rename", "id": id, "new_title": title })
+        with_target(json!({ "action": "rename", "new_title": title }), &target)
     } else {
         // A "time" of just "pm" is a half of the day too.
         let (time, half) = match (text("time"), text("half")) {
@@ -125,11 +191,12 @@ fn item_edit_call(tool: &str, id: &str, args: &serde_json::Value) -> Option<Tool
                 if !(is_half(&when) || parse_datetime_input(&when).is_ok()) {
                     return None;
                 }
-                json!({ "action": action, "id": id, time_key: when })
+                with_target(json!({ "action": action, time_key: when }), &target)
             }
-            (None, Some(minutes)) if minutes != 0 => {
-                json!({ "action": action, "id": id, "shift_minutes": minutes })
-            }
+            (None, Some(minutes)) if minutes != 0 => with_target(
+                json!({ "action": action, "shift_minutes": minutes }),
+                &target,
+            ),
             _ => return None,
         }
     };
@@ -900,7 +967,9 @@ impl Model {
         .ok()?
         .ok()??;
         let call = turn.calls.iter().find(|c| c.name == "edit")?;
-        item_edit_call(&tool, &id, &call.arguments)
+        let args = which_item_fix(call.arguments.clone());
+        let target = edit_target(&id, &self.last_item_desc, &args);
+        item_edit_call(&tool, target, &args)
     }
 
     /// Asks the tool model whether `req` is about the user's schedule, offering
@@ -2437,4 +2506,27 @@ fn build_user_payload<'a>(
     }
 
     Cow::Owned(out)
+}
+
+#[cfg(test)]
+mod item_title_tests {
+    use super::item_title;
+
+    #[test]
+    fn current_title_from_confirmations() {
+        assert_eq!(
+            item_title("added 'piano practice' on Work, Tue Dec 15"),
+            "piano practice"
+        );
+        assert_eq!(
+            item_title("added 'sam's party' on Home, Fri"),
+            "sam's party"
+        );
+        assert_eq!(
+            item_title("renamed 'piano' to 'piano lesson' on Work, Tue"),
+            "piano lesson"
+        );
+        assert_eq!(item_title("moved 'gym' to 8"), "gym");
+        assert_eq!(item_title("no quotes here"), "");
+    }
 }
