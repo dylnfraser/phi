@@ -1279,7 +1279,8 @@ impl Model {
         };
         let calls: Vec<ToolCall> = calls.into_iter().filter(|c| c.name != "no_tool").collect();
         let times = self.event_times(&calls, req).await;
-        Ok(Some(self.checked_with_times(calls, &grounding, &times)))
+        let calls = self.checked_with_times(calls, &grounding, &times);
+        Ok(Some(self.with_event_places(calls, req).await))
     }
 
     /// Understands a message about the calendar event or reminder just
@@ -1522,7 +1523,125 @@ impl Model {
     async fn needle_action_calls(&self, req: &str) -> Result<Vec<ToolCall>, FernError> {
         let calls = self.needle.route_action(req, NEEDLE_ACTION_TOOLS).await?;
         let times = self.event_times(&calls, req).await;
-        Ok(self.checked_with_times(calls, req, &times))
+        let calls = self.checked_with_times(calls, req, &times);
+        Ok(self.with_event_places(calls, req).await)
+    }
+
+    /// Calls whose place names an event ("weather for my walk to piano
+    /// lessons", "weather where my 3pm is"): the place becomes the event's
+    /// location (or where the user is, when it has none) and the call's time
+    /// the event's start. Runs after the checks, which see the user's words.
+    async fn with_event_places(&self, calls: Vec<ToolCall>, request: &str) -> Vec<ToolCall> {
+        use crate::tools::{
+            manifest::{self, ParamKind},
+            relative::{event_named, listed_spans},
+        };
+        if self.needle.tool("calendar").is_none() {
+            return calls;
+        }
+        let lower = request.to_lowercase();
+        // The place the call names, or the request's "where my 3pm is".
+        let mut wanted = Vec::new();
+        let names_one_in_words = ["where my ", "where the ", " to my ", " to the ", "for my "]
+            .iter()
+            .any(|w| lower.contains(w));
+        for call in &calls {
+            // A new event's own location isn't another event.
+            if call.name == "calendar" {
+                continue;
+            }
+            let Some(tool) = self.needle.tool(&call.name) else {
+                continue;
+            };
+            let m = manifest::for_tool(tool.as_ref());
+            for (name, kind) in &m.kinds {
+                if *kind == ParamKind::Place {
+                    let value = call
+                        .arguments
+                        .get(name)
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_lowercase();
+                    if !value.is_empty() || names_one_in_words {
+                        wanted.push(value);
+                    }
+                }
+            }
+        }
+        if wanted.is_empty() || !crate::tools::relative::may_name_an_event(&lower) {
+            return calls;
+        }
+        let lookup = ToolCall {
+            name: "calendar".to_owned(),
+            arguments: json!({ "action": "upcoming", "days": 14 }),
+        };
+        let Ok(executions) = self.needle.execute_calls(vec![lookup]).await else {
+            return calls;
+        };
+        let spans: Vec<_> = executions
+            .iter()
+            .flat_map(|e| listed_spans(e.output.as_str()))
+            .collect();
+        let now = chrono::Local::now().naive_local();
+        calls
+            .into_iter()
+            .map(|mut call| {
+                if call.name == "calendar" {
+                    return call;
+                }
+                let Some(tool) = self.needle.tool(&call.name) else {
+                    return call;
+                };
+                let m = manifest::for_tool(tool.as_ref());
+                let action = call
+                    .arguments
+                    .get("action")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                let Some(args) = call.arguments.as_object_mut() else {
+                    return call;
+                };
+                for (name, kind) in &m.kinds {
+                    if *kind != ParamKind::Place {
+                        continue;
+                    }
+                    let value = args
+                        .get(name.as_str())
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_lowercase();
+                    let Some(event) = event_named(&spans, &value, &lower, now) else {
+                        continue;
+                    };
+                    args.insert(
+                        name.clone(),
+                        serde_json::Value::String(event.location.clone().unwrap_or_default()),
+                    );
+                    // The forecast (or whatever it is) for when the event is.
+                    let time_param = m.params_for(action.as_deref()).into_iter().find(|(p, _)| {
+                        matches!(m.kind(p), Some(ParamKind::Datetime | ParamKind::Date))
+                    });
+                    if let Some((param, _)) = time_param {
+                        let said = args
+                            .get(param)
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|v| crate::tools::productivity::parse_datetime_input(v).ok());
+                        if said.is_none_or(|d| d.date() == event.start.date()) {
+                            args.insert(
+                                param.to_owned(),
+                                serde_json::Value::String(
+                                    event.start.format("%Y-%m-%d %H:%M").to_string(),
+                                ),
+                            );
+                        }
+                    }
+                    break;
+                }
+                call
+            })
+            .collect()
     }
 
     /// Times given relative to an event ("20 minutes before my next

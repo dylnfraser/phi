@@ -300,9 +300,10 @@ mod imp {
         Ok(events
             .iter()
             .map(|e| {
-                let when = crate::tools::relative::listing_time(
+                let when = crate::tools::relative::listing_details(
                     naive(e.start_date),
                     Some(naive(e.end_date)),
+                    e.location.as_deref(),
                 );
                 format!("{} ({when})", e.title)
             })

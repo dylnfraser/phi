@@ -176,6 +176,8 @@ pub struct Span {
     pub start: NaiveDateTime,
     /// When it ends, if the listing said.
     pub end: Option<NaiveDateTime>,
+    /// Where it is, if the listing said.
+    pub location: Option<String>,
 }
 
 /// Each event in a calendar listing, with its end when given ("Gym
@@ -199,10 +201,23 @@ pub fn listed_spans(listing: &str) -> Vec<Span> {
         let Ok(start) = NaiveDateTime::parse_from_str(stamp, STAMP) else {
             continue;
         };
-        let Some(close) = body[stamp_end..].find(')').map(|i| stamp_end + i) else {
+        // The ")" that ends this event: followed by the next one or nothing
+        // (a location may hold parentheses of its own).
+        let Some(close) = body[stamp_end..]
+            .match_indices(')')
+            .map(|(i, _)| stamp_end + i)
+            .find(|&i| {
+                let after = &body[i + 1..];
+                after.is_empty() || after.starts_with("; ") || after.starts_with('\n')
+            })
+        else {
             break;
         };
-        let end = match &body[stamp_end..close] {
+        let (times, location) = match body[stamp_end..close].split_once(" at ") {
+            Some((times, place)) => (times, Some(place.trim().to_owned())),
+            None => (&body[stamp_end..close], None),
+        };
+        let end = match times {
             "" => None,
             tail => {
                 let Some(tail) = tail.strip_prefix('-') else {
@@ -222,11 +237,30 @@ pub fn listed_spans(listing: &str) -> Vec<Span> {
             title: title.to_owned(),
             start,
             end,
+            location: location.filter(|l| !l.is_empty()),
         });
         from = close + 1;
         search = from;
     }
     events
+}
+
+/// How a listing shows an event: its time, and where it is when known
+/// ("2026-12-15 07:00-08:00 at Crunch Fitness").
+pub fn listing_details(
+    start: NaiveDateTime,
+    end: Option<NaiveDateTime>,
+    location: Option<&str>,
+) -> String {
+    let time = listing_time(start, end);
+    match location.map(str::trim).filter(|l| !l.is_empty()) {
+        // Kept to one line, and without the "; " that separates events.
+        Some(place) => format!(
+            "{time} at {}",
+            place.replace(['\n', '\r'], ", ").replace("; ", ", ")
+        ),
+        None => time,
+    }
 }
 
 /// How a listing shows an event's time: "2026-12-15 07:00-08:00", or
@@ -316,6 +350,95 @@ fn pick<'a, T>(
                 })
         }
     })
+}
+
+/// Whether `request` may name one of the user's events as a place ("for
+/// my walk to piano lessons", "where my 3pm is", "at the dentist"): it says
+/// "my" or "the", so "weather in boston" never becomes a trip to boston.
+pub fn may_name_an_event(request: &str) -> bool {
+    request
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| matches!(w, "my" | "the" | "our"))
+}
+
+/// The upcoming (or still going) event `place` or `request` names: one
+/// whose title has every word of `place` ("piano lessons" -> "Piano
+/// lessons"), or that starts at the time in "my 3pm". With no `place`, the
+/// request's "where my X is" / "to X" / "at my X".
+pub fn event_named<'a>(
+    spans: &'a [Span],
+    place: &str,
+    request: &str,
+    now: NaiveDateTime,
+) -> Option<&'a Span> {
+    let filler = [
+        "my", "the", "a", "an", "our", "next", "upcoming", "is", "to", "at", "for", "where", "of",
+        "o'clock", "oclock",
+    ];
+    let mut upcoming: Vec<&Span> = spans
+        .iter()
+        .filter(|s| s.end.unwrap_or(s.start) > now || s.start > now)
+        .collect();
+    upcoming.sort_by_key(|s| s.start);
+    let find = |reference: &str| -> Option<&'a Span> {
+        let words: Vec<&str> = reference
+            .split(|c: char| !c.is_alphanumeric() && c != ':')
+            .filter(|w| !w.is_empty() && !filler.contains(w))
+            .collect();
+        if words.is_empty() {
+            return None;
+        }
+        // "my 3pm", "my 5 pm": the event starting then.
+        if let Some((h, m, _)) = super::fast_router::parse_clock(&words.join(" ")) {
+            use chrono::Timelike;
+            let afternoon = (1..=7).contains(&h) && !reference.contains("am");
+            let hour = if afternoon { h + 12 } else { h };
+            return upcoming
+                .iter()
+                .copied()
+                .find(|s| s.start.hour() == hour && s.start.minute() == m);
+        }
+        upcoming.iter().copied().find(|s| {
+            let title: Vec<String> = s
+                .title
+                .to_lowercase()
+                .split(|c: char| !c.is_alphanumeric())
+                .map(str::to_owned)
+                .collect();
+            words.iter().all(|w| {
+                title.iter().any(|t| {
+                    t == w || (w.len() >= 4 && t.starts_with(w)) || t.starts_with(&format!("{w}s"))
+                })
+            })
+        })
+    };
+    if !place.trim().is_empty() {
+        return find(place);
+    }
+    // Nothing given as the place: "where my 3pm is", "for my walk to piano
+    // lessons", "at my dentist".
+    let lower = request.to_lowercase();
+    let lower = lower.trim_end_matches(['?', '.', '!']);
+    for lead in [
+        "where my ",
+        "where the ",
+        " to my ",
+        " to the ",
+        " to ",
+        " at my ",
+        " at the ",
+    ] {
+        if let Some(at) = lower.rfind(lead) {
+            let rest = &lower[at + lead.len()..];
+            let rest = rest.strip_suffix(" is").unwrap_or(rest);
+            let rest = rest.strip_suffix(" will be").unwrap_or(rest);
+            if let Some(event) = find(rest) {
+                return Some(event);
+            }
+        }
+    }
+    None
 }
 
 /// The time `minutes` from `start`, as the tools take it.
@@ -461,6 +584,49 @@ mod tests {
         assert_eq!(
             pick_event(&calls, "my call with sarah", now).unwrap().0,
             "Call with Sarah"
+        );
+    }
+
+    #[test]
+    fn events_named_as_places() {
+        let spans = listed_spans(
+            "events: Gym (2026-12-15 07:00-08:00 at Crunch (Main St)); Piano lessons (2026-12-16 17:00-18:00 at Centerville); Team sync (2026-12-16 15:00-15:30)",
+        );
+        assert_eq!(spans.len(), 3);
+        assert_eq!(spans[0].location.as_deref(), Some("Crunch (Main St)"));
+        assert_eq!(spans[1].location.as_deref(), Some("Centerville"));
+        assert_eq!(spans[2].location, None);
+        let now = at("2026-12-15 19:00");
+        let named =
+            |place: &str, req: &str| event_named(&spans, place, req, now).map(|s| s.title.clone());
+        assert_eq!(
+            named("piano lessons", "weather for my walk to piano lessons").as_deref(),
+            Some("Piano lessons")
+        );
+        assert_eq!(
+            named("", "what's the weather where my 5pm is").as_deref(),
+            Some("Piano lessons")
+        );
+        assert_eq!(
+            named("", "what's the weather where my 3pm is").as_deref(),
+            Some("Team sync")
+        );
+        assert_eq!(
+            named("", "weather for my walk to piano lessons").as_deref(),
+            Some("Piano lessons")
+        );
+        // Over already.
+        assert_eq!(named("gym", "weather at the gym"), None);
+        assert_eq!(named("boston", "weather in boston"), None);
+        assert!(!may_name_an_event("weather in boston"));
+        assert!(may_name_an_event("weather where my 3pm is"));
+        assert_eq!(
+            listing_details(
+                at("2026-12-15 07:00"),
+                Some(at("2026-12-15 08:00")),
+                Some("A; B\nC")
+            ),
+            "2026-12-15 07:00-08:00 at A, B, C"
         );
     }
 }

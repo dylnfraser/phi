@@ -27,6 +27,7 @@ struct Event {
     start: NaiveDateTime,
     end: NaiveDateTime,
     calendar: String,
+    location: Option<String>,
 }
 
 /// Behaves like the EventKit calendar tool (ids, read-back replies, undo),
@@ -147,6 +148,7 @@ impl StandInCalendar {
                     start,
                     end: start + Duration::minutes(minutes),
                     calendar,
+                    location: args["location"].as_str().map(str::to_owned),
                 };
                 let text = format!("added {}", Self::describe(&event));
                 self.events.lock().unwrap().push(event.clone());
@@ -252,7 +254,11 @@ impl StandInCalendar {
                         format!(
                             "{} ({})",
                             e.title,
-                            fern::tools::relative::listing_time(e.start, Some(e.end))
+                            fern::tools::relative::listing_details(
+                                e.start,
+                                Some(e.end),
+                                e.location.as_deref()
+                            )
                         )
                     })
                     .collect();
@@ -906,8 +912,24 @@ fn seed_events(s: &Session) {
             start,
             end: start + Duration::hours(1),
             calendar: "Home".to_owned(),
+            location: None,
         });
     }
+}
+
+/// Piano lessons tomorrow at 5 PM, across town in Centerville.
+fn seed_piano(s: &Session) {
+    let start = (Local::now().date_naive() + Duration::days(1))
+        .and_hms_opt(17, 0, 0)
+        .unwrap();
+    s.calendar.events.lock().unwrap().push(Event {
+        id: "piano".to_owned(),
+        title: "Piano lessons".to_owned(),
+        start,
+        end: start + Duration::hours(1),
+        calendar: "Home".to_owned(),
+        location: Some("Centerville".to_owned()),
+    });
 }
 
 fn any() -> Check {
@@ -1030,6 +1052,22 @@ fn weather_on(day: fn() -> chrono::NaiveDate) -> Check {
             Ok(())
         } else {
             Err(format!("want the weather for {}, asked {last}", day()))
+        }
+    })
+}
+
+/// The weather was last asked for `place` on `day()`.
+fn weather_at(place: &'static str, day: fn() -> chrono::NaiveDate) -> Check {
+    let on_day = weather_on(day);
+    Box::new(move |s| {
+        on_day(s)?;
+        let asked = s.weather.asked.lock().unwrap();
+        let last = asked.last().unwrap();
+        let location = last["location"].as_str().unwrap_or("").to_lowercase();
+        if location.contains(place) {
+            Ok(())
+        } else {
+            Err(format!("want the weather in {place}, asked {last}"))
         }
     })
 }
@@ -1404,6 +1442,19 @@ async fn real_sessions_end_in_the_right_state() {
             ],
         ),
         (
+            "weather for an event",
+            vec![
+                (
+                    "how will the weather be for my walk to piano lessons",
+                    weather_at("centerville", tomorrow),
+                ),
+                (
+                    "what's the weather where my 5pm is",
+                    weather_at("centerville", tomorrow),
+                ),
+            ],
+        ),
+        (
             "fixing a saved name",
             vec![
                 ("my name is alxe", any()),
@@ -1502,6 +1553,9 @@ async fn real_sessions_end_in_the_right_state() {
         let mut s = session();
         if name.starts_with("schedule questions") || name.starts_with("instructions in") {
             seed_events(&s);
+        }
+        if name.starts_with("weather for an event") {
+            seed_piano(&s);
         }
         for (said, check) in steps {
             turns += 1;
