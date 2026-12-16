@@ -1003,6 +1003,16 @@ impl Model {
         {
             executions.extend(self.needle.execute_calls(vec![call]).await?);
         }
+        // Nothing ran, but one look-up clearly fits ("what should i wear
+        // tomorrow" -> the weather): run it rather than answer from nothing.
+        if executions.is_empty()
+            && !crate::tools::needle::is_trivial_query(req)
+            && !self.needle.is_small_talk(req)
+            && let Some(call) = self.needle.confident_read_call(req, None)
+        {
+            self.set_router("read-fallback");
+            executions.extend(self.needle.execute_calls(vec![call]).await?);
+        }
         // Phrasings the keywords miss ("am i slammed later", "got anything
         // after lunch"): when nothing ran and the message hints at a time or
         // plans, the tool model decides, with only the calendar to call.

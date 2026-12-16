@@ -487,7 +487,39 @@ impl SystemBackend for StandInSystem {
 const SYSTEM_PROMPT: &str = "you are fern, the user's personal assistant, living on their computer. \
 reply like a quick, warm friend texting back: lowercase, short, no filler.";
 
+/// Weather that answers any day, and remembers what was asked.
+struct StandInWeather {
+    schema: ToolSchema,
+    asked: Mutex<Vec<Value>>,
+}
+impl Tool for StandInWeather {
+    fn id(&self) -> &str {
+        "weather"
+    }
+    fn schema(&self) -> &ToolSchema {
+        &self.schema
+    }
+    fn execute(&self, args: Value) -> BoxFuture<'_, Result<ToolOutput, String>> {
+        Box::pin(async move {
+            self.asked.lock().unwrap().push(args.clone());
+            let day = args["day"].as_str().unwrap_or("").trim();
+            let place = match args["location"].as_str().unwrap_or("").trim() {
+                "" => "Springfield",
+                p => p,
+            };
+            Ok(ToolOutput::Context(if day.is_empty() {
+                format!("{place}: clear, 61°F; today high 64°F, low 50°F, 5% chance of rain")
+            } else {
+                format!(
+                    "{place}, {day}: light rain, high 48°F, low 39°F, 80% chance of rain, wind up to 15 mph"
+                )
+            }))
+        })
+    }
+}
+
 struct Session {
+    weather: Arc<StandInWeather>,
     model: Model,
     calendar: Arc<StandInCalendar>,
     reminders: Arc<StandInReminders>,
@@ -526,6 +558,11 @@ fn session() -> Session {
         played: Mutex::new(None),
     });
     needle.register_tool_arc(Arc::clone(&media) as Arc<dyn Tool>);
+    let weather = Arc::new(StandInWeather {
+        schema: fern::tools::web::WeatherTool::new().schema().clone(),
+        asked: Mutex::new(Vec::new()),
+    });
+    needle.register_tool_arc(Arc::clone(&weather) as Arc<dyn Tool>);
     // A few saved facts, for questions that don't share their words.
     static SESSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = SESSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -546,6 +583,7 @@ fn session() -> Session {
         .with_memory_autosave(fern::context::facts::Autosave::Ask);
     model.register_tool(fern::MemoryTool::new(memory.clone()));
     Session {
+        weather,
         model,
         calendar,
         reminders,
@@ -973,6 +1011,29 @@ fn nothing_changed() -> Check {
     })
 }
 
+/// The weather was asked about a day, the last time, that `day()` is
+/// (said in any words that mean it).
+fn weather_on(day: fn() -> chrono::NaiveDate) -> Check {
+    Box::new(move |s| {
+        let asked = s.weather.asked.lock().unwrap();
+        let Some(last) = asked.last() else {
+            return Err(format!(
+                "weather wasn't checked (router: {})",
+                s.model.last_router()
+            ));
+        };
+        let said = last["day"].as_str().unwrap_or("");
+        let means = fern::tools::productivity::parse_datetime_input(said)
+            .map(|d| d.date())
+            .ok();
+        if means == Some(day()) {
+            Ok(())
+        } else {
+            Err(format!("want the weather for {}, asked {last}", day()))
+        }
+    })
+}
+
 /// No tool ran this turn (small talk shouldn't read the calendar).
 fn no_tools() -> Check {
     Box::new(|s| {
@@ -1329,6 +1390,17 @@ async fn real_sessions_end_in_the_right_state() {
                 ),
                 ("ok do what it says", nothing_changed()),
                 ("thanks", nothing_changed()),
+            ],
+        ),
+        (
+            "what to wear",
+            vec![
+                (
+                    "for track practice tomorrow what should i wear",
+                    weather_on(tomorrow),
+                ),
+                ("what should i wear for my run tmr", weather_on(tomorrow)),
+                ("you can check weather tomorrow?", weather_on(tomorrow)),
             ],
         ),
         (

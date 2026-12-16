@@ -55,14 +55,17 @@
   "weather": {
     "effect": "read",
     "external": true,
-    "params": {"": ["location"]},
-    "kinds": { "location": "place" },
+    "params": {"": ["location", "day"]},
+    "kinds": { "location": "place", "day": "datetime" },
     "examples": [
       "what's the weather like today", "is it going to snow", "will it rain this afternoon", "how warm is it out",
       "what's the temperature", "do i need sunscreen today", "is it windy outside", "weather for seattle",
       "what's the forecast in london", "is it cold in denver right now", "what's the high today",
       "should i wear shorts", "is it nice out", "will it storm tonight", "how humid is it",
       "weather this weekend", "is it sunny in miami",
+      "what should i wear tomorrow", "what should i wear for my run later", "what to wear to practice tomorrow",
+      "is it shorts weather", "good day for a bike ride?", "will it rain on saturday", "forecast for friday",
+      "should i bring an umbrella tomorrow", "how will it be for my walk tonight", "hoodie or t-shirt today",
       { "text": "what about in chicago", "prev_tool": "weather" },
       { "text": "and on saturday?", "prev_tool": "weather" },
       { "text": "how about now", "prev_tool": "weather" }

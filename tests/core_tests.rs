@@ -5186,3 +5186,78 @@ fn memory_keys_drop_my() {
     assert_eq!(canonical_key("name"), "name");
     assert_eq!(canonical_key("my"), "my");
 }
+
+#[test]
+fn weather_days_are_worked_out_from_the_words() {
+    use chrono::NaiveDate;
+    use fern::tools::web::forecast_days;
+    // Tuesday.
+    let today = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+    let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+    assert_eq!(forecast_days("", today), Ok(None));
+    assert_eq!(forecast_days("today", today), Ok(None));
+    let (days, at) = forecast_days("tomorrow", today).unwrap().unwrap();
+    assert_eq!((days, at), (vec![d(2026, 12, 16)], None));
+    let (days, at) = forecast_days("tomorrow at 4pm", today).unwrap().unwrap();
+    assert_eq!(days, vec![d(2026, 12, 16)]);
+    assert_eq!(
+        at.map(|t| t.format("%H:%M").to_string()).as_deref(),
+        Some("16:00")
+    );
+    let (days, _) = forecast_days("this weekend", today).unwrap().unwrap();
+    assert_eq!(days, vec![d(2026, 12, 19), d(2026, 12, 20)]);
+    assert!(forecast_days("in 30 days", today).is_err());
+    assert!(forecast_days("purple", today).is_err());
+}
+
+#[test]
+fn forecasts_read_as_a_line_per_day() {
+    use fern::tools::web::{Place, describe_forecast};
+    let place = Place {
+        name: "Boston".into(),
+        latitude: 42.36,
+        longitude: -71.06,
+        fahrenheit: true,
+    };
+    let body = serde_json::json!({
+        "daily": {
+            "time": ["2026-12-16"],
+            "weather_code": [61],
+            "temperature_2m_max": [52.4],
+            "temperature_2m_min": [40.6],
+            "precipitation_probability_max": [70],
+            "wind_speed_10m_max": [12.2]
+        },
+        "hourly": {
+            "time": ["2026-12-16T15:00", "2026-12-16T16:00"],
+            "temperature_2m": [50.0, 49.0],
+            "apparent_temperature": [46.0, 44.0],
+            "precipitation_probability": [55, 60],
+            "weather_code": [61, 61]
+        }
+    });
+    let at = chrono::NaiveTime::from_hms_opt(16, 30, 0);
+    assert_eq!(
+        describe_forecast(&place, &body, at).unwrap(),
+        "Boston, Wed Dec 16: light rain, high 52°F, low 41°F, 70% chance of rain, wind up to 12 mph\nat 4 PM: light rain, 49°F (feels like 44°F), 60% chance of rain"
+    );
+}
+
+#[tokio::test]
+#[ignore = "network"]
+async fn weather_forecasts_live() {
+    use fern::tools::Tool;
+    let tool = fern::tools::web::WeatherTool::new();
+    for args in [
+        serde_json::json!({"location": "boston", "day": "tomorrow at 4pm"}),
+        serde_json::json!({"location": "boston"}),
+        serde_json::json!({"location": "boston", "day": "this weekend"}),
+    ] {
+        println!(
+            "{args} -> {:?}",
+            tool.execute(args.clone())
+                .await
+                .map(|o| o.as_str().to_owned())
+        );
+    }
+}
