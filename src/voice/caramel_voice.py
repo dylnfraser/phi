@@ -35,6 +35,11 @@ QUALITY = {
 # A fixed seed: the default one ended cleanly in listening tests, while other
 # seeds sometimes added a stray sound after the last word.
 SEED = 697
+# Silence around each sentence: ffplay clips the very start while it opens
+# the audio device, and can exit before the last of the audio has played,
+# which cut syllables off short replies.
+PAD_BEFORE = 0.15
+PAD_AFTER = 0.35
 # A short pause before each sentence: without it, the first word of a short
 # line ("timer set for ...") came out slurred.
 LEAD_IN = "<p:200> "
@@ -132,6 +137,22 @@ def main() -> None:
                 audio.put(("error", str(e), True))
                 audio.put(None)
 
+    def silence(seconds: float) -> bytes:
+        return np.zeros(int(SAMPLE_RATE * seconds), dtype=np.float32).tobytes()
+
+    def start_player():
+        """ffplay reading raw audio, with a little silence first."""
+        proc = subprocess.Popen(
+            ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet",
+             "-f", "f32le", "-ar", str(SAMPLE_RATE), "-ch_layout", "mono", "-i", "-"],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            proc.stdin.write(silence(PAD_BEFORE))
+        except (BrokenPipeError, OSError):
+            pass
+        return proc
+
     def play() -> None:
         while True:
             sid, gen, audio = playlist.get()
@@ -152,11 +173,7 @@ def main() -> None:
                     buffered.append(data)
                     if not ready:
                         continue
-                    proc = subprocess.Popen(
-                        ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet",
-                         "-f", "f32le", "-ar", str(SAMPLE_RATE), "-ch_layout", "mono", "-i", "-"],
-                        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    )
+                    proc = start_player()
                     player[0] = proc
                     log(f"{sid} playing after {sum(len(b) for b in buffered) / SAMPLE_RATE:.1f}s buffered")
                     data = np.concatenate(buffered)
@@ -167,11 +184,7 @@ def main() -> None:
                     pass
             # A short sentence may finish before the head start: play it now.
             if proc is None and buffered and gen == generation[0]:
-                proc = subprocess.Popen(
-                    ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet",
-                     "-f", "f32le", "-ar", str(SAMPLE_RATE), "-ch_layout", "mono", "-i", "-"],
-                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                )
+                proc = start_player()
                 player[0] = proc
                 log(f"{sid} playing whole")
                 try:
@@ -179,6 +192,10 @@ def main() -> None:
                 except (BrokenPipeError, OSError):
                     pass
             if proc is not None:
+                try:
+                    proc.stdin.write(silence(PAD_AFTER))
+                except (BrokenPipeError, OSError):
+                    pass
                 try:
                     proc.stdin.close()
                 except OSError:

@@ -5595,14 +5595,11 @@ async fn caramel_voice_speaks_a_reply() {
     assert_eq!(tts.caramel_problem(), None);
     assert!(tts.caramel_ready());
     let spoken = std::time::Instant::now();
-    for sentence in [
-        "timer set for 30 minutes",
-        "you've got pilates at 8:30 tomorrow morning.",
-        "it's 61°F with a 40% chance of rain.",
-    ] {
+    for sentence in ["timer set for 30 minutes", "volume at 40", "done"] {
+        // Separate short replies, as they come.
         tts.enqueue(sentence);
+        tts.wait_idle().await;
     }
-    tts.wait_idle().await;
     println!(
         "spoke three sentences in {:.1}s",
         spoken.elapsed().as_secs_f32()
