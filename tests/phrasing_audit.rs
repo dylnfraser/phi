@@ -214,8 +214,13 @@ async fn everyday_phrasings_reach_the_right_tools() {
         if let Some(embedder) = config.semantic_embedder() {
             needle = needle.with_embedder(embedder.unwrap());
         }
+        // FERN_TOOL_ENDPOINT: another model picks the tools (as in Fern).
+        let picker: Option<Arc<dyn LlmBackend>> = config.to_tool_backend_config().map(|cfg| {
+            Arc::new(fern::OpenAiCompatBackend::new(cfg).unwrap()) as Arc<dyn LlmBackend>
+        });
         let mut model = Model::with_components(backend, "you are a helpful assistant.", needle)
-            .with_conversational_replies(false);
+            .with_conversational_replies(false)
+            .with_tool_backend(picker);
         let calls = Arc::new(Mutex::new(Vec::new()));
         for (id, schema) in &schemas {
             model.register_tool(StandIn {
