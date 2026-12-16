@@ -425,6 +425,7 @@ impl Needle {
     /// Ranks tools by meaning with `embedder` (see [`semantic`](super::semantic))
     /// instead of by shared keywords.
     pub fn with_embedder(mut self, embedder: Arc<dyn Embed>) -> Self {
+        super::semantic::share(&embedder);
         self.embedder = Some(embedder);
         self.link_memory();
         self.tool_index

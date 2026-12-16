@@ -156,6 +156,31 @@ pub fn load_embedder(dir: impl AsRef<Path>) -> Result<Arc<dyn Embed>, String> {
     }
 }
 
+/// The embedder Fern loaded, for anything else that compares meanings
+/// (passages of a page against a question). Set by `Needle::with_embedder`.
+static SHARED: std::sync::OnceLock<Arc<dyn Embed>> = std::sync::OnceLock::new();
+
+/// Makes `embedder` the one [`shared`] returns (the first one set stays).
+pub fn share(embedder: &Arc<dyn Embed>) {
+    let _ = SHARED.set(Arc::clone(embedder));
+}
+
+/// The embedder Fern loaded, if any.
+pub fn shared() -> Option<Arc<dyn Embed>> {
+    SHARED.get().cloned()
+}
+
+/// How alike `a` and `b` are (cosine similarity, 0 for empty vectors).
+pub fn similarity(a: &[f32], b: &[f32]) -> f32 {
+    let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let (na, nb) = (norm(a), norm(b));
+    if na == 0.0 || nb == 0.0 {
+        0.0
+    } else {
+        dot(a, b) / (na * nb)
+    }
+}
+
 /// Text as it's embedded: lowercased, with texting shorthand and common
 /// misspellings expanded ("tmr" → "tomorrow"), the same way routing reads it.
 pub fn prepare(text: &str) -> String {

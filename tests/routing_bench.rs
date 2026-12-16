@@ -770,3 +770,34 @@ async fn route_parity() {
         println!("  {n}");
     }
 }
+
+/// Passages that answer a question without sharing its words are found by
+/// meaning.
+#[test]
+#[ignore = "needs weights/potion-base-8M; run with --ignored"]
+fn passages_are_picked_by_meaning() {
+    use fern::tools::reading::{Page, best_passages_with};
+    let embedder = load_embedder("weights/potion-base-8M").unwrap();
+    let page = Page {
+        title: "t".into(),
+        site: None,
+        byline: None,
+        published: None,
+        paragraphs: vec![
+            "Subscribe to our newsletter for weekly deals.".into(),
+            "The battery lasts about nine hours on a single charge.".into(),
+            "Shipping is free on orders over fifty dollars.".into(),
+            "Our team has tested laptops since 2005.".into(),
+        ],
+    };
+    let best = best_passages_with(
+        &page,
+        "how long can i use it before plugging in",
+        1,
+        Some(embedder.as_ref()),
+    );
+    assert_eq!(
+        best,
+        ["The battery lasts about nine hours on a single charge."]
+    );
+}

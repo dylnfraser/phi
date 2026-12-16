@@ -488,21 +488,58 @@ pub fn one_per_site(links: Vec<(String, String)>, max: usize) -> Vec<(String, St
     out
 }
 
-/// The `n` paragraphs of `page` sharing the most words with `question`, in
-/// page order (none if nothing matches).
+/// The `n` paragraphs of `page` that best answer `question`, in page
+/// order: by meaning when Fern has its embedder (plus a little for shared
+/// words), else by shared words (none if nothing matches).
 pub fn best_passages(page: &Page, question: &str, n: usize) -> Vec<String> {
+    best_passages_with(
+        page,
+        question,
+        n,
+        crate::tools::semantic::shared().as_deref(),
+    )
+}
+
+/// [`best_passages`] with a given embedder (`None`: shared words only).
+pub fn best_passages_with(
+    page: &Page,
+    question: &str,
+    n: usize,
+    embedder: Option<&dyn crate::tools::semantic::Embed>,
+) -> Vec<String> {
     let asked = words(question);
-    let mut scored: Vec<(usize, usize)> = page
-        .paragraphs
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let have = words(p);
-            (i, asked.iter().filter(|w| have.contains(w)).count())
-        })
-        .filter(|(_, score)| *score > 0)
-        .collect();
-    scored.sort_by_key(|(i, score)| (std::cmp::Reverse(*score), *i));
+    let overlap = |p: &str| {
+        let have = words(p);
+        asked.iter().filter(|w| have.contains(w)).count()
+    };
+    let mut scored: Vec<(usize, f32)> = match embedder {
+        Some(e) => {
+            let q = e.embed(&crate::tools::semantic::prepare(question));
+            page.paragraphs
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let v = e.embed(&crate::tools::semantic::prepare(p));
+                    let shared = overlap(p) as f32 / asked.len().max(1) as f32;
+                    (i, crate::tools::semantic::similarity(&q, &v) + 0.2 * shared)
+                })
+                .collect::<Vec<_>>()
+        }
+        None => page
+            .paragraphs
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (i, overlap(p) as f32))
+            .filter(|(_, score)| *score > 0.0)
+            .collect(),
+    };
+    if embedder.is_some() {
+        // Unrelated paragraphs stay out: well below the best, or barely
+        // related at all.
+        let best = scored.iter().map(|(_, s)| *s).fold(0.0f32, f32::max);
+        scored.retain(|(_, s)| *s >= 0.1 && *s >= 0.6 * best);
+    }
+    scored.sort_by(|(i, a), (j, b)| b.total_cmp(a).then(i.cmp(j)));
     let mut picked: Vec<usize> = scored.into_iter().take(n).map(|(i, _)| i).collect();
     picked.sort_unstable();
     picked
@@ -943,10 +980,11 @@ mod tests {
                 "Stick vacuums are lighter and better for stairs.".into(),
             ],
         };
-        let best = best_passages(
+        let best = best_passages_with(
             &page,
             "robot vacuum or stick vacuum for a small apartment",
             2,
+            None,
         );
         assert_eq!(best.len(), 2);
         assert!(best[0].starts_with("Robot vacuums"));
