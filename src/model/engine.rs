@@ -447,6 +447,9 @@ pub struct Model {
     learning: Option<(std::path::PathBuf, crate::tools::learned::Learned)>,
     /// The example learned last turn, unlearned if that turn is undone.
     last_learned: Option<crate::tools::learned::LearnedExample>,
+    /// The previous turn's request and calls, for "no, i meant ..." to
+    /// correct what it was learned as.
+    learn_prev: Option<(String, Vec<ToolCall>)>,
     /// Calls that ran (and didn't fail) this turn.
     turn_calls: Vec<ToolCall>,
     needle: Needle,
@@ -535,6 +538,7 @@ impl Model {
             hints: None,
             learning: None,
             last_learned: None,
+            learn_prev: None,
             turn_calls: Vec::new(),
             needle,
             stats: SessionStats::default(),
@@ -2269,11 +2273,45 @@ impl Model {
     /// After a turn: a request the tool model (or Needle) had to work out,
     /// with one call that went through, becomes an example for that tool.
     fn learn_from_turn(&mut self, req: &str) {
+        use crate::tools::learned::LearnedExample;
         let router = self.last_router();
+        let previous = self
+            .learn_prev
+            .replace((req.trim().to_owned(), self.turn_calls.clone()));
         let Some((path, learned)) = self.learning.as_mut() else {
             return;
         };
         self.last_learned = None;
+        let as_example = |text: &str, call: &ToolCall| LearnedExample {
+            tool: call.name.clone(),
+            text: text.to_owned(),
+            action: call
+                .arguments
+                .get("action")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+        };
+        // "no, i meant the weather": the earlier request was for this call,
+        // not the one it got.
+        if is_correction(req) {
+            if let (Some((before, wrong)), [right]) = (previous, self.turn_calls.as_slice())
+                && let [wrong] = wrong.as_slice()
+                && right.name != "memory"
+            {
+                let fixed = as_example(&before, right);
+                let mistaken = as_example(&before, wrong);
+                if fixed != mistaken {
+                    learned.unlearn(&mistaken);
+                    learned.add(fixed);
+                    learned.save(path);
+                    // Used from the next request on, not only after a restart.
+                    let updated = learned.clone();
+                    self.needle.relearn(updated);
+                }
+            }
+            // The correction itself isn't a way of asking.
+            return;
+        }
         if !matches!(router, "llm" | "needle") || self.turn_calls.len() != 1 {
             return;
         }
@@ -2281,15 +2319,7 @@ impl Model {
         if call.name == "memory" {
             return;
         }
-        let example = crate::tools::learned::LearnedExample {
-            tool: call.name.clone(),
-            text: req.trim().to_owned(),
-            action: call
-                .arguments
-                .get("action")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned),
-        };
+        let example = as_example(req.trim(), call);
         learned.add(example.clone());
         learned.save(path);
         self.last_learned = Some(example);
@@ -3562,6 +3592,26 @@ fn reply_offers_something(reply: &str) -> bool {
     .iter()
     .any(|w| last.contains(w))
         || last.split_whitespace().count() <= 1
+}
+
+/// Whether `text` corrects what Fern just did: "no, i meant the weather",
+/// "not that, the alarm", "wrong one, i wanted spotify".
+fn is_correction(text: &str) -> bool {
+    let t = text.trim().to_lowercase().replace(',', "");
+    [
+        "no i meant",
+        "no i mean",
+        "i meant",
+        "no not that",
+        "not that",
+        "wrong one",
+        "that's not what i meant",
+        "thats not what i meant",
+        "no i wanted",
+        "i wanted",
+    ]
+    .iter()
+    .any(|lead| t.starts_with(lead))
 }
 
 fn might_be_about_schedule(text: &str) -> bool {

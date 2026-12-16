@@ -5500,3 +5500,61 @@ fn a_misspelled_name_is_retried_as_the_closest_listed_one() {
     );
     assert!(closest_listed_value(&call, "no calendar named 'wrok'").is_none());
 }
+
+#[tokio::test]
+async fn no_i_meant_teaches_the_right_tool() {
+    use fern::tools::learned::{Learned, LearnedExample};
+    let path = std::env::temp_dir().join(format!("fern-learned-fix-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let backend = Arc::new(MockBackend::new("ok"));
+    let mut model = Model::with_components(
+        Arc::clone(&backend) as Arc<dyn LlmBackend>,
+        "sys",
+        Needle::without_engine(),
+    )
+    .with_learning(path.clone());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    model.register_tool(recording_calendar(Arc::clone(&seen)));
+    model.register_tool(FnTool::new(
+        "weather",
+        ToolSchema::new(
+            "weather",
+            "Get the weather.",
+            json!({ "type": "object", "properties": { "location": { "type": "string" } } }),
+        ),
+        |_| Ok(ToolOutput::Context("sunny".into())),
+    ));
+    *backend.tool_calls.lock().unwrap() = vec![ToolCall {
+        name: "calendar".to_owned(),
+        arguments: json!({ "action": "today" }),
+    }];
+    model.prompt("how's my calendar today").await.unwrap();
+    *backend.tool_calls.lock().unwrap() = vec![ToolCall {
+        name: "weather".to_owned(),
+        arguments: json!({}),
+    }];
+    model.prompt("no, i meant the weather").await.unwrap();
+    let learned = Learned::load(&path);
+    let example = |tool: &str, action: Option<&str>| LearnedExample {
+        tool: tool.into(),
+        text: "how's my calendar today".into(),
+        action: action.map(str::to_owned),
+    };
+    assert!(
+        learned.examples.contains(&example("weather", None)),
+        "{learned:?}"
+    );
+    assert!(
+        !learned
+            .examples
+            .contains(&example("calendar", Some("today")))
+    );
+    assert!(
+        learned
+            .counters
+            .contains(&example("calendar", Some("today")))
+    );
+    // The correction itself isn't learned as a way of asking.
+    assert!(!learned.examples.iter().any(|e| e.text.contains("i meant")));
+    let _ = std::fs::remove_file(&path);
+}

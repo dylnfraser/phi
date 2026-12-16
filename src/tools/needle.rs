@@ -293,6 +293,17 @@ impl Needle {
 
     /// Adds examples learned from use (see [`learned`](super::learned)) to
     /// the tool index.
+    /// Replaces the learned examples while running (a correction just
+    /// taught one) and rebuilds the tool index with them in the background.
+    pub fn relearn(&mut self, learned: super::learned::Learned) {
+        self.learned = Arc::new(learned);
+        self.tool_index
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.prepare_tool_index();
+    }
+
     pub fn with_learned(mut self, learned: super::learned::Learned) -> Self {
         self.learned = Arc::new(learned);
         self.tool_index
