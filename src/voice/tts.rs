@@ -25,6 +25,20 @@ pub struct TtsEngine {
     pending: Arc<AtomicUsize>,
     /// Bumped by [`TtsEngine::stop`] so workers skip sentences queued before it.
     generation: Arc<AtomicU64>,
+    /// The Caramel-2 voice, when chosen (`tts_engine = "caramel"`): where it's
+    /// installed, which voice, and the helper once started.
+    caramel: Option<CaramelSetup>,
+    /// Sentences queued or playing with the system voice: while any are, a
+    /// reply keeps that voice (so two voices never talk over each other).
+    system_pending: Arc<AtomicUsize>,
+}
+
+struct CaramelSetup {
+    dir: std::path::PathBuf,
+    voice: String,
+    running: Mutex<Option<Arc<super::caramel::CaramelVoice>>>,
+    /// Why it couldn't start, once it couldn't (it isn't retried).
+    failed: Mutex<Option<String>>,
 }
 
 impl TtsEngine {
@@ -36,7 +50,119 @@ impl TtsEngine {
             queue_tx: Mutex::new(None),
             pending: Arc::new(AtomicUsize::new(0)),
             generation: Arc::new(AtomicU64::new(0)),
+            caramel: None,
+            system_pending: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Speaks with Caramel-2, installed in `dir`, once it has loaded (the
+    /// system voice until then, and if it can't run).
+    pub fn with_caramel(mut self, dir: std::path::PathBuf, voice: &str) -> Self {
+        self.caramel = Some(CaramelSetup {
+            dir,
+            voice: voice.to_owned(),
+            running: Mutex::new(None),
+            failed: Mutex::new(None),
+        });
+        self
+    }
+
+    /// Starts loading the Caramel-2 voice, if chosen (when speech is turned
+    /// on, so the first reply doesn't wait for it). Needs a Tokio runtime.
+    pub fn prepare(&self) {
+        let _ = self.caramel_voice();
+    }
+
+    /// Whether the Caramel-2 voice is loaded and speaking replies.
+    pub fn caramel_ready(&self) -> bool {
+        self.caramel.as_ref().is_some_and(|c| {
+            c.running
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+                .is_some_and(|v| v.is_ready())
+        })
+    }
+
+    /// Why the chosen Caramel-2 voice isn't being used, if it isn't.
+    pub fn caramel_problem(&self) -> Option<String> {
+        self.caramel
+            .as_ref()?
+            .failed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// The Caramel-2 helper, started on first use.
+    fn caramel_voice(&self) -> Option<Arc<super::caramel::CaramelVoice>> {
+        let setup = self.caramel.as_ref()?;
+        if setup
+            .failed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+        {
+            return None;
+        }
+        let mut running = setup.running.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(voice) = running.as_ref() {
+            if voice.is_alive() {
+                return Some(Arc::clone(voice));
+            }
+            *setup.failed.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some("the Caramel-2 helper stopped".to_owned());
+            *running = None;
+            return None;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            return None;
+        }
+        match super::caramel::CaramelVoice::start(&setup.dir, &setup.voice) {
+            Ok(voice) => {
+                *running = Some(Arc::clone(&voice));
+                Some(voice)
+            }
+            Err(why) => {
+                *setup.failed.lock().unwrap_or_else(|p| p.into_inner()) = Some(why);
+                None
+            }
+        }
+    }
+
+    /// Plays `cleaned` with Caramel-2 when it's ready and the system voice
+    /// isn't mid-reply; `false` if it should go to the system voice.
+    fn enqueue_caramel(&self, cleaned: &str) -> bool {
+        let Some(voice) = self.caramel_voice() else {
+            return false;
+        };
+        if !voice.is_ready() || self.system_pending.load(Ordering::SeqCst) > 0 {
+            return false;
+        }
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        let pending = Arc::clone(&self.pending);
+        let generation = Arc::clone(&self.generation);
+        let my_generation = generation.load(Ordering::SeqCst);
+        let text = cleaned.to_owned();
+        let system_voice = self.voice.clone();
+        let rate = self.rate_wpm;
+        voice.say(cleaned, move |played| {
+            // Couldn't be spoken (and wasn't stopped): the system voice says it.
+            if !played
+                && generation.load(Ordering::SeqCst) == my_generation
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                handle.spawn(async move {
+                    if let Ok(mut child) = spawn_say(system_voice.as_deref(), rate, &text) {
+                        let _ = child.wait().await;
+                    }
+                    pending.fetch_sub(1, Ordering::SeqCst);
+                });
+                return;
+            }
+            pending.fetch_sub(1, Ordering::SeqCst);
+        });
+        true
     }
 
     pub fn with_rate(mut self, wpm: u32) -> Self {
@@ -52,6 +178,9 @@ impl TtsEngine {
         if cleaned.is_empty() {
             return Ok(());
         }
+        if self.enqueue_caramel(&cleaned) {
+            return Ok(());
+        }
 
         let child = spawn_say(self.voice.as_deref(), self.rate_wpm, &cleaned)?;
         *self.active.lock().unwrap_or_else(|p| p.into_inner()) = Some(child);
@@ -65,9 +194,13 @@ impl TtsEngine {
         if cleaned.is_empty() {
             return;
         }
+        if self.enqueue_caramel(&cleaned) {
+            return;
+        }
 
         let mut guard = self.queue_tx.lock().unwrap_or_else(|p| p.into_inner());
         self.pending.fetch_add(1, Ordering::SeqCst);
+        self.system_pending.fetch_add(1, Ordering::SeqCst);
         if let Some(tx) = guard.as_ref()
             && tx.send(cleaned.clone()).is_ok()
         {
@@ -80,6 +213,7 @@ impl TtsEngine {
         let rate_wpm = self.rate_wpm;
         let active = Arc::clone(&self.active);
         let pending = Arc::clone(&self.pending);
+        let system_pending = Arc::clone(&self.system_pending);
         let generation = Arc::clone(&self.generation);
         let my_generation = generation.load(Ordering::SeqCst);
 
@@ -94,6 +228,7 @@ impl TtsEngine {
                     });
                 }
                 pending.fetch_sub(1, Ordering::SeqCst);
+                system_pending.fetch_sub(1, Ordering::SeqCst);
             }
         });
 
@@ -112,6 +247,13 @@ impl TtsEngine {
     /// Stops any in-progress speech and clears pending queued sentences immediately.
     pub fn stop(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(voice) = self
+            .caramel
+            .as_ref()
+            .and_then(|c| c.running.lock().unwrap_or_else(|p| p.into_inner()).clone())
+        {
+            voice.stop();
+        }
         *self.queue_tx.lock().unwrap_or_else(|p| p.into_inner()) = None;
         if let Some(mut child) = self.active.lock().unwrap_or_else(|p| p.into_inner()).take() {
             let _ = child.start_kill();

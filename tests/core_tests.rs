@@ -5565,3 +5565,38 @@ async fn no_i_meant_teaches_the_right_tool() {
     assert!(!learned.examples.iter().any(|e| e.text.contains("i meant")));
     let _ = std::fs::remove_file(&path);
 }
+
+/// Speaks one reply with the Caramel-2 voice, start to finish (plays audio).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Caramel-2 installed; plays audio"]
+async fn caramel_voice_speaks_a_reply() {
+    let dir = fern::voice::caramel::default_dir();
+    assert_eq!(fern::voice::caramel::missing(&dir), None);
+    let tts = fern::TtsEngine::new(None).with_caramel(dir, "caramel-2-female");
+    let started = std::time::Instant::now();
+    tts.prepare();
+    // Loads and warms up in the background; replies before then use the
+    // system voice.
+    while !tts.caramel_ready()
+        && tts.caramel_problem().is_none()
+        && started.elapsed().as_secs() < 60
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    println!("loaded in {:.1}s", started.elapsed().as_secs_f32());
+    assert_eq!(tts.caramel_problem(), None);
+    assert!(tts.caramel_ready());
+    let spoken = std::time::Instant::now();
+    for sentence in [
+        "you've got pilates at 8:30 tomorrow morning.",
+        "timer set for 25 minutes.",
+        "it's 61°F with a 40% chance of rain.",
+    ] {
+        tts.enqueue(sentence);
+    }
+    tts.wait_idle().await;
+    println!(
+        "spoke three sentences in {:.1}s",
+        spoken.elapsed().as_secs_f32()
+    );
+}

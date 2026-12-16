@@ -1,3 +1,4 @@
+pub mod caramel;
 pub mod hotkey;
 pub mod stt;
 pub mod tts;
