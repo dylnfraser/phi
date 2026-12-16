@@ -2667,24 +2667,28 @@ pub fn short_model_name(model: &str) -> String {
 ///
 /// Replies without tools get just the last line.
 fn describe_turn(m: &TurnMetrics) -> String {
-    let mut branches: Vec<String> = m
+    // Each tool is its own item, with what it did listed under it.
+    let mut items: Vec<(String, Vec<String>)> = m
         .tool_uses
         .iter()
         .map(|u| {
-            let mut line = u.tool.clone();
+            let mut details = Vec::new();
             if !u.detail.is_empty() {
-                line.push_str(" · ");
-                line.push_str(&u.detail);
+                details.push(u.detail.clone());
             }
             if u.failed {
-                line.push_str(" · failed");
+                details.push("failed".to_owned());
             }
-            line
+            (u.tool.clone(), details)
         })
         .collect();
     // Older callers fill in only the tool names.
-    if branches.is_empty() {
-        branches = m.tools_invoked.clone();
+    if items.is_empty() {
+        items = m
+            .tools_invoked
+            .iter()
+            .map(|t| (t.clone(), Vec::new()))
+            .collect();
     }
     let mut parts: Vec<String> = vec![format_ms(m.total_ms)];
     if let Some(usage) = m.usage {
@@ -2694,10 +2698,18 @@ fn describe_turn(m: &TurnMetrics) -> String {
         }
     }
     let summary = parts.join(" · ");
-    if branches.is_empty() {
+    if items.is_empty() {
         return summary;
     }
-    let mut lines: Vec<String> = branches.iter().map(|b| format!("├─ {b}")).collect();
+    let mut lines = Vec::new();
+    for (tool, details) in items {
+        lines.push(format!("├─ {tool}"));
+        let last = details.len().saturating_sub(1);
+        for (i, d) in details.iter().enumerate() {
+            let branch = if i == last { "└─" } else { "├─" };
+            lines.push(format!("│  {branch} {d}"));
+        }
+    }
     lines.push(format!("└─ {summary}"));
     lines.join("\n")
 }
@@ -3582,7 +3594,7 @@ mod tests {
         };
         assert_eq!(
             describe_turn(&with_calls),
-            "├─ calendar · delete \"piano\"\n├─ media_control · play · failed\n└─ 1.2s"
+            "├─ calendar\n│  └─ delete \"piano\"\n├─ media_control\n│  ├─ play\n│  └─ failed\n└─ 1.2s"
         );
     }
 
