@@ -78,13 +78,17 @@ impl WeatherTool {
         Self {
             schema: ToolSchema::new(
                 "weather",
-                "Get the current weather for a city or location (leave location empty for local IP-based weather).",
+                "Get the weather now, or the forecast for a day up to two weeks ahead, for a city or location (leave location empty for local IP-based weather). Use it for what to wear or bring, and for plans outside.",
                 json!({
                     "type": "object",
                     "properties": {
                         "location": {
                             "type": "string",
-                            "description": "City or region name (e.g. 'Toronto', 'Tokyo')"
+                            "description": "City or region name (e.g. 'Toronto', 'Tokyo'); empty for where the user is"
+                        },
+                        "day": {
+                            "type": "string",
+                            "description": "The day to forecast, with a time if one matters ('tomorrow', 'friday', 'tomorrow at 4pm', 'this weekend'); empty for right now"
                         }
                     }
                 }),
@@ -110,7 +114,9 @@ impl WeatherTool {
         };
         let url = format!(
             "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}\
-             &current=temperature_2m,apparent_temperature,weather_code&temperature_unit={unit}",
+             &current=temperature_2m,apparent_temperature,weather_code\
+             &daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max\
+             &forecast_days=1&timezone=auto&temperature_unit={unit}",
             place.latitude, place.longitude
         );
         let body: Value = self
@@ -124,6 +130,76 @@ impl WeatherTool {
             .await
             .map_err(|e| e.to_string())?;
         describe_open_meteo(place, &body).ok_or_else(|| "unexpected forecast".to_owned())
+    }
+
+    /// The forecast for `days` (and, with `at`, that hour) from Open-Meteo.
+    async fn open_meteo_days(
+        &self,
+        place: &Place,
+        days: &[chrono::NaiveDate],
+        at: Option<chrono::NaiveTime>,
+    ) -> Result<String, String> {
+        let mut place = place.clone();
+        if let Some(fahrenheit) = *self.fahrenheit.lock().unwrap_or_else(|p| p.into_inner()) {
+            place.fahrenheit = fahrenheit;
+        }
+        let (first, last) = (days.first().ok_or("no day")?, days.last().ok_or("no day")?);
+        let (unit, wind) = if place.fahrenheit {
+            ("fahrenheit", "mph")
+        } else {
+            ("celsius", "kmh")
+        };
+        let url = format!(
+            "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}\
+             &daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,wind_speed_10m_max\
+             &hourly=temperature_2m,apparent_temperature,precipitation_probability,weather_code\
+             &timezone=auto&start_date={first}&end_date={last}\
+             &temperature_unit={unit}&wind_speed_unit={wind}",
+            place.latitude, place.longitude
+        );
+        let body: Value = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        describe_forecast(&place, &body, at).ok_or_else(|| "unexpected forecast".to_owned())
+    }
+
+    /// Where `location` is, looked up now if it isn't known yet.
+    async fn place_now(&self, location: &str) -> Result<Place, String> {
+        let key = location.to_lowercase();
+        if let Some(place) = self
+            .places
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return Ok(place);
+        }
+        let url = format!("https://wttr.in/{}?format=j1", url_encode_segment(location));
+        let body: Value = self
+            .client
+            .get(&url)
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+            .map_err(|e| format!("weather request failed: {e}"))?
+            .json()
+            .await
+            .map_err(|e| format!("couldn't read the weather service's answer: {e}"))?;
+        let place = place_from_wttr(&body, location)
+            .ok_or_else(|| format!("couldn't find a place called {location}"))?;
+        self.places
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key, place.clone());
+        Ok(place)
     }
 
     /// The one-line report from wttr.in (`Springfield: 🌧 +56°F`).
@@ -241,7 +317,128 @@ pub fn describe_open_meteo(place: &Place, body: &Value) -> Option<String> {
     {
         out.push_str(&format!(" (feels like {feels:.0}{unit})"));
     }
+    let today = |key: &str| body.get("daily")?.get(key)?.get(0)?.as_f64();
+    if let (Some(high), Some(low)) = (today("temperature_2m_max"), today("temperature_2m_min")) {
+        out.push_str(&format!("; today high {high:.0}{unit}, low {low:.0}{unit}"));
+        if let Some(rain) = today("precipitation_probability_max") {
+            out.push_str(&format!(", {rain:.0}% chance of rain"));
+        }
+    }
     Some(out)
+}
+
+/// `Springfield, Wed Dec 16: light rain, high 52°F, low 41°F, 70% chance of
+/// rain, wind up to 12 mph` for each day of an Open-Meteo `daily` response,
+/// and, with `at`, that hour of the first day.
+pub fn describe_forecast(
+    place: &Place,
+    body: &Value,
+    at: Option<chrono::NaiveTime>,
+) -> Option<String> {
+    let daily = body.get("daily")?;
+    let unit = if place.fahrenheit { "°F" } else { "°C" };
+    let wind_unit = if place.fahrenheit { "mph" } else { "km/h" };
+    let column = |key: &str, i: usize| daily.get(key)?.get(i)?.as_f64();
+    let times = daily.get("time")?.as_array()?;
+    let mut lines = Vec::new();
+    for (i, day) in times.iter().enumerate() {
+        let date = chrono::NaiveDate::parse_from_str(day.as_str()?, "%Y-%m-%d").ok()?;
+        let mut line = format!("{}, {}: ", place.name, date.format("%a %b %-d"));
+        if let Some(code) = daily
+            .get("weather_code")
+            .and_then(|c| c.get(i))
+            .and_then(Value::as_u64)
+        {
+            line.push_str(weather_code_text(code));
+        }
+        if let (Some(high), Some(low)) = (
+            column("temperature_2m_max", i),
+            column("temperature_2m_min", i),
+        ) {
+            line.push_str(&format!(", high {high:.0}{unit}, low {low:.0}{unit}"));
+        }
+        if let Some(rain) = column("precipitation_probability_max", i) {
+            line.push_str(&format!(", {rain:.0}% chance of rain"));
+        }
+        if let Some(wind) = column("wind_speed_10m_max", i) {
+            line.push_str(&format!(", wind up to {wind:.0} {wind_unit}"));
+        }
+        lines.push(line);
+    }
+    if let Some(at) = at
+        && let Some(first) = times.first().and_then(Value::as_str)
+    {
+        let hourly = body.get("hourly")?;
+        let wanted = format!("{first}T{}", at.format("%H:00"));
+        if let Some(h) = hourly
+            .get("time")?
+            .as_array()?
+            .iter()
+            .position(|t| t.as_str() == Some(wanted.as_str()))
+        {
+            let col = |key: &str| hourly.get(key)?.get(h)?.as_f64();
+            let mut line = format!("at {}: ", at.format("%-I %p"));
+            if let Some(code) = hourly
+                .get("weather_code")
+                .and_then(|c| c.get(h))
+                .and_then(Value::as_u64)
+            {
+                line.push_str(&format!("{}, ", weather_code_text(code)));
+            }
+            if let Some(t) = col("temperature_2m") {
+                line.push_str(&format!("{t:.0}{unit}"));
+            }
+            if let Some(feels) = col("apparent_temperature")
+                && col("temperature_2m").is_some_and(|t| (feels - t).abs() >= 2.0)
+            {
+                line.push_str(&format!(" (feels like {feels:.0}{unit})"));
+            }
+            if let Some(rain) = col("precipitation_probability") {
+                line.push_str(&format!(", {rain:.0}% chance of rain"));
+            }
+            lines.push(line);
+        }
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Days to forecast, and an hour of the first one.
+pub type ForecastDays = (Vec<chrono::NaiveDate>, Option<chrono::NaiveTime>);
+
+/// The days (and hour) `day` asks about: "tomorrow", "friday at 4pm", "this
+/// weekend". `None` for right now; an error for a day that can't be
+/// forecast.
+pub fn forecast_days(day: &str, today: chrono::NaiveDate) -> Result<Option<ForecastDays>, String> {
+    use chrono::Datelike;
+    let lower = day.trim().to_lowercase();
+    if lower.is_empty() || ["now", "right now", "currently", "today"].contains(&lower.as_str()) {
+        return Ok(None);
+    }
+    if lower.contains("weekend") {
+        let to_saturday = (5 - today.weekday().num_days_from_monday() as i64).rem_euclid(7);
+        let saturday = today + chrono::Duration::days(to_saturday);
+        let sunday = saturday + chrono::Duration::days(1);
+        // On Sunday, "this weekend" is today.
+        return Ok(Some(if today.weekday() == chrono::Weekday::Sun {
+            (vec![today], None)
+        } else {
+            (vec![saturday, sunday], None)
+        }));
+    }
+    let when = crate::tools::productivity::parse_datetime_input(&lower)
+        .map_err(|_| format!("couldn't tell which day '{day}' is"))?;
+    let at = crate::tools::productivity::has_clock_time(&lower).then(|| when.time());
+    let date = when.date();
+    if date < today {
+        return Err("that day has already passed".to_owned());
+    }
+    if (date - today).num_days() > 15 {
+        return Err("forecasts only go about two weeks ahead".to_owned());
+    }
+    if date == today && at.is_none() {
+        return Ok(None);
+    }
+    Ok(Some((vec![date], at)))
 }
 
 /// WMO weather interpretation codes, as Open-Meteo reports them.
@@ -310,8 +507,20 @@ impl Tool for WeatherTool {
             .unwrap_or("")
             .trim()
             .to_owned();
+        let day = args
+            .get("day")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
 
         Box::pin(async move {
+            let today = chrono::Local::now().date_naive();
+            if let Some((days, at)) = forecast_days(&day, today)? {
+                let place = self.place_now(&location).await?;
+                let report = self.open_meteo_days(&place, &days, at).await?;
+                return Ok(ToolOutput::Context(report));
+            }
             let known = self
                 .places
                 .lock()
