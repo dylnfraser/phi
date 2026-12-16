@@ -917,6 +917,47 @@ fn seed_events(s: &Session) {
     }
 }
 
+/// A busy week: eight events over the next few days.
+fn seed_week(s: &Session) {
+    let mut events = s.calendar.events.lock().unwrap();
+    let today = Local::now().date_naive();
+    for (i, (title, days, h, m)) in [
+        (
+            "Reformer Flow Pilates @ Downtown Studio with Coach Kim",
+            1,
+            6,
+            30,
+        ),
+        ("Assignment: 12/15 HW - Algebra Practice Set", 1, 7, 59),
+        ("Assignment: 12/15 HW - Algebra Practice Set", 1, 7, 59),
+        (
+            "AP History: Primary source analysis and response draft",
+            1,
+            9,
+            0,
+        ),
+        ("Dentist", 2, 15, 0),
+        ("Track practice", 2, 16, 30),
+        ("Dinner with Riley", 3, 19, 0),
+        ("Assignment: Chemistry lab writeup - Titration", 4, 23, 59),
+        ("Piano lesson", 4, 17, 0),
+        ("Movie night", 5, 20, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let start = (today + Duration::days(days)).and_hms_opt(h, m, 0).unwrap();
+        events.push(Event {
+            id: format!("week{i}"),
+            title: title.to_owned(),
+            start,
+            end: start + Duration::hours(1),
+            calendar: "Home".to_owned(),
+            location: (i % 3 == 0).then(|| "Main Street Community Center, Springfield".to_owned()),
+        });
+    }
+}
+
 /// Piano lessons tomorrow at 5 PM, across town in Centerville.
 fn seed_piano(s: &Session) {
     let start = (Local::now().date_naive() + Duration::days(1))
@@ -1470,6 +1511,19 @@ async fn real_sessions_end_in_the_right_state() {
             ],
         ),
         (
+            "a busy week",
+            vec![
+                ("hey", any()),
+                ("how's it going", any()),
+                ("what's the weather", any()),
+                (
+                    "can you give me my calendar",
+                    reply_says(&["dentist", "track practice", "riley"], &[]),
+                ),
+                ("summarize it", reply_says(&["dentist"], &[])),
+            ],
+        ),
+        (
             "fixing a saved name",
             vec![
                 ("my name is alxe", any()),
@@ -1571,6 +1625,9 @@ async fn real_sessions_end_in_the_right_state() {
         }
         if name.starts_with("weather for an event") {
             seed_piano(&s);
+        }
+        if name.starts_with("a busy week") {
+            seed_week(&s);
         }
         for (said, check) in steps {
             turns += 1;

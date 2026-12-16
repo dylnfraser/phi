@@ -3198,6 +3198,30 @@ mod tests {
     }
 
     #[test]
+    fn replies_with_a_list_after_a_blank_line_show_it_all() {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let mut app = sample_app();
+        app.set_input("can you give me my calendar");
+        app.submit(&cmd_tx);
+        for piece in [
+            "here's what i see:",
+            "\n\n",
+            "dec 17: pilates 6:30",
+            "\n",
+            "dec 18: dentist 3:00",
+        ] {
+            app.on_event(Ev::Delta(piece.into()));
+        }
+        app.on_event(Ev::TurnDone(Some(TurnMetrics {
+            total_ms: 1,
+            ..TurnMetrics::default()
+        })));
+        let shown = transcript(&app);
+        assert!(shown.contains("dec 17: pilates"), "{shown}");
+        assert!(shown.contains("dec 18: dentist"), "{shown}");
+    }
+
+    #[test]
     fn finished_replies_leave_exactly_one_blank_line() {
         let mut app = sample_app();
         app.busy = true;

@@ -2775,6 +2775,9 @@ impl Model {
         if let Some(note) = unsupported_note(&tool_executions, &answer) {
             answer.push_str(&note);
         }
+        if let Some(note) = missing_events_note(&tool_executions, &answer) {
+            answer.push_str(&note);
+        }
         let llm_ms = llm_start.elapsed().as_millis() as u64;
         self.record_turn(req, &answer);
         self.stats.record(TurnMetrics {
@@ -2905,6 +2908,10 @@ impl Model {
             answer.push_str(&note);
         }
         if let Some(note) = unsupported_note(&tool_executions, &answer) {
+            on_token(&note);
+            answer.push_str(&note);
+        }
+        if let Some(note) = missing_events_note(&tool_executions, &answer) {
             on_token(&note);
             answer.push_str(&note);
         }
@@ -3511,6 +3518,36 @@ fn failure_note(executions: &[ToolExecution], answer: &str) -> Option<String> {
     })
 }
 
+/// A calendar listing the reply left out ("here is your calendar for the
+/// next seven days", and nothing more): the events themselves, so a listing
+/// is never announced and then not shown.
+fn missing_events_note(executions: &[ToolExecution], answer: &str) -> Option<String> {
+    let listing = executions
+        .iter()
+        .find(|e| e.tool == "calendar" && !e.changed)?;
+    let spans = crate::tools::relative::listed_spans(listing.output.as_str());
+    if spans.is_empty() {
+        return None;
+    }
+    let reply = answer.to_lowercase();
+    let named = spans.iter().any(|s| {
+        s.title
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 4)
+            .any(|w| reply.contains(w))
+            || reply.contains(&s.title.to_lowercase())
+    });
+    if named {
+        return None;
+    }
+    let today = chrono::Local::now().date_naive();
+    let list = crate::tools::relative::readable_events(listing.output.as_str(), today)?;
+    // The header line is for the model; the user gets the events.
+    let events: Vec<&str> = list.lines().skip(1).collect();
+    Some(format!("\n\n{}", events.join("\n")))
+}
+
 /// After research, the reply's claims its sources don't back up, said
 /// plainly so the user knows which to double-check.
 fn unsupported_note(executions: &[ToolExecution], answer: &str) -> Option<String> {
@@ -4115,7 +4152,14 @@ fn build_user_payload<'a>(
                     exec.output.as_str().replace(">>>", "> > >")
                 );
             } else {
-                let _ = write!(out, "\n{}: {}", exec.tool, exec.output.as_str());
+                // Events with readable days and times ("Fri Dec 18 (in 2
+                // days), 3:00–4:00 PM"), not raw timestamps.
+                let today = chrono::Local::now().date_naive();
+                let readable = (exec.tool == "calendar" && !exec.changed)
+                    .then(|| crate::tools::relative::readable_events(exec.output.as_str(), today))
+                    .flatten();
+                let shown = readable.as_deref().unwrap_or(exec.output.as_str());
+                let _ = write!(out, "\n{}: {shown}", exec.tool);
             }
         }
     }
@@ -4188,6 +4232,34 @@ mod outside_text_tests {
 mod failure_note_tests {
     use super::*;
     use crate::tools::ToolOutput;
+
+    #[test]
+    fn a_listing_the_reply_leaves_out_is_shown() {
+        let tomorrow = chrono::Local::now().date_naive() + chrono::Duration::days(1);
+        let listing = ToolExecution::read(
+            "calendar",
+            ToolOutput::Context(format!(
+                "events (next 7 days): Dentist ({} 15:00-16:00); Track practice ({} 16:30-17:30)",
+                tomorrow.format("%Y-%m-%d"),
+                tomorrow.format("%Y-%m-%d")
+            )),
+        );
+        let note = missing_events_note(
+            std::slice::from_ref(&listing),
+            "here is your calendar for the next seven days",
+        )
+        .unwrap();
+        assert!(note.contains("(tomorrow), 3:00–4:00 PM: Dentist"), "{note}");
+        assert!(note.contains("Track practice"), "{note}");
+        // Named in the reply: nothing added.
+        assert_eq!(
+            missing_events_note(
+                &[listing],
+                "you've got the dentist at 3 tomorrow, then track"
+            ),
+            None
+        );
+    }
 
     #[test]
     fn says_what_went_wrong_unless_the_reply_did() {

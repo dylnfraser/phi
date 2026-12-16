@@ -245,6 +245,68 @@ pub fn listed_spans(listing: &str) -> Vec<Span> {
     events
 }
 
+/// A calendar listing as people read it, one event per line, for the reply
+/// model (which mislabels raw "2026-12-18 15:00" dates, and reads them out
+/// as written): "- Fri Dec 18 (in 2 days), 3:00–4:00 PM: Dentist". `None`
+/// when `listing` has no events.
+pub fn readable_events(listing: &str, today: chrono::NaiveDate) -> Option<String> {
+    let spans = listed_spans(listing);
+    if spans.is_empty() {
+        return None;
+    }
+    let header = listing
+        .split_once("): ")
+        .map_or("events", |(h, _)| h)
+        .trim_end_matches(')')
+        .trim();
+    let header = if header.contains('(') {
+        format!("{header})")
+    } else {
+        header.to_owned()
+    };
+    let clock = |t: NaiveDateTime| t.format("%-I:%M %p").to_string();
+    let mut lines = vec![format!("{header}:")];
+    for span in &spans {
+        let date = span.start.date();
+        let days = (date - today).num_days();
+        let relative = match days {
+            0 => " (today)".to_owned(),
+            1 => " (tomorrow)".to_owned(),
+            2..=6 => format!(" (in {days} days)"),
+            _ => String::new(),
+        };
+        let when = match span.end {
+            Some(end) if end.date() == date => {
+                let (a, b) = (clock(span.start), clock(end));
+                // "3:00–4:00 PM" when both are in the afternoon.
+                match (a.rsplit_once(' '), b.rsplit_once(' ')) {
+                    (Some((a_time, a_half)), Some((_, b_half))) if a_half == b_half => {
+                        format!("{a_time}–{b}")
+                    }
+                    _ => format!("{a}–{b}"),
+                }
+            }
+            Some(end) => format!(
+                "{} until {}",
+                clock(span.start),
+                end.format("%a %b %-d, %-I:%M %p")
+            ),
+            None => clock(span.start),
+        };
+        let place = span
+            .location
+            .as_deref()
+            .map(|l| format!(" (at {l})"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "- {}{relative}, {when}: {}{place}",
+            span.start.format("%a %b %-d"),
+            span.title
+        ));
+    }
+    Some(lines.join("\n"))
+}
+
 /// How a listing shows an event: its time, and where it is when known
 /// ("2026-12-15 07:00-08:00 at Crunch Fitness").
 pub fn listing_details(
@@ -628,5 +690,20 @@ mod tests {
             ),
             "2026-12-15 07:00-08:00 at A, B, C"
         );
+    }
+
+    #[test]
+    fn listings_read_as_people_say_them() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let listing = "events (next 7 days): Pilates (2026-12-17 06:30-07:30 at Studio); Dentist (2026-12-18 15:00-16:00); Lab writeup (2026-12-20 23:59-2026-12-21 00:59); Trip (2026-12-28 09:00)";
+        assert_eq!(
+            readable_events(listing, today).unwrap(),
+            "events (next 7 days):\n\
+             - Thu Dec 17 (tomorrow), 6:30–7:30 AM: Pilates (at Studio)\n\
+             - Fri Dec 18 (in 2 days), 3:00–4:00 PM: Dentist\n\
+             - Sun Dec 20 (in 4 days), 11:59 PM until Mon Dec 21, 12:59 AM: Lab writeup\n\
+             - Mon Dec 28, 9:00 AM: Trip"
+        );
+        assert_eq!(readable_events("no calendar events for today", today), None);
     }
 }
