@@ -2966,18 +2966,14 @@ pub fn estimate_tokens(text: &str) -> usize {
 }
 
 fn format_direct_outputs(executions: &[ToolExecution]) -> String {
-    if executions.len() == 1 {
-        return executions[0].output.as_str().to_owned();
-    }
-
-    let mut out = String::new();
-    for (idx, exec) in executions.iter().enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        out.push_str(exec.output.as_str());
-    }
-    out
+    executions
+        .iter()
+        .map(|exec| match failed_reason(exec) {
+            Some((tool, why)) => format!("i ran into an error with {tool}: {why}"),
+            None => exec.output.as_str().to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The user turn sent to the LLM: the user's words first, then background,
@@ -3189,32 +3185,34 @@ const NOT_DONE_NOTE: &str = "\n\n(that didn't go through: nothing was actually c
 /// When every tool call this turn failed and `answer` doesn't say so (small
 /// models sometimes answer from memory instead): a note naming what failed.
 fn failure_note(executions: &[ToolExecution], answer: &str) -> Option<String> {
+    let lower = answer.to_lowercase();
     let reasons: Vec<String> = executions
         .iter()
-        .map(|e| {
-            e.output
-                .as_str()
-                .strip_prefix(&format!("tool '{}' error: ", e.tool))
-                .map(|why| format!("{}: {why}", e.tool.replace('_', " ")))
+        .filter_map(failed_reason)
+        // Already said in the reply, word for word.
+        .filter(|(_, why)| !lower.contains(&why.to_lowercase()))
+        .map(|(tool, why)| format!("{tool}: {why}"))
+        .collect();
+    (!reasons.is_empty()).then(|| {
+        format!(
+            "\n\n(i ran into an error with {})",
+            reasons.join("; and with ")
+        )
+    })
+}
+
+/// The tool (as said) and plain reason, if `execution` failed.
+fn failed_reason(execution: &ToolExecution) -> Option<(String, String)> {
+    execution
+        .output
+        .as_str()
+        .strip_prefix(&format!("tool '{}' error: ", execution.tool))
+        .map(|why| {
+            (
+                execution.tool.replace('_', " "),
+                crate::tools::needle::plain_error(why),
+            )
         })
-        .collect::<Option<Vec<_>>>()?;
-    let lower = answer.to_lowercase();
-    let admits = [
-        "couldn't",
-        "could not",
-        "can't",
-        "cannot",
-        "didn't work",
-        "unable",
-        "failed",
-        "error",
-        "not able",
-        "isn't installed",
-        "wasn't able",
-    ]
-    .iter()
-    .any(|w| lower.contains(w));
-    (!reasons.is_empty() && !admits).then(|| format!("\n\n(couldn't use {})", reasons.join("; ")))
 }
 
 /// "undo", "undo that", "never mind, undo it".
@@ -3833,7 +3831,7 @@ mod failure_note_tests {
     use crate::tools::ToolOutput;
 
     #[test]
-    fn says_when_every_lookup_failed_and_the_reply_doesnt() {
+    fn says_what_went_wrong_unless_the_reply_did() {
         let failed = ToolExecution::read(
             "web_search",
             ToolOutput::Context("tool 'web_search' error: duckduckgo returned 202".into()),
@@ -3841,15 +3839,26 @@ mod failure_note_tests {
         let worked = ToolExecution::read("weather", ToolOutput::Context("sunny".into()));
         assert_eq!(
             failure_note(std::slice::from_ref(&failed), "cast iron is great").as_deref(),
-            Some("\n\n(couldn't use web search: duckduckgo returned 202)")
+            Some("\n\n(i ran into an error with web search: duckduckgo returned 202)")
         );
-        // Already said, or something worked, or nothing ran: no note.
+        // Admitting it without the reason still gets the reason.
+        assert!(failure_note(std::slice::from_ref(&failed), "sorry, i couldn't search").is_some());
+        // Something else worked: the failure is still said.
+        assert!(failure_note(&[failed.clone(), worked.clone()], "sunny out").is_some());
+        // The reply already gives the error.
         assert_eq!(
-            failure_note(std::slice::from_ref(&failed), "sorry, i couldn't search"),
+            failure_note(
+                std::slice::from_ref(&failed),
+                "the search failed: duckduckgo returned 202"
+            ),
             None
         );
-        assert_eq!(failure_note(&[failed, worked], "sunny out"), None);
+        assert_eq!(failure_note(&[worked], "sunny out"), None);
         assert_eq!(failure_note(&[], "hi"), None);
+        assert_eq!(
+            format_direct_outputs(&[failed]),
+            "i ran into an error with web search: duckduckgo returned 202"
+        );
     }
 }
 
