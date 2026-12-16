@@ -1332,6 +1332,18 @@ async fn real_sessions_end_in_the_right_state() {
             ],
         ),
         (
+            "fixing a saved name",
+            vec![
+                ("my name is alxe", any()),
+                ("yes", remembers("name", "alxe")),
+                ("what's my name", reply_says(&["alxe"], &[])),
+                // A respelling right after it's said back.
+                ("alex", remembers("name", "alex")),
+                ("my name is alexx update it", remembers("name", "alexx")),
+                ("update my name to alex", remembers("name", "alex")),
+            ],
+        ),
+        (
             "a reminder that depends on an event",
             vec![
                 (

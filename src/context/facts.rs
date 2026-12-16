@@ -181,6 +181,10 @@ fn plain_value(value: &str) -> Option<String> {
     for joiner in [" and ", " but ", " so ", " because ", " which ", " who "] {
         value = value.split(joiner).next().unwrap_or(value);
     }
+    // "alex update it": the ask isn't part of the value.
+    for ask in SAVE_ASKS {
+        value = value.split(&format!(" {ask}")).next().unwrap_or(value);
+    }
     let value = value.trim().trim_matches(['"', '\'']).trim();
     // A passing state, not a lasting fact: "running late", "sick", "here".
     const PASSING: &[&str] = &[
@@ -202,6 +206,120 @@ fn plain_value(value: &str) -> Option<String> {
         return None;
     }
     Some(value.to_owned())
+}
+
+/// Words that ask for a fact to be saved or changed, said around it ("my
+/// name is alex, update it").
+const SAVE_ASKS: &[&str] = &[
+    "update it",
+    "update that",
+    "update this",
+    "update my memory",
+    "save it",
+    "save that",
+    "save this",
+    "change it",
+    "change that",
+    "fix it",
+    "fix that",
+    "correct it",
+    "correct that",
+    "remember it",
+    "remember that",
+    "remember this",
+    "please",
+    "pls",
+];
+
+/// A fact the user plainly asks to have saved or changed: "my name is alex
+/// update it", "update my name to alex", "change my home city to austin".
+/// These are saved right away, not offered.
+pub fn requested_fact(text: &str) -> Option<Fact> {
+    if text.trim_end().ends_with('?') {
+        return None;
+    }
+    let mut t = clean(text).replace(',', " ");
+    t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    for lead in ["no ", "nope ", "actually "] {
+        if let Some(rest) = t.strip_prefix(lead) {
+            t = rest.to_owned();
+        }
+    }
+    // "update my name to alex", "change my gym to crunch".
+    for verb in ["update ", "change ", "set ", "fix ", "correct "] {
+        if let Some((subject, value)) = t
+            .strip_prefix(verb)
+            .and_then(|r| r.strip_prefix("my "))
+            .and_then(|r| r.split_once(" to "))
+        {
+            let subject = subject.trim();
+            let keepable = KEEPABLE.contains(&subject) || subject.starts_with("favorite ");
+            if keepable && !SENSITIVE.iter().any(|w| t.contains(w)) {
+                return plain_value(value).map(|value| Fact {
+                    key: subject.to_owned(),
+                    value,
+                });
+            }
+            return None;
+        }
+    }
+    // A statement with an ask before or after it.
+    let mut asked = false;
+    loop {
+        let before = t.len();
+        for ask in SAVE_ASKS {
+            if let Some(rest) = t.strip_suffix(ask) {
+                t = rest.trim().to_owned();
+            }
+            if let Some(rest) = t.strip_prefix(&format!("{ask} ")) {
+                t = rest.trim().to_owned();
+            }
+        }
+        if t.len() == before {
+            break;
+        }
+        asked = true;
+    }
+    let t = t.strip_prefix("that ").unwrap_or(&t);
+    if !asked {
+        return None;
+    }
+    stated_fact(t)
+}
+
+/// A correction of `said`, a value Fern just said back: "alex" (or "no,
+/// it's alex") after "your name is alxe". Only a close respelling counts,
+/// so an unrelated short reply isn't taken as one.
+pub fn corrected_value(text: &str, said: &str) -> Option<String> {
+    let mut t = clean(text).replace(',', " ");
+    t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    for lead in [
+        "no ",
+        "nope ",
+        "actually ",
+        "it's ",
+        "its ",
+        "it is ",
+        "spelled ",
+    ] {
+        if let Some(rest) = t.strip_prefix(lead) {
+            t = rest.to_owned();
+        }
+    }
+    let said = said.trim().to_lowercase();
+    let words = t.split_whitespace().count();
+    if t.len() < 2 || words == 0 || words > said.split_whitespace().count() + 1 || t == said {
+        return None;
+    }
+    if !t
+        .chars()
+        .all(|c| c.is_alphanumeric() || c == ' ' || c == '-' || c == '\'')
+    {
+        return None;
+    }
+    let distance = crate::tools::fast_router::edit_distance(&t, &said);
+    let allowed = (said.chars().count() / 3).clamp(1, 3);
+    (distance <= allowed).then_some(t)
 }
 
 /// The fact `text` states, if it plainly states one worth keeping.

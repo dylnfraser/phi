@@ -2166,6 +2166,9 @@ impl Model {
         if let Some(answer) = self.settle_fact_offer(req).await? {
             return Ok(answer);
         }
+        if let Some(answer) = self.apply_fact_request(req).await? {
+            return Ok(answer);
+        }
         self.begin_turn();
         let mut answer = self.prompt_turn(req).await?;
         self.learn_from_turn(req);
@@ -2186,6 +2189,10 @@ impl Model {
         F: FnMut(&str) + Send,
     {
         if let Some(answer) = self.settle_fact_offer(req).await? {
+            on_token(&answer);
+            return Ok(answer);
+        }
+        if let Some(answer) = self.apply_fact_request(req).await? {
             on_token(&answer);
             return Ok(answer);
         }
@@ -2216,7 +2223,10 @@ impl Model {
         fact: &crate::context::facts::Fact,
         said: &str,
     ) -> Result<Option<String>, FernError> {
-        let previous = self.memory_store.as_ref().and_then(|m| m.get(&fact.key));
+        let previous = self.memory_store.as_ref().and_then(|m| {
+            m.get(&fact.key)
+                .or_else(|| m.get(&format!("my {}", fact.key)))
+        });
         let call = ToolCall {
             name: "memory".to_owned(),
             arguments: json!({ "action": "save", "key": fact.key, "value": fact.value }),
@@ -2235,6 +2245,68 @@ impl Model {
             }
             _ => format!("got it, {}", fact.sentence()),
         }))
+    }
+
+    /// A fact the user asks to have saved or changed ("my name is alex
+    /// update it", "update my name to alex"), or a respelling of a value the
+    /// last reply said back ("alex" after "your name is alxe"): saved right
+    /// away through the memory tool, so undo works.
+    async fn apply_fact_request(&mut self, req: &str) -> Result<Option<String>, FernError> {
+        use crate::context::facts::{Fact, corrected_value, requested_fact};
+        if !self.needle.tool_names().iter().any(|t| t == "memory") {
+            return Ok(None);
+        }
+        let Some(store) = &self.memory_store else {
+            return Ok(None);
+        };
+        let fact = requested_fact(req).or_else(|| {
+            let reply = self
+                .history
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::Assistant)?
+                .content
+                .to_lowercase();
+            // The memory the reply said back, longest value first.
+            let mut said: Vec<(String, String)> = store
+                .snapshot()
+                .into_iter()
+                .filter(|(_, v)| {
+                    let v = v.to_lowercase();
+                    v.len() >= 2
+                        && reply
+                            .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-')
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .contains(&v)
+                })
+                .collect();
+            said.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+            said.into_iter().find_map(|(key, value)| {
+                corrected_value(req, &value).map(|value| Fact {
+                    key: crate::context::memory::canonical_key(&key),
+                    value,
+                })
+            })
+        });
+        let Some(fact) = fact else {
+            return Ok(None);
+        };
+        let turn_start = Instant::now();
+        self.begin_turn();
+        self.set_router("memory-direct");
+        let answer = self
+            .save_fact(&fact, req)
+            .await?
+            .unwrap_or_else(|| format!("i ran into an error saving your {}", fact.key));
+        let ms = turn_start.elapsed().as_millis() as u64;
+        Ok(Some(self.finish_direct(
+            req,
+            answer,
+            turn_start,
+            ms,
+            vec![ToolUse::named("memory")],
+        )))
     }
 
     /// A yes or no to "want me to remember ...?": saves the fact or notes not
@@ -2278,8 +2350,9 @@ impl Model {
     /// After a turn: a fact `req` states in passing, offered to memory
     /// ("want me to remember ...?") or saved, per [`Model::with_memory_autosave`].
     async fn notice_fact(&mut self, req: &str, reply: &str) -> Result<Option<String>, FernError> {
-        // The reply asked something: a "yes" next is for that, not memory.
-        if reply.trim_end().ends_with('?') {
+        // The reply offered something: a "yes" next is for that, not memory.
+        // (A friendly "what's up?" isn't an offer.)
+        if reply_offers_something(reply) {
             return Ok(None);
         }
         use crate::context::facts::Autosave;
@@ -2302,20 +2375,29 @@ impl Model {
                 .contains(&format!("{}: {}", f.key, f.value))
         };
         if let Some(fact) = crate::context::facts::stated_fact(req) {
-            let known = store
+            let saved = store
                 .get(&fact.key)
+                .or_else(|| store.get(&format!("my {}", fact.key)));
+            let known = saved
+                .as_deref()
                 .is_some_and(|v| v.eq_ignore_ascii_case(&fact.value));
             if known || declined(&fact) {
                 return Ok(None);
             }
             return Ok(match self.autosave {
                 Autosave::Ask => {
-                    let note = format!("\n\nwant me to remember that {}?", fact.sentence());
+                    let note = match &saved {
+                        Some(old) => format!(
+                            "\n\nwant me to update your {} from {old} to {}?",
+                            fact.key, fact.value
+                        ),
+                        None => format!("\n\nwant me to remember that {}?", fact.sentence()),
+                    };
                     self.pending_fact = Some((fact, req.to_owned()));
                     Some(note)
                 }
                 // Replacing what's saved is asked about, even when quiet.
-                Autosave::Quiet if store.get(&fact.key).is_none() => self
+                Autosave::Quiet if saved.is_none() => self
                     .save_fact(&fact, req)
                     .await?
                     .map(|said| format!("\n\n({said})")),
@@ -3215,6 +3297,40 @@ pub fn is_undo_request(req: &str) -> bool {
 /// in everyday chat ("dinner", "free", "busy", "week") are left out: the
 /// schedule questions that use them ("am i free", "do i have a dinner thing")
 /// are caught by `schedule_lookup` without a model.
+/// Whether `reply` ends by offering or asking about something the user can
+/// say yes to ("want me to set a reminder?", "should i add it?").
+fn reply_offers_something(reply: &str) -> bool {
+    let reply = reply.trim_end();
+    if !reply.ends_with('?') {
+        return false;
+    }
+    let last = reply
+        .trim_end_matches('?')
+        .rsplit(['.', '!', '?', '\n'])
+        .next()
+        .unwrap_or(reply)
+        .to_lowercase();
+    [
+        "want me",
+        "should i",
+        "shall i",
+        "do you want",
+        "would you like",
+        "want to",
+        "can i",
+        "may i",
+        "is that",
+        "did you mean",
+        "which",
+        "or ",
+        "ok?",
+        "okay",
+    ]
+    .iter()
+    .any(|w| last.contains(w))
+        || last.split_whitespace().count() <= 1
+}
+
 fn might_be_about_schedule(text: &str) -> bool {
     const HINTS: &[&str] = &[
         "today",

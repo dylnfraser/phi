@@ -5127,3 +5127,62 @@ fn todays_weekday_means_today_while_the_time_is_ahead() {
     assert_eq!(at("next wednesday at 7am"), "12-23 07:00");
     assert_eq!(at("tuesday morning"), "12-15 09:00");
 }
+
+#[test]
+fn facts_asked_to_be_saved_are_read_without_the_ask() {
+    use fern::context::facts::{requested_fact, stated_fact};
+    let kv = |f: Option<fern::context::facts::Fact>| f.map(|f| (f.key, f.value));
+    let pair = |k: &str, v: &str| Some((k.to_owned(), v.to_owned()));
+    assert_eq!(
+        kv(requested_fact("my name is alex update it")),
+        pair("name", "alex")
+    );
+    assert_eq!(
+        kv(requested_fact("my name is alex, please update that")),
+        pair("name", "alex")
+    );
+    assert_eq!(
+        kv(requested_fact("update my name to alex")),
+        pair("name", "alex")
+    );
+    assert_eq!(
+        kv(requested_fact("change my home city to austin")),
+        pair("home city", "austin")
+    );
+    assert_eq!(
+        kv(requested_fact("remember that my dog's name is biscuit")),
+        pair("dog", "biscuit")
+    );
+    // No ask: offered, not saved outright.
+    assert_eq!(kv(requested_fact("my name is alex")), None);
+    assert_eq!(kv(requested_fact("update my password to hunter2")), None);
+    assert_eq!(kv(requested_fact("update it")), None);
+    // An offer never includes the ask.
+    assert_eq!(
+        kv(stated_fact("my name is alex update it")),
+        pair("name", "alex")
+    );
+}
+
+#[test]
+fn respellings_of_a_value_just_said_are_corrections() {
+    use fern::context::facts::corrected_value;
+    assert_eq!(corrected_value("alex", "alxe").as_deref(), Some("alex"));
+    assert_eq!(
+        corrected_value("no, it's alex", "alxe").as_deref(),
+        Some("alex")
+    );
+    assert_eq!(corrected_value("thanks", "alxe"), None);
+    assert_eq!(corrected_value("alxe", "alxe"), None);
+    assert_eq!(corrected_value("ok", "denver"), None);
+    assert_eq!(corrected_value("what's the weather", "denver"), None);
+}
+
+#[test]
+fn memory_keys_drop_my() {
+    use fern::context::memory::canonical_key;
+    assert_eq!(canonical_key("my name"), "name");
+    assert_eq!(canonical_key("user's home city"), "home city");
+    assert_eq!(canonical_key("name"), "name");
+    assert_eq!(canonical_key("my"), "my");
+}
