@@ -148,9 +148,10 @@ pub fn doctor_report(config: &FernConfig, llm_reachable: Option<bool>) -> String
             None => {
                 let _ = writeln!(
                     out,
-                    "  {}voice: Caramel-2 ({}, {})",
+                    "  {}voice: Caramel-2 ({}, {} quality, {})",
                     mark(true),
                     config.caramel_voice,
+                    config.caramel_quality,
                     dir.display()
                 );
             }

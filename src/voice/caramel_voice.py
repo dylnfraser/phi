@@ -22,10 +22,18 @@ import time
 from pathlib import Path
 
 SAMPLE_RATE = 48000
-# 7 flow steps (the fast setting) keeps up with playback; in listening tests
-# it sounded as good as 16. A fixed seed: the default one ended cleanly, while
-# other seeds sometimes added a stray sound after the last word.
-STEPS = 7
+# Quality levels (`caramel_quality`): flow steps, and whether each sentence
+# gets Caramel-2's mastering pass (filtering and loudness, as its CLI does).
+# More steps sound smoother and less strained, but take longer; mastering
+# needs the whole sentence, so "best" plays each sentence once it's made.
+QUALITY = {
+    "fast": (7, False),
+    "balanced": (10, False),
+    "high": (16, False),
+    "best": (16, True),
+}
+# A fixed seed: the default one ended cleanly in listening tests, while other
+# seeds sometimes added a stray sound after the last word.
 SEED = 697
 # A short pause before each sentence: without it, the first word of a short
 # line ("timer set for ...") came out slurred.
@@ -35,6 +43,7 @@ LEAD_IN = "<p:200> "
 def main() -> None:
     install = Path(sys.argv[1])
     voice = sys.argv[2] if len(sys.argv) > 2 else "caramel-2-female"
+    steps, master = QUALITY.get(sys.argv[3] if len(sys.argv) > 3 else "best", QUALITY["best"])
     sys.path.insert(0, str(install))
     import mlx.core as mx
     import numpy as np
@@ -48,7 +57,7 @@ def main() -> None:
         """Audio for `text`, 320 ms at a time, as float32 mono."""
         state = {}
         pending = []
-        for patch in engine._patches(LEAD_IN + text, voice, SEED, STEPS, "normal", "cosine125_180"):
+        for patch in engine._patches(LEAD_IN + text, voice, SEED, steps, "normal", "cosine125_180"):
             pending.append(patch)
             if len(pending) == 2:
                 yield np.asarray(engine.vocoder.decode(mx.concatenate(pending, axis=1), state),
@@ -72,7 +81,7 @@ def main() -> None:
             sys.stderr.write(f"[{time.perf_counter() - t_start:6.2f}] {msg}\n")
             sys.stderr.flush()
 
-    log(f"warm, speed x{speed:.2f}")
+    log(f"warm, speed x{speed:.2f}, {steps} steps{', mastered' if master else ''}")
 
     def say(line: str) -> None:
         with out_lock:
@@ -100,7 +109,16 @@ def main() -> None:
                 head_start = max(0.6, expected * (1.0 - min(speed, 1.0)) + 0.3)
                 t0 = time.perf_counter()
                 total = 0.0
-                for c in chunks(text):
+                if master:
+                    # Mastered as a whole, then played.
+                    made = [c for c in chunks(text) if gen == generation[0]]
+                    if made and gen == generation[0]:
+                        whole = caramel._master_audio(np.concatenate(made), SAMPLE_RATE)
+                        whole = np.asarray(whole, dtype=np.float32)
+                        total = len(whole) / SAMPLE_RATE
+                        audio.put(("chunk", whole, True))
+                    made = []
+                for c in ([] if master else chunks(text)):
                     if gen != generation[0]:
                         break
                     total += len(c) / SAMPLE_RATE

@@ -143,7 +143,11 @@ async fn run() -> Result<(), FernError> {
 
     let mut tts = TtsEngine::new(config.tts_voice.clone());
     if config.tts_engine == "caramel" {
-        tts = tts.with_caramel(config.caramel_dir.clone(), &config.caramel_voice);
+        tts = tts.with_caramel(
+            config.caramel_dir.clone(),
+            &config.caramel_voice,
+            &config.caramel_quality,
+        );
     }
     // Prefer persistent whisper-server when FERN_WHISPER_URL is set (eliminates cold model reloads).
     let stt: Box<dyn SttProvider> = match &config.whisper_server_url {

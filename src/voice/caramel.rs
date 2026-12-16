@@ -27,6 +27,11 @@ const HELPER_NAME: &str = "fern_caramel_voice.py";
 /// The voices Caramel-2 has.
 pub const VOICES: &[&str] = &["caramel-2-female", "caramel-2-male"];
 
+/// Quality levels, fastest first: `fast` (7 flow steps), `balanced` (10),
+/// `high` (16), `best` (16, plus mastering, each sentence made whole before
+/// it plays). Higher sounds smoother and less strained, but takes longer.
+pub const QUALITIES: &[&str] = &["fast", "balanced", "high", "best"];
+
 /// Where Caramel-2 is installed by default: `~/.local/share/fern/caramel-2`.
 pub fn default_dir() -> PathBuf {
     std::env::var_os("HOME")
@@ -86,7 +91,7 @@ pub struct CaramelVoice {
 impl CaramelVoice {
     /// Starts the helper for the install in `dir` (it loads and warms up in
     /// the background; [`CaramelVoice::is_ready`] says when it can speak).
-    pub fn start(dir: &Path, voice: &str) -> Result<Arc<Self>, String> {
+    pub fn start(dir: &Path, voice: &str, quality: &str) -> Result<Arc<Self>, String> {
         if let Some(why) = missing(dir) {
             return Err(why);
         }
@@ -104,6 +109,11 @@ impl CaramelVoice {
             .arg(&script)
             .arg(dir)
             .arg(voice)
+            .arg(if QUALITIES.contains(&quality) {
+                quality
+            } else {
+                "best"
+            })
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             // FERN_CARAMEL_DEBUG=1: the helper's timings, on Fern's stderr.

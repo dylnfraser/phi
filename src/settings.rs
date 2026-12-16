@@ -359,6 +359,13 @@ pub const SETTINGS: &[SettingSpec] = &[
         "Caramel-2 voice.",
     ),
     spec(
+        "caramel_quality",
+        "Voice",
+        Choice(&["fast", "balanced", "high", "best"]),
+        false,
+        "Caramel-2 quality: higher sounds smoother but takes longer to start speaking (best waits for each whole sentence).",
+    ),
+    spec(
         "caramel_dir",
         "Voice",
         Text,
@@ -481,6 +488,7 @@ impl FernConfig {
             "tts_voice" => opt(&self.tts_voice),
             "tts_engine" => self.tts_engine.clone(),
             "caramel_voice" => self.caramel_voice.clone(),
+            "caramel_quality" => self.caramel_quality.clone(),
             "caramel_dir" => self.caramel_dir.display().to_string(),
             "hotkey" => opt(&self.hotkey),
             "whisper_server_url" => opt(&self.whisper_server_url),

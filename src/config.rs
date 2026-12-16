@@ -48,6 +48,8 @@ pub struct FernConfig {
     pub caramel_dir: PathBuf,
     /// `caramel-2-female` or `caramel-2-male`.
     pub caramel_voice: String,
+    /// `fast`, `balanced`, `high`, or `best` (see [`crate::voice::caramel::QUALITIES`]).
+    pub caramel_quality: String,
     pub whisper_model_path: PathBuf,
     pub whisper_server_url: Option<String>,
     pub hotkey: Option<String>,
@@ -144,6 +146,7 @@ impl Default for FernConfig {
             tts_engine: "system".to_owned(),
             caramel_dir: crate::voice::caramel::default_dir(),
             caramel_voice: "caramel-2-female".to_owned(),
+            caramel_quality: "best".to_owned(),
             whisper_model_path: PathBuf::from("weights/ggml-base.en.bin"),
             whisper_server_url: None,
             hotkey: None,
@@ -386,6 +389,11 @@ impl FernConfig {
                 }
             }
             "caramel_dir" if !val.is_empty() => self.caramel_dir = expand_home(&val),
+            "caramel_quality" => {
+                if crate::voice::caramel::QUALITIES.contains(&val.as_str()) {
+                    self.caramel_quality = val;
+                }
+            }
             "caramel_voice" => {
                 if crate::voice::caramel::VOICES.contains(&val.as_str()) {
                     self.caramel_voice = val;

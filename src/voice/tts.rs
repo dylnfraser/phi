@@ -36,6 +36,7 @@ pub struct TtsEngine {
 struct CaramelSetup {
     dir: std::path::PathBuf,
     voice: String,
+    quality: String,
     running: Mutex<Option<Arc<super::caramel::CaramelVoice>>>,
     /// Why it couldn't start, once it couldn't (it isn't retried).
     failed: Mutex<Option<String>>,
@@ -57,10 +58,11 @@ impl TtsEngine {
 
     /// Speaks with Caramel-2, installed in `dir`, once it has loaded (the
     /// system voice until then, and if it can't run).
-    pub fn with_caramel(mut self, dir: std::path::PathBuf, voice: &str) -> Self {
+    pub fn with_caramel(mut self, dir: std::path::PathBuf, voice: &str, quality: &str) -> Self {
         self.caramel = Some(CaramelSetup {
             dir,
             voice: voice.to_owned(),
+            quality: quality.to_owned(),
             running: Mutex::new(None),
             failed: Mutex::new(None),
         });
@@ -118,7 +120,7 @@ impl TtsEngine {
         if tokio::runtime::Handle::try_current().is_err() {
             return None;
         }
-        match super::caramel::CaramelVoice::start(&setup.dir, &setup.voice) {
+        match super::caramel::CaramelVoice::start(&setup.dir, &setup.voice, &setup.quality) {
             Ok(voice) => {
                 *running = Some(Arc::clone(&voice));
                 Some(voice)

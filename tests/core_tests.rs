@@ -5579,7 +5579,8 @@ async fn no_i_meant_teaches_the_right_tool() {
 async fn caramel_voice_speaks_a_reply() {
     let dir = fern::voice::caramel::default_dir();
     assert_eq!(fern::voice::caramel::missing(&dir), None);
-    let tts = fern::TtsEngine::new(None).with_caramel(dir, "caramel-2-female");
+    let quality = std::env::var("FERN_CARAMEL_QUALITY").unwrap_or_else(|_| "best".to_owned());
+    let tts = fern::TtsEngine::new(None).with_caramel(dir, "caramel-2-female", &quality);
     let started = std::time::Instant::now();
     tts.prepare();
     // Loads and warms up in the background; replies before then use the
