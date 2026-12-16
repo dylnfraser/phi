@@ -139,14 +139,15 @@ impl TtsEngine {
         if !voice.is_ready() || self.system_pending.load(Ordering::SeqCst) > 0 {
             return false;
         }
-        self.pending.fetch_add(1, Ordering::SeqCst);
+        // Nothing playing or queued: this sentence starts a reply.
+        let starts_reply = self.pending.fetch_add(1, Ordering::SeqCst) == 0;
         let pending = Arc::clone(&self.pending);
         let generation = Arc::clone(&self.generation);
         let my_generation = generation.load(Ordering::SeqCst);
         let text = cleaned.to_owned();
         let system_voice = self.voice.clone();
         let rate = self.rate_wpm;
-        voice.say(cleaned, move |played| {
+        voice.say(cleaned, starts_reply, move |played| {
             // Couldn't be spoken (and wasn't stopped): the system voice says it.
             if !played
                 && generation.load(Ordering::SeqCst) == my_generation

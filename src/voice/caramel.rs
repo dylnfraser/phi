@@ -191,9 +191,19 @@ impl CaramelVoice {
 
     /// Queues `text`; `on_done(true)` once it has played, `on_done(false)`
     /// if it couldn't be (with `text`, to say another way).
-    pub fn say(&self, text: &str, on_done: impl FnOnce(bool) + Send + 'static) -> bool {
+    /// `starts_reply`: the first sentence of a reply (nothing else playing).
+    pub fn say(
+        &self,
+        text: &str,
+        starts_reply: bool,
+        on_done: impl FnOnce(bool) + Send + 'static,
+    ) -> bool {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let line = serde_json::json!({ "say": speakable(text), "id": id }).to_string() + "\n";
+        let mut said = speakable(text);
+        if starts_reply {
+            said = with_lead_in(&said);
+        }
+        let line = serde_json::json!({ "say": said, "id": id }).to_string() + "\n";
         self.sent.lock().unwrap_or_else(|p| p.into_inner()).insert(
             id,
             Sent {
@@ -231,6 +241,30 @@ impl CaramelVoice {
     }
 }
 
+/// A short reply that opens cold ("timer set for thirty minutes") with
+/// "okay, " in front: Caramel-2 garbled the first word of such lines in
+/// listening tests, and said it clearly after "okay,". Longer sentences, and
+/// ones that already open with an acknowledgment, are left alone.
+pub fn with_lead_in(text: &str) -> String {
+    const OPENERS: &[&str] = &[
+        "okay", "ok", "sure", "got", "done", "alright", "yes", "yep", "no", "nope", "hey", "hi",
+        "hmm", "oh", "ooh", "sorry", "thanks", "so", "well",
+    ];
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let first = words
+        .first()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .unwrap_or_default();
+    if words.is_empty() || words.len() > 6 || OPENERS.contains(&first.as_str()) {
+        text.to_owned()
+    } else {
+        format!("okay, {text}")
+    }
+}
+
 /// `text` as it should be read aloud: numbers, times, and units in words
 /// ("8:30" -> "eight thirty", "25%" -> "twenty-five percent", "61°F" ->
 /// "sixty-one degrees"). Caramel-2 garbles digits, and runs short lines with
@@ -241,6 +275,18 @@ pub fn speakable(text: &str) -> String {
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
+        // "#2" is "number two".
+        if c == '#' && chars.get(i + 1).is_some_and(char::is_ascii_digit) {
+            out.push_str("number ");
+            i += 1;
+            continue;
+        }
+        // An aside in parentheses: a short pause either side, not "paren".
+        if matches!(c, '(' | ')') {
+            out.push_str(", ");
+            i += 1;
+            continue;
+        }
         if !c.is_ascii_digit() {
             out.push(c);
             i += 1;
@@ -301,14 +347,31 @@ pub fn speakable(text: &str) -> String {
             i = j;
             continue;
         }
-        // "7am", "25min": the letters are their own word.
+        // "7am", "30m", "5min": the letters are their own word, and time
+        // units are said in full.
         if chars.get(i).is_some_and(|c| c.is_alphabetic()) {
-            let words = match whole.parse::<u64>() {
-                Ok(n) if whole.len() <= 9 => number_words(n),
-                _ => whole.clone(),
+            let n = whole.parse::<u64>().ok().filter(|_| whole.len() <= 9);
+            let words = n.map_or_else(|| whole.clone(), number_words);
+            let mut j = i;
+            while j < chars.len() && chars[j].is_alphabetic() {
+                j += 1;
+            }
+            let letters: String = chars[i..j].iter().collect::<String>().to_lowercase();
+            let unit = match letters.as_str() {
+                "h" | "hr" | "hrs" => Some("hour"),
+                "m" | "min" | "mins" => Some("minute"),
+                "s" | "sec" | "secs" => Some("second"),
+                _ => None,
             };
             out.push_str(&words);
             out.push(' ');
+            if let Some(unit) = unit {
+                out.push_str(unit);
+                if n != Some(1) {
+                    out.push('s');
+                }
+                i = j;
+            }
             continue;
         }
         match whole.parse::<u64>() {
@@ -349,11 +412,17 @@ pub fn speakable(text: &str) -> String {
             _ => words.push(word.to_owned()),
         }
     }
-    words
+    let spoken = words
         .join(" ")
         .split_whitespace()
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    // Commas the parentheses left doubled or dangling (", ," / " ,").
+    let mut tidy = spoken.replace(" ,", ",");
+    while tidy.contains(",,") {
+        tidy = tidy.replace(",,", ",");
+    }
+    tidy.trim_matches([',', ' ']).replace(",.", ".")
 }
 
 fn starts_with_meridiem(rest: &str) -> bool {
@@ -498,6 +567,22 @@ mod tests {
             "about one thousand two hundred steps"
         );
         assert_eq!(speakable("i am here"), "i am here");
+        assert_eq!(
+            speakable("timer #1 (timer) set for 30m"),
+            "timer number one, timer, set for thirty minutes"
+        );
+        assert_eq!(speakable("1h 5m left"), "one hour five minutes left");
+        assert_eq!(speakable("in 1min"), "in one minute");
+        assert_eq!(speakable("ends at 10pm."), "ends at ten p m.");
+        assert_eq!(
+            with_lead_in("timer set for thirty minutes"),
+            "okay, timer set for thirty minutes"
+        );
+        assert_eq!(with_lead_in("got it, saved."), "got it, saved.");
+        assert_eq!(
+            with_lead_in("you've got pilates at eight thirty tomorrow morning."),
+            "you've got pilates at eight thirty tomorrow morning."
+        );
         assert_eq!(speakable("an mp3 file"), "an mp3 file");
         assert_eq!(
             speakable("code 1234567890"),
