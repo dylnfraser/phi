@@ -1649,7 +1649,10 @@ impl Model {
                             .get(param)
                             .and_then(serde_json::Value::as_str)
                             .and_then(|v| crate::tools::productivity::parse_datetime_input(v).ok());
-                        if said.is_none_or(|d| d.date() == event.start.date()) {
+                        // The event's time, unless the user named another
+                        // day themselves (a model can invent one).
+                        let user_named_day = crate::tools::productivity::names_a_day(request);
+                        if said.is_none_or(|d| d.date() == event.start.date()) || !user_named_day {
                             args.insert(
                                 param.to_owned(),
                                 serde_json::Value::String(
