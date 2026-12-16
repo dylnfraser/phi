@@ -541,6 +541,9 @@ struct Evidence {
 pub const HINT_THRESHOLD: u32 = 4;
 /// A clear hint ("here in denver") and a weak one (a weather lookup).
 pub const STRONG_HINT: u32 = 3;
+/// Evidence for a different city than the saved home one before asking
+/// about a move (twice a first guess: a trip shouldn't do it).
+pub const MOVE_THRESHOLD: u32 = HINT_THRESHOLD * 2;
 pub const WEAK_HINT: u32 = 1;
 
 impl Hints {
@@ -558,6 +561,19 @@ impl Hints {
     /// Adds `strength` to `value` as a candidate for `key` (weak hints once a
     /// day). Returns the candidate if it now has enough evidence to ask about.
     pub fn add(&mut self, key: &str, value: &str, strength: u32, day: &str) -> Option<String> {
+        self.add_until(key, value, strength, day, HINT_THRESHOLD)
+    }
+
+    /// [`Self::add`], asking once the evidence reaches `threshold` (a move
+    /// away from a saved home city needs more than a first guess).
+    pub fn add_until(
+        &mut self,
+        key: &str,
+        value: &str,
+        strength: u32,
+        day: &str,
+        threshold: u32,
+    ) -> Option<String> {
         let value = value.trim().to_lowercase();
         if value.is_empty() {
             return None;
@@ -578,7 +594,7 @@ impl Hints {
             }
         }
         e.score = e.score.saturating_add(strength);
-        (e.score >= HINT_THRESHOLD).then_some(value)
+        (e.score >= threshold).then_some(value)
     }
 
     /// Forgets the evidence for `key` (once it's settled either way).

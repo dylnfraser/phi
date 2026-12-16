@@ -2574,11 +2574,22 @@ impl Model {
                 .declined_facts
                 .contains(&format!("{}: {}", f.key, f.value))
         });
+        let has_home = self
+            .memory_store
+            .as_ref()
+            .is_some_and(|m| m.get("home city").is_some());
         Ok(hint.map(|fact| {
-            let note = format!(
-                "\n\nis {} home? i'll use it for things like the weather.",
-                fact.value
-            );
+            let note = if has_home {
+                format!(
+                    "\n\ndid you move to {}? if so, i'll use it as home for things like the weather.",
+                    fact.value
+                )
+            } else {
+                format!(
+                    "\n\nis {} home? i'll use it for things like the weather.",
+                    fact.value
+                )
+            };
             self.pending_fact = Some((fact, req.to_owned()));
             note
         }))
@@ -2588,11 +2599,23 @@ impl Model {
     /// looked up for a city) and returns a city once there's enough evidence,
     /// while no home city is saved.
     fn home_hint(&mut self, req: &str) -> Option<crate::context::facts::Fact> {
-        use crate::context::facts::{Fact, STRONG_HINT, WEAK_HINT, place_hint};
+        use crate::context::facts::{
+            Fact, HINT_THRESHOLD, MOVE_THRESHOLD, STRONG_HINT, WEAK_HINT, place_hint,
+        };
         const KEY: &str = "home city";
-        if self.memory_store.as_ref()?.get(KEY).is_some() {
-            return None;
-        }
+        // With a home city saved, other cities count toward a move.
+        let home = self
+            .memory_store
+            .as_ref()?
+            .get(KEY)
+            .map(|h| h.to_lowercase());
+        let threshold = if home.is_some() {
+            MOVE_THRESHOLD
+        } else {
+            HINT_THRESHOLD
+        };
+        let elsewhere =
+            |city: &String| home.as_deref() != Some(city.trim().to_lowercase().as_str());
         let looked_up_weather = self
             .stats
             .last_turn
@@ -2610,9 +2633,11 @@ impl Model {
         };
         let (path, hints) = self.hints.as_mut()?;
         let day = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let mut ready = place_hint(req).and_then(|city| hints.add(KEY, &city, STRONG_HINT, &day));
-        for place in weather_places {
-            ready = ready.or(hints.add(KEY, &place, WEAK_HINT, &day));
+        let mut ready = place_hint(req)
+            .filter(elsewhere)
+            .and_then(|city| hints.add_until(KEY, &city, STRONG_HINT, &day, threshold));
+        for place in weather_places.iter().filter(|p| elsewhere(p)) {
+            ready = ready.or(hints.add_until(KEY, place, WEAK_HINT, &day, threshold));
         }
         hints.save(path);
         ready.map(|value| Fact {

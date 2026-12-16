@@ -5340,3 +5340,25 @@ fn plain_questions_about_a_memory_find_it() {
     assert_eq!(asked("what's the weather in my home city"), None);
     assert_eq!(asked("my name"), None);
 }
+
+#[test]
+fn a_move_needs_more_evidence_than_a_first_home_city() {
+    use fern::context::facts::{HINT_THRESHOLD, Hints, MOVE_THRESHOLD, STRONG_HINT};
+    let mut hints = Hints::default();
+    // "here in austin" twice: enough for a first guess, not for a move.
+    assert_eq!(
+        hints.add_until("home city", "austin", STRONG_HINT, "d1", MOVE_THRESHOLD),
+        None
+    );
+    assert_eq!(
+        hints.add_until("home city", "austin", STRONG_HINT, "d1", MOVE_THRESHOLD),
+        None
+    );
+    const { assert!(2 * STRONG_HINT >= HINT_THRESHOLD) };
+    assert_eq!(
+        hints
+            .add_until("home city", "austin", STRONG_HINT, "d2", MOVE_THRESHOLD)
+            .as_deref(),
+        Some("austin")
+    );
+}
