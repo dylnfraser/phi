@@ -5362,3 +5362,17 @@ fn a_move_needs_more_evidence_than_a_first_home_city() {
         Some("austin")
     );
 }
+
+#[tokio::test]
+#[ignore = "network"]
+async fn local_news_live() {
+    use fern::tools::Tool;
+    let tool = fern::tools::reading::NewsTool::new(Vec::new());
+    let out = tool.execute(serde_json::json!({"place": "boston"})).await;
+    println!(
+        "{:?}",
+        out.map(|o| o.as_str().chars().take(600).collect::<String>())
+    );
+    let out = tool.execute(serde_json::json!({"place": "local"})).await;
+    println!("{:?}", out.map(|o| o.as_str().to_owned()));
+}

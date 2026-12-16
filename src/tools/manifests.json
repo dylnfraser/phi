@@ -128,12 +128,13 @@
   "news": {
     "effect": "read",
     "external": true,
-    "params": {"": ["topic"]},
-    "kinds": { "topic": "query" },
+    "params": {"": ["topic", "place"]},
+    "kinds": { "topic": "query", "place": "place" },
     "examples": [
       "what's the news today", "any big news", "headlines please", "what's going on in the world",
       "catch me up on the news", "news about the election", "any news on climate change", "tech news",
-      "what happened today", "sports headlines", "anything new with the stock market", "top stories right now"
+      "what happened today", "sports headlines", "anything new with the stock market", "top stories right now",
+      "local news", "what's happening around town", "news in chicago", "anything going on in my area"
     ],
     "counter": ["no news is good news", "i have some news for you"]
   },

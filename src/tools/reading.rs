@@ -775,6 +775,31 @@ pub struct NewsTool {
     feeds: Vec<String>,
 }
 
+/// A news search feed for `place` (Google News, in English).
+pub fn local_news_feed(place: &str) -> String {
+    let mut url = Url::parse("https://news.google.com/rss/search?hl=en-US&gl=US&ceid=US:en")
+        .expect("static url");
+    url.query_pairs_mut().append_pair("q", place.trim());
+    url.to_string()
+}
+
+/// Words for "where I am" that reach the tool unresolved (no home city
+/// saved to stand in for them).
+fn is_unresolved_place(place: &str) -> bool {
+    matches!(
+        place.trim().to_lowercase().as_str(),
+        "home"
+            | "local"
+            | "here"
+            | "nearby"
+            | "near me"
+            | "around here"
+            | "my area"
+            | "my city"
+            | "my town"
+    )
+}
+
 impl NewsTool {
     /// Reads `feeds` (RSS, Atom, or JSON Feed addresses); empty for the defaults.
     pub fn new(feeds: Vec<String>) -> Self {
@@ -786,13 +811,17 @@ impl NewsTool {
         Self {
             schema: ToolSchema::new(
                 "news",
-                "Get the latest news headlines from news feeds, optionally about a topic.",
+                "Get the latest news headlines from news feeds, optionally about a topic or from a place (local news).",
                 json!({
                     "type": "object",
                     "properties": {
                         "topic": {
                             "type": "string",
                             "description": "What the news should be about, if the user said (\"climate\", \"the election\")"
+                        },
+                        "place": {
+                            "type": "string",
+                            "description": "A city or region for local news (\"denver\"); \"home\" for news where the user lives"
                         }
                     }
                 }),
@@ -818,9 +847,25 @@ impl Tool for NewsTool {
                 .as_str()
                 .map(str::trim)
                 .filter(|t| !t.is_empty());
+            let place = args["place"]
+                .as_str()
+                .map(str::trim)
+                .filter(|p| !p.is_empty());
+            // Local news: a news search for the place instead of the
+            // general feeds.
+            let feeds = match place {
+                Some(p) if is_unresolved_place(p) => {
+                    return Err(
+                        "which city? (save your home city and \"local news\" will use it)"
+                            .to_owned(),
+                    );
+                }
+                Some(p) => vec![local_news_feed(p)],
+                None => self.feeds.clone(),
+            };
             // All feeds at once; one that's slow or down is skipped.
             let mut fetches = tokio::task::JoinSet::new();
-            for feed in self.feeds.clone() {
+            for feed in feeds {
                 let client = self.client.clone();
                 fetches.spawn(async move {
                     let Ok(url) = Url::parse(&feed) else {
@@ -828,7 +873,20 @@ impl Tool for NewsTool {
                     };
                     let host = url.host_str().unwrap_or(&feed).to_owned();
                     match fetch_text(&client, &url).await {
-                        Ok((body, _)) => parse_feed(&body, &host),
+                        Ok((body, _)) => {
+                            let mut items = parse_feed(&body, &host);
+                            // News searches put the outlet after the title
+                            // ("... - WCVB"): that's the source.
+                            if host == "news.google.com" {
+                                for h in &mut items {
+                                    if let Some((title, outlet)) = h.title.rsplit_once(" - ") {
+                                        h.source = outlet.trim().to_owned();
+                                        h.title = title.trim().to_owned();
+                                    }
+                                }
+                            }
+                            items
+                        }
                         Err(_) => Vec::new(),
                     }
                 });
@@ -838,7 +896,10 @@ impl Tool for NewsTool {
                 all.extend(done.unwrap_or_default());
             }
             if all.is_empty() {
-                return Err("couldn't reach any news feeds".to_owned());
+                return Err(match place {
+                    Some(p) => format!("couldn't find news for {p}"),
+                    None => "couldn't reach any news feeds".to_owned(),
+                });
             }
             let picked = pick_headlines(all, topic, 8);
             if picked.is_empty() {
@@ -870,7 +931,8 @@ impl Tool for NewsTool {
                 })
                 .collect();
             Ok(ToolOutput::Context(format!(
-                "headlines{}:\n{}\n(to read one, call read_page with its number)",
+                "headlines{}{}:\n{}\n(to read one, call read_page with its number)",
+                place.map(|p| format!(" from {p}")).unwrap_or_default(),
                 topic.map(|t| format!(" about {t}")).unwrap_or_default(),
                 lines.join("\n")
             )))
