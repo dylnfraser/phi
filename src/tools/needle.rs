@@ -993,6 +993,24 @@ impl Needle {
     /// [`slots::fill`](super::slots::fill)), and the call passes the argument
     /// checks. Only for tools whose manifest allows it (`direct`), and never
     /// for actions that delete or run arbitrary things.
+    /// A look-up (never a change) for a request that clearly asks for one
+    /// tool, with its arguments filled from the request: for when the tool
+    /// model called nothing ("what should i wear tomorrow" -> the weather).
+    /// Stricter on the margin than [`Self::confident_call`], but open to every
+    /// tool, since a wrong look-up changes nothing.
+    pub fn confident_read_call(&self, request: &str, prev_tool: Option<&str>) -> Option<ToolCall> {
+        let thresholds = DirectThresholds {
+            min_score: 0.6,
+            min_margin: 0.2,
+            min_action_margin: 0.05,
+        };
+        let call = self.confident_call_for(request, prev_tool, false, thresholds)?;
+        let tool = self.tools.get(&call.name)?;
+        (super::manifest::effect_of(tool.as_ref(), &call.arguments)
+            == super::manifest::Effect::Read)
+            .then_some(call)
+    }
+
     pub fn confident_call(&self, request: &str, prev_tool: Option<&str>) -> Option<ToolCall> {
         self.confident_call_for(request, prev_tool, true, DirectThresholds::default())
     }
@@ -1107,7 +1125,36 @@ impl Needle {
     /// [`validate_call`]); tools without hand-written checks are checked by
     /// their manifests' parameter kinds. `None`: nothing to check by.
     pub fn check_call(&self, call: &ToolCall, query: &str) -> Option<bool> {
-        check_call(&self.tools, call, query)
+        let checked = check_call(&self.tools, call, query);
+        // The keyword check is only a stand-in for "the user asked about
+        // this tool": when ranking by meaning clearly picks the tool ("what
+        // should i wear tomorrow" for the weather), that counts as asking.
+        if checked == Some(false)
+            && let Some([word, ..]) = intent_keywords(&call.name)
+            && self.clearly_about(&call.name, query)
+        {
+            return check_call(&self.tools, call, &format!("{query}\n{word}"));
+        }
+        checked
+    }
+
+    /// Whether ranking by meaning clearly picks `tool` for `query`: first,
+    /// a good fit, and well ahead of the next tool.
+    pub fn clearly_about(&self, tool: &str, query: &str) -> bool {
+        const MIN_SCORE: f32 = 0.6;
+        const MIN_MARGIN: f32 = 0.15;
+        let Some(index) = self.tool_index() else {
+            return false;
+        };
+        let ranked = index.rank(query, None);
+        match ranked.as_slice() {
+            [top, rest @ ..] => {
+                top.tool == tool
+                    && top.score >= MIN_SCORE
+                    && top.score - rest.first().map_or(0.0, |m| m.score) >= MIN_MARGIN
+            }
+            [] => false,
+        }
     }
 
     /// Whether `text` is clearly small talk, when ranking by meaning (see
