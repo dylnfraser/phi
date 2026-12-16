@@ -271,8 +271,13 @@ const SCHEDULE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 const UNDO_DEPTH: usize = 20;
 /// Tools offered to the LLM per tool-calling request.
 const LLM_TOOL_COUNT: usize = 4;
-/// Conversation messages sent with a tool-picking request (3 exchanges).
-const TOOL_HISTORY: usize = 6;
+/// Conversation messages sent with a tool-picking request (2 exchanges): a
+/// rolling window, with what's still in play pinned after the request
+/// instead ([`Model::pinned_state`]).
+const TOOL_HISTORY: usize = 4;
+/// Longest a message in that window may be (characters): a long reply (a
+/// week's events) is cut, not carried whole into every tool request.
+const TOOL_MESSAGE_CHARS: usize = 280;
 /// Tools offered to Needle for a self-contained request to do something.
 const NEEDLE_ACTION_TOOLS: usize = 3;
 
@@ -1275,6 +1280,7 @@ impl Model {
         {
             let _ = write!(request, "\n[\"it\"/\"that\" = {}]", self.last_item_desc);
         }
+        request.push_str(&self.pinned_state());
         // A time with no day: spell out which day it is, so the model calls
         // the tool instead of asking (it tends to, once the time has passed).
         if let Some((phrase, when)) = crate::tools::productivity::dayless_time(req) {
@@ -3076,10 +3082,18 @@ impl Model {
             content: Cow::Borrowed(system_prompt),
         });
 
+        // The tool steps' rolling window: each message cut short.
+        let clip = max_history != usize::MAX;
         for msg in recent {
+            let content = if clip && msg.content.chars().count() > TOOL_MESSAGE_CHARS {
+                let cut: String = msg.content.chars().take(TOOL_MESSAGE_CHARS).collect();
+                Cow::Owned(format!("{}…", cut.trim_end()))
+            } else {
+                Cow::Borrowed(msg.content.as_str())
+            };
             messages.push(MessageRef {
                 role: msg.role,
-                content: Cow::Borrowed(&msg.content),
+                content,
             });
         }
 
@@ -3088,6 +3102,42 @@ impl Model {
             content: user_payload,
         });
         messages
+    }
+
+    /// What's still in play for the tool steps, pinned after the request
+    /// since their window of the conversation is short: the last turn's
+    /// calls, in brief ("[last: weather day=tomorrow]").
+    fn pinned_state(&self) -> String {
+        let calls: Vec<String> = self
+            .last_calls
+            .iter()
+            .take(2)
+            .map(|c| {
+                let args: Vec<String> = c
+                    .arguments
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter(|(k, _)| k.as_str() != "id")
+                    .filter_map(|(k, v)| {
+                        let v = match v {
+                            serde_json::Value::String(s) if !s.trim().is_empty() => s.clone(),
+                            serde_json::Value::Number(n) => n.to_string(),
+                            serde_json::Value::Bool(b) => b.to_string(),
+                            _ => return None,
+                        };
+                        let v: String = v.chars().take(40).collect();
+                        Some(format!("{k}={v}"))
+                    })
+                    .collect();
+                format!("{} {}", c.name, args.join(" ")).trim().to_owned()
+            })
+            .collect();
+        if calls.is_empty() {
+            String::new()
+        } else {
+            format!("\n[last: {}]", calls.join("; "))
+        }
     }
 
     fn build_system_prompt(&self) -> String {
