@@ -588,6 +588,18 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Built-in tool that lets Fern dynamically save, list, delete, or prune
+/// A memory's name as saved: "my name" and "user's name" are "name".
+pub fn canonical_key(key: &str) -> String {
+    let k = key.trim();
+    let lower = k.to_lowercase();
+    for lead in ["my ", "my_", "the user's ", "user's ", "users ", "user_"] {
+        if lower.starts_with(lead) && k.len() > lead.len() {
+            return k[lead.len()..].trim().to_owned();
+        }
+    }
+    k.to_owned()
+}
+
 /// persistent memories (supports `core`, `normal`, and `ephemeral` tiers + TTL expiry).
 pub struct MemoryTool {
     schema: ToolSchema,
@@ -694,9 +706,26 @@ impl Tool for MemoryTool {
             self.undo.clear();
             match action.as_str() {
                 "save" => {
+                    // "my name" is saved as "name", replacing an older "my name".
+                    let said_key = key.clone();
+                    let key = canonical_key(&key);
+                    let repeats_key =
+                        value.eq_ignore_ascii_case(&key) || value.eq_ignore_ascii_case(&said_key);
                     if key.is_empty() || value.is_empty() {
                         Err("save requires both 'key' and 'value'".to_owned())
+                    } else if repeats_key {
+                        Err(format!("no value was given for '{key}' (ask what it is)"))
                     } else {
+                        if said_key != key && self.store.get(&key).is_none() {
+                            let _ = self.store.remove(&said_key);
+                        }
+                        let older = format!("my {key}");
+                        if self.store.get(&key).is_none()
+                            && let Some(old) = self.store.get(&older)
+                            && old != value
+                        {
+                            let _ = self.store.remove(&older);
+                        }
                         let expires_at = match &expires_raw {
                             Some(raw) => {
                                 let dt = parse_datetime_input(raw)?;
