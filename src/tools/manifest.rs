@@ -271,7 +271,12 @@ pub fn call_summary(tool: &str, args: &Value) -> String {
         .into_iter()
         .flatten()
         .filter(|(k, v)| {
-            *k != "action" && !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty())
+            *k != "action"
+                && !v.is_null()
+                && v.as_str().is_none_or(|s| {
+                    // A default that just repeats the tool ("timer" for a timer).
+                    !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case(tool)
+                })
         })
         .collect();
     fields.sort_by_key(|(k, _)| rank(k));
@@ -279,11 +284,15 @@ pub fn call_summary(tool: &str, args: &Value) -> String {
     let mut shown = 0;
     for (key, value) in fields {
         let r = rank(key);
-        if shown == 1 && r != 1 || shown == 2 || r == 5 {
+        if shown == 1 && !matches!(r, 1 | 2) || shown == 2 || r == 5 {
             continue;
         }
         let text = match value {
             Value::String(s) if r == 0 => format!("\"{}\"", shorten(s, 32)),
+            // Seconds as said ("30 minutes", not 1800).
+            Value::Number(n) if key.as_str() == "seconds" => {
+                crate::tools::productivity::long_duration(n.as_u64().unwrap_or(0))
+            }
             Value::String(s) => shorten(s, 24),
             other => shorten(&other.to_string(), 24),
         };

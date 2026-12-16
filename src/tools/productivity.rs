@@ -228,13 +228,14 @@ impl Tool for TimerTool {
                     let id = self.next_id.fetch_add(1, Ordering::SeqCst);
                     self.arm(id, label.clone(), secs);
                     self.undo.set(
-                        format!("cancelled timer #{id} ({label})"),
+                        format!("cancelled the {}", timer_name(&label)),
                         "timer",
                         json!({ "action": "cancel", "id": id }),
                     );
                     Ok(ToolOutput::Direct(format!(
-                        "timer #{id} ({label}) set for {}",
-                        format_duration(secs)
+                        "{} set for {}",
+                        timer_name(&label),
+                        long_duration(secs)
                     )))
                 }
                 "list" => {
@@ -243,11 +244,24 @@ impl Tool for TimerTool {
                         return Ok(ToolOutput::Direct("no active timers".to_owned()));
                     }
                     let now = Instant::now();
+                    let several = guard.len() > 1;
                     let lines: Vec<String> = guard
                         .iter()
                         .map(|(id, t)| {
-                            let rem = t.deadline.saturating_duration_since(now).as_secs();
-                            format!("#{id} ({}): {} left", t.label, format_duration(rem))
+                            // Rounded up: a 1-minute timer just set has 1 minute left.
+                            let rem = t
+                                .deadline
+                                .saturating_duration_since(now)
+                                .as_millis()
+                                .div_ceil(1000) as u64;
+                            let line =
+                                format!("{}: {} left", timer_name(&t.label), long_duration(rem));
+                            // Numbered when there are several, for "cancel timer 2".
+                            if several {
+                                format!("{id}. {line}")
+                            } else {
+                                line
+                            }
                         })
                         .collect();
                     Ok(ToolOutput::Direct(lines.join("\n")))
@@ -282,26 +296,63 @@ impl Tool for TimerTool {
                             if left > 0 {
                                 self.undo.set(
                                     format!(
-                                        "restarted the {} timer ({} left)",
-                                        t.label,
-                                        format_duration(left)
+                                        "restarted the {} ({} left)",
+                                        timer_name(&t.label),
+                                        long_duration(left)
                                     ),
                                     "timer",
                                     json!({ "action": "set", "seconds": left, "label": t.label }),
                                 );
                             }
                             Ok(ToolOutput::Direct(format!(
-                                "cancelled timer #{id} ({})",
-                                t.label
+                                "cancelled the {}",
+                                timer_name(&t.label)
                             )))
                         }
-                        None => Ok(ToolOutput::Direct(format!("no active timer #{id}"))),
+                        None => Ok(ToolOutput::Direct(format!("there's no timer {id}"))),
                     }
                 }
                 other => Err(format!("unknown timer action '{other}'")),
             }
         })
     }
+}
+
+/// How a timer is called in replies: "timer", or "tea timer" for one
+/// labeled "tea".
+fn timer_name(label: &str) -> String {
+    let label = label.trim();
+    if label.is_empty() || label.eq_ignore_ascii_case("timer") {
+        "timer".to_owned()
+    } else if label.to_lowercase().ends_with("timer") {
+        label.to_owned()
+    } else {
+        format!("{label} timer")
+    }
+}
+
+/// A duration as said: `"30 minutes"`, `"1 hour 5 minutes"`, `"45 seconds"`
+/// (seconds only under ten minutes, where they matter).
+pub fn long_duration(total_secs: u64) -> String {
+    let unit = |n: u64, one: &str| {
+        if n == 1 {
+            format!("1 {one}")
+        } else {
+            format!("{n} {one}s")
+        }
+    };
+    let (h, m, s) = (total_secs / 3600, (total_secs % 3600) / 60, total_secs % 60);
+    let mut parts = Vec::new();
+    if h > 0 {
+        parts.push(unit(h, "hour"));
+    }
+    if m > 0 {
+        parts.push(unit(m, "minute"));
+    }
+    if s > 0 && total_secs < 600 || parts.is_empty() {
+        parts.push(unit(s, "second"));
+    }
+    parts.join(" ")
 }
 
 /// Formats seconds into a concise human-readable duration (e.g. `"10m"`, `"1h 5m 30s"`).

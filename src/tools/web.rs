@@ -425,7 +425,9 @@ pub fn forecast_days(day: &str, today: chrono::NaiveDate) -> Result<Option<Forec
             (vec![saturday, sunday], None)
         }));
     }
-    let when = crate::tools::productivity::parse_datetime_input(&lower)
+    // Worked out from `today` (not the clock), at the current time of day.
+    let now = today.and_time(chrono::Local::now().time());
+    let when = crate::tools::productivity::parse_datetime_from(&lower, now)
         .map_err(|_| format!("couldn't tell which day '{day}' is"))?;
     let at = crate::tools::productivity::has_clock_time(&lower).then(|| when.time());
     let date = when.date();

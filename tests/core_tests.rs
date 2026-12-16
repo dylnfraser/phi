@@ -537,17 +537,17 @@ async fn timer_tool_sets_lists_and_cancels() {
         .await
         .unwrap();
     assert!(set_res.is_direct());
-    assert!(set_res.as_str().contains("tea"));
+    assert_eq!(set_res.as_str(), "tea timer set for 1 minute");
     assert_eq!(timer.active_count(), 1);
 
     let list_res = timer.execute(json!({ "action": "list" })).await.unwrap();
-    assert!(list_res.as_str().contains("#1 (tea)"));
+    assert_eq!(list_res.as_str(), "tea timer: 1 minute left");
 
     let cancel_res = timer
         .execute(json!({ "action": "cancel", "id": 1 }))
         .await
         .unwrap();
-    assert!(cancel_res.as_str().contains("cancelled timer #1"));
+    assert_eq!(cancel_res.as_str(), "cancelled the tea timer");
     assert_eq!(timer.active_count(), 0);
 }
 
@@ -772,7 +772,14 @@ async fn zero_llm_fast_router_and_chained_tools_never_wake_llm() {
         .await
         .unwrap();
     assert!(chained.contains("pasta"));
-    assert!(chained.contains("#1 (pasta)"));
+    assert!(
+        chained.contains("pasta timer set for 10 minutes"),
+        "{chained}"
+    );
+    assert!(
+        chained.contains("pasta timer: 10 minutes left"),
+        "{chained}"
+    );
 
     // Confirm the LLM backend was never invoked for any of the three queries!
     assert_eq!(backend.captured_calls().len(), 0);
@@ -2587,7 +2594,7 @@ async fn undo_reverses_the_latest_changes() {
 
     // Newest first: the timer, then the memory.
     let reply = model.prompt("undo that").await.unwrap();
-    assert!(reply.starts_with("undone: cancelled timer"), "{reply}");
+    assert!(reply.starts_with("undone: cancelled the timer"), "{reply}");
     assert_eq!(timers.active_count(), 0);
     let reply = model.prompt("undo").await.unwrap();
     assert_eq!(reply, "undone: forgot locker code");
@@ -2628,7 +2635,7 @@ async fn timers_survive_a_restart() {
         .with_persistence(&path);
     assert_eq!(second.active_count(), 1);
     let listed = second.execute(json!({ "action": "list" })).await.unwrap();
-    assert!(listed.as_str().contains("(tea)"), "{listed:?}");
+    assert!(listed.as_str().starts_with("tea timer: "), "{listed:?}");
     second.execute(json!({ "action": "cancel" })).await.unwrap();
     let third = TimerTool::new()
         .with_os_notifications(false)
@@ -5588,8 +5595,8 @@ async fn caramel_voice_speaks_a_reply() {
     assert!(tts.caramel_ready());
     let spoken = std::time::Instant::now();
     for sentence in [
+        "timer set for 30 minutes",
         "you've got pilates at 8:30 tomorrow morning.",
-        "timer set for 25 minutes.",
         "it's 61°F with a 40% chance of rain.",
     ] {
         tts.enqueue(sentence);
