@@ -2726,6 +2726,9 @@ impl Model {
         if let Some(note) = failure_note(&tool_executions, &answer) {
             answer.push_str(&note);
         }
+        if let Some(note) = unsupported_note(&tool_executions, &answer) {
+            answer.push_str(&note);
+        }
         let llm_ms = llm_start.elapsed().as_millis() as u64;
         self.record_turn(req, &answer);
         self.stats.record(TurnMetrics {
@@ -2852,6 +2855,10 @@ impl Model {
             answer.push_str(NOT_DONE_NOTE);
         }
         if let Some(note) = failure_note(&tool_executions, &answer) {
+            on_token(&note);
+            answer.push_str(&note);
+        }
+        if let Some(note) = unsupported_note(&tool_executions, &answer) {
             on_token(&note);
             answer.push_str(&note);
         }
@@ -3404,6 +3411,22 @@ fn failure_note(executions: &[ToolExecution], answer: &str) -> Option<String> {
         format!(
             "\n\n(i ran into an error with {})",
             reasons.join("; and with ")
+        )
+    })
+}
+
+/// After research, the reply's claims its sources don't back up, said
+/// plainly so the user knows which to double-check.
+fn unsupported_note(executions: &[ToolExecution], answer: &str) -> Option<String> {
+    let sources = executions
+        .iter()
+        .find(|e| e.tool == "research" && e.output.as_str().starts_with("sources:"))?;
+    let claims = crate::tools::reading::unsupported_claims(answer, sources.output.as_str());
+    (!claims.is_empty()).then(|| {
+        let quoted: Vec<String> = claims.iter().map(|c| format!("\"{c}\"")).collect();
+        format!(
+            "\n\n(i couldn't find this in the sources, so double-check it: {})",
+            quoted.join("; ")
         )
     })
 }

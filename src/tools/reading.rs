@@ -533,6 +533,12 @@ pub fn best_passages_with(
             .filter(|(_, score)| *score > 0.0)
             .collect(),
     };
+    // Headings and link text ("AI Support for Back Pain") say little: only
+    // real paragraphs, when the page has them.
+    let substantial = |i: usize| page.paragraphs[i].split_whitespace().count() >= 12;
+    if scored.iter().any(|(i, _)| substantial(*i)) {
+        scored.retain(|(i, _)| substantial(*i));
+    }
     if embedder.is_some() {
         // Unrelated paragraphs stay out: well below the best, or barely
         // related at all.
@@ -592,6 +598,234 @@ impl ResearchTool {
     }
 }
 
+impl ResearchTool {
+    /// Reads `sources` at once for passages about `question`, until
+    /// `deadline`: `(title, url, passages)` for each that had any, in order.
+    async fn read_sources(
+        &self,
+        sources: &[(String, String)],
+        question: &str,
+        deadline: tokio::time::Instant,
+    ) -> Vec<(String, String, Vec<String>)> {
+        let mut reads = tokio::task::JoinSet::new();
+        for (i, (title, url)) in sources.iter().cloned().enumerate() {
+            let client = self.client.clone();
+            let question = question.to_owned();
+            reads.spawn(async move {
+                let Ok(parsed) = Url::parse(&url) else {
+                    return (i, title, url, Vec::new());
+                };
+                let passages = match fetch_text(&client, &parsed).await {
+                    Ok((html, final_url)) => extract_page(&html, Some(&final_url))
+                        .map(|page| best_passages(&page, &question, 3))
+                        .unwrap_or_default(),
+                    Err(_) => Vec::new(),
+                };
+                (i, title, url, passages)
+            });
+        }
+        let mut read = Vec::new();
+        let timeout = tokio::time::sleep_until(deadline);
+        tokio::pin!(timeout);
+        loop {
+            tokio::select! {
+                next = reads.join_next() => match next {
+                    Some(Ok(done)) => read.push(done),
+                    Some(Err(_)) => {}
+                    None => break,
+                },
+                () = &mut timeout => break,
+            }
+        }
+        read.sort_by_key(|(i, ..)| *i);
+        read.into_iter()
+            .filter(|(.., p)| !p.is_empty())
+            .map(|(_, title, url, passages)| (title, url, passages))
+            .collect()
+    }
+}
+
+/// The site a link is on ("example.com").
+fn site_of(url: &str) -> String {
+    Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_start_matches("www.").to_owned())
+        })
+        .unwrap_or_default()
+}
+
+/// Sentences of `reply` that state something the research `sources`
+/// (the research tool's output) don't back up: a sentence citing sources
+/// ("[2]") or giving a number, whose content words mostly aren't in the
+/// cited passages, or whose numbers aren't in them at all. At most two.
+pub fn unsupported_claims(reply: &str, sources: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "about",
+        "after",
+        "also",
+        "because",
+        "been",
+        "being",
+        "between",
+        "could",
+        "does",
+        "from",
+        "have",
+        "into",
+        "just",
+        "like",
+        "more",
+        "most",
+        "much",
+        "only",
+        "other",
+        "over",
+        "some",
+        "than",
+        "that",
+        "their",
+        "them",
+        "then",
+        "there",
+        "these",
+        "they",
+        "this",
+        "those",
+        "very",
+        "what",
+        "when",
+        "which",
+        "while",
+        "with",
+        "would",
+        "your",
+        "says",
+        "said",
+        "according",
+        "source",
+        "sources",
+        "generally",
+        "usually",
+        "however",
+    ];
+    let content = |text: &str| -> Vec<String> {
+        text.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 4 && !STOP.contains(w) && !w.chars().all(|c| c.is_ascii_digit()))
+            .map(str::to_owned)
+            .collect()
+    };
+    let numbers = |text: &str| -> Vec<String> {
+        text.split(|c: char| !c.is_ascii_digit() && c != '.')
+            .map(|n| n.trim_matches('.'))
+            .filter(|n| !n.is_empty() && n.chars().any(|c| c.is_ascii_digit()))
+            .map(str::to_owned)
+            .collect()
+    };
+    // "[n] passage" lines after "passages:".
+    let mut passages: Vec<(usize, String)> = Vec::new();
+    if let Some((_, body)) = sources.split_once("\npassages:") {
+        for line in body.lines() {
+            if let Some((n, text)) = line
+                .strip_prefix('[')
+                .and_then(|l| l.split_once("] "))
+                .and_then(|(n, t)| Some((n.parse::<usize>().ok()?, t)))
+            {
+                passages.push((n, text.to_lowercase()));
+            }
+        }
+    }
+    if passages.is_empty() {
+        return Vec::new();
+    }
+    let mut flagged = Vec::new();
+    for sentence in reply.split_inclusive(['.', '!', '?', '\n']) {
+        let cited: Vec<usize> = sentence
+            .match_indices('[')
+            .filter_map(|(i, _)| {
+                let rest = &sentence[i + 1..];
+                rest.split_once(']')?.0.parse().ok()
+            })
+            .collect();
+        let nums = numbers(&sentence.replace(['[', ']'], " "));
+        let nums: Vec<String> = nums
+            .into_iter()
+            .filter(|n| !cited.iter().any(|c| c.to_string() == *n))
+            .collect();
+        if cited.is_empty() && nums.is_empty() {
+            continue;
+        }
+        let words = content(sentence);
+        if words.len() < 3 {
+            continue;
+        }
+        let pool: Vec<&String> = passages
+            .iter()
+            .filter(|(n, _)| cited.is_empty() || cited.contains(n))
+            .map(|(_, t)| t)
+            .collect();
+        let pool_words: Vec<String> = pool.iter().flat_map(|t| content(t)).collect();
+        let found = words.iter().filter(|w| {
+            pool_words.iter().any(|p| {
+                p == *w
+                    || (w.chars().count() >= 5
+                        && p.chars().count() >= 5
+                        && p.chars().take(5).eq(w.chars().take(5)))
+            })
+        });
+        let support = found.count() as f32 / words.len() as f32;
+        let missing_number = nums
+            .iter()
+            .any(|n| !pool.iter().any(|t| t.contains(n.as_str())));
+        if support < 0.34 || missing_number {
+            let plain: String = sentence
+                .split('[')
+                .map(|part| part.split_once(']').map_or(part, |(_, rest)| rest))
+                .collect::<Vec<_>>()
+                .join("");
+            flagged.push(plain.trim().trim_end_matches(['.', '!']).trim().to_owned());
+        }
+        if flagged.len() == 2 {
+            break;
+        }
+    }
+    flagged
+}
+
+/// `question` as a search for its key words: "what do experts say about
+/// standing desks for back pain" -> "standing desks back pain".
+pub fn refine_query(question: &str) -> String {
+    const LEADS: &[&str] = &[
+        "what do experts say about ",
+        "what do people say about ",
+        "what's the best ",
+        "what is the best ",
+        "which is better ",
+        "is it true that ",
+        "should i ",
+        "can you look into ",
+        "look into ",
+        "find out ",
+    ];
+    const STOP: &[&str] = &[
+        "a", "an", "the", "of", "for", "to", "in", "on", "and", "or", "is", "are", "was", "were",
+        "do", "does", "did", "i", "my", "me", "you", "it", "that", "this", "what", "which", "how",
+        "why", "when", "who", "should", "would", "could", "can", "about", "with", "be", "there",
+        "any", "really", "actually", "worth",
+    ];
+    let mut q = question.trim().trim_end_matches('?').to_lowercase();
+    for lead in LEADS {
+        if let Some(rest) = q.strip_prefix(lead) {
+            q = rest.to_owned();
+            break;
+        }
+    }
+    let kept: Vec<&str> = q.split_whitespace().filter(|w| !STOP.contains(w)).collect();
+    if kept.is_empty() { q } else { kept.join(" ") }
+}
+
 impl Tool for ResearchTool {
     fn id(&self) -> &str {
         "research"
@@ -607,54 +841,46 @@ impl Tool for ResearchTool {
             if question.is_empty() {
                 return Err("missing 'question'".to_owned());
             }
+            let started = tokio::time::Instant::now();
             let found = self.search.execute(json!({ "query": question })).await?;
             let sources = one_per_site(result_links(found.as_str()), RESEARCH_PAGES);
             if sources.is_empty() {
                 return Err(format!("no web results for '{question}'"));
             }
-            remember_links(sources.iter().map(|(_, u)| u.clone()).collect());
-            // All pages at once; whatever's read when time is up is used.
-            let mut reads = tokio::task::JoinSet::new();
-            for (i, (title, url)) in sources.iter().cloned().enumerate() {
-                let client = self.client.clone();
-                let question = question.clone();
-                reads.spawn(async move {
-                    let Ok(parsed) = Url::parse(&url) else {
-                        return (i, title, url, Vec::new());
-                    };
-                    let passages = match fetch_text(&client, &parsed).await {
-                        Ok((html, final_url)) => extract_page(&html, Some(&final_url))
-                            .map(|page| best_passages(&page, &question, 3))
-                            .unwrap_or_default(),
-                        Err(_) => Vec::new(),
-                    };
-                    (i, title, url, passages)
-                });
+            let mut with_text = self
+                .read_sources(&sources, &question, started + RESEARCH_TIME)
+                .await;
+            // Too little to go on: search again with just the key words, for
+            // other sites.
+            let refined = refine_query(&question);
+            let time_left = started + RESEARCH_TIME - tokio::time::Instant::now();
+            if with_text.len() < 2
+                && refined != question.to_lowercase()
+                && time_left > Duration::from_secs(4)
+                && let Ok(more) = self.search.execute(json!({ "query": refined })).await
+            {
+                let seen: Vec<String> = sources.iter().map(|(_, u)| site_of(u)).collect();
+                let others: Vec<(String, String)> =
+                    one_per_site(result_links(more.as_str()), RESEARCH_PAGES)
+                        .into_iter()
+                        .filter(|(_, u)| !seen.contains(&site_of(u)))
+                        .take(RESEARCH_PAGES - with_text.len().min(RESEARCH_PAGES - 1))
+                        .collect();
+                with_text.extend(
+                    self.read_sources(&others, &question, started + RESEARCH_TIME)
+                        .await,
+                );
             }
-            let mut read = Vec::new();
-            let deadline = tokio::time::sleep(RESEARCH_TIME);
-            tokio::pin!(deadline);
-            loop {
-                tokio::select! {
-                    next = reads.join_next() => match next {
-                        Some(Ok(done)) => read.push(done),
-                        Some(Err(_)) => {}
-                        None => break,
-                    },
-                    () = &mut deadline => break,
-                }
-            }
-            read.sort_by_key(|(i, ..)| *i);
-            let with_text: Vec<_> = read.into_iter().filter(|(.., p)| !p.is_empty()).collect();
             if with_text.is_empty() {
                 return Ok(found);
             }
+            remember_links(with_text.iter().map(|(_, u, _)| u.clone()).collect());
             let mut out = String::from("sources:");
-            for (n, (_, title, url, _)) in with_text.iter().enumerate() {
+            for (n, (title, url, _)) in with_text.iter().enumerate() {
                 out.push_str(&format!("\n[{}] {title} ({url})", n + 1));
             }
             out.push_str("\n\npassages:");
-            for (n, (.., passages)) in with_text.iter().enumerate() {
+            for (n, (_, _, passages)) in with_text.iter().enumerate() {
                 for p in passages {
                     out.push_str(&format!("\n[{}] {p}", n + 1));
                 }

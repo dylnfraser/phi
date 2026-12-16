@@ -5376,3 +5376,40 @@ async fn local_news_live() {
     let out = tool.execute(serde_json::json!({"place": "local"})).await;
     println!("{:?}", out.map(|o| o.as_str().to_owned()));
 }
+
+#[test]
+fn research_claims_are_checked_against_their_sources() {
+    use fern::tools::reading::{refine_query, unsupported_claims};
+    let sources = "sources:\n[1] A (https://a.example)\n[2] B (https://b.example)\n\npassages:\n[1] Standing desks reduced lower back pain in a 2018 trial of 120 office workers.\n[2] Experts recommend alternating between sitting and standing every 30 minutes.";
+    // Backed up: nothing flagged.
+    assert!(unsupported_claims("A 2018 trial found standing desks reduced back pain [1]. Alternate sitting and standing every 30 minutes [2].", sources).is_empty());
+    // A number that isn't in the cited passage, and a claim from nowhere.
+    let flagged = unsupported_claims(
+        "Standing desks cut back pain by 54% [1]. They also cure insomnia and boost metabolism dramatically [2]. Hope that helps!",
+        sources,
+    );
+    assert_eq!(flagged.len(), 2, "{flagged:?}");
+    assert!(flagged[0].starts_with("Standing desks cut back pain by 54%"));
+    assert!(flagged[1].contains("insomnia"));
+    // No research passages: nothing to check against.
+    assert!(unsupported_claims("It costs $5 [1].", "no web results").is_empty());
+    assert_eq!(
+        refine_query("what do experts say about standing desks for back pain?"),
+        "standing desks back pain"
+    );
+    assert_eq!(refine_query("is it worth it"), "is it worth it");
+}
+
+#[tokio::test]
+#[ignore = "network"]
+async fn research_live() {
+    use fern::tools::Tool;
+    let tool = fern::tools::reading::ResearchTool::new(fern::WebSearchTool::new());
+    let out = tool
+        .execute(serde_json::json!({"question": "are standing desks good for back pain"}))
+        .await;
+    println!(
+        "{:?}",
+        out.map(|o| o.as_str().chars().take(900).collect::<String>())
+    );
+}
