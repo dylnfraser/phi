@@ -198,6 +198,7 @@ pub fn probe_background() {
 pub fn probe_background() {}
 
 /// Whether `bytes` holds a cursor position report (`ESC [ row ; col R`).
+#[cfg(any(unix, test))]
 fn cursor_reply_seen(bytes: &[u8]) -> bool {
     bytes.windows(2).enumerate().any(|(i, w)| {
         w == b"\x1b["
