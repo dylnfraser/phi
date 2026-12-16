@@ -71,6 +71,18 @@ The phrasing audit with another model picking tools (`FERN_ENDPOINT` pointed at 
 | Gemma 4 E2B Q8_0 (default) | 69 of 69 | 256 ms |
 | Qwen3-1.7B Q8_0 | 65 of 69 (both runs) | 339–443 ms |
 
+Then with Gemma 4 E2B still writing replies and another model as the tool picker (`FERN_TOOL_ENDPOINT`, a second llama-server with `--jinja`), all Q8_0, December 15 (74 requests):
+
+| Tool picker | Right tools | Average per request the picker handled |
+|---|---|---|
+| Gemma 4 E2B | 74 of 74 | 1.1 s |
+| LFM2 1.2B Tool | 67 of 74 | 2.2 s |
+| xLAM-2 1B fc-r | 61 of 74 | 2.8 s |
+| Hammer 2.1 1.5B | 61 of 74 | 2.5 s |
+| FunctionGemma 270M (not fine-tuned) | 61 of 74 | 1.4 s |
+
+61 of 74 is what a picker that never calls a tool gets: xLAM-2, Hammer, and FunctionGemma made no calls llama-server could read (FunctionGemma ran on for thousands of tokens), so their formats would need their own parsing. LFM2 called tools but made a wrong change ("book lunch with ana next tuesday at noon" moved an event instead of creating one). Gemma 4 E2B stays.
+
 Qwen3-1.7B created a reminder instead of moving one ("push the trash reminder to friday"), made no call for "wake me up in 20 minutes" or "set a timr for 3 min", and garbled a two-part request. Gemma 4 E2B stays the default.
 
 ## Where semantic ranking still misses
