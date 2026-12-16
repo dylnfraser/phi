@@ -243,7 +243,9 @@
     "external": true,
     "examples": [
       "what does my screen say", "read what's on screen", "what's this window showing", "read me the text on screen",
-      "what does this error mean on my screen", "scan my screen", "what am i looking at"
+      "what does this error mean on my screen", "scan my screen", "what am i looking at",
+      "what does this error mean", "explain this error", "what's this warning about", "help me understand this message",
+      "why is this popup showing up"
     ]
   },
   "shortcuts": {
