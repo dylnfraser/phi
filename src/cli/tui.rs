@@ -2661,8 +2661,9 @@ pub fn short_model_name(model: &str) -> String {
 /// (after its first token, so prompt processing doesn't count):
 ///
 /// ```text
-/// ├─ calendar · delete "piano"
-/// └─ 1.2s · 412 tok · 78 tok/s
+/// ├─ calendar
+/// │  ╰─ delete "piano"
+/// ╰─ 1.2s · 412 tok · 78 tok/s
 /// ```
 ///
 /// Replies without tools get just the last line.
@@ -2706,11 +2707,11 @@ fn describe_turn(m: &TurnMetrics) -> String {
         lines.push(format!("├─ {tool}"));
         let last = details.len().saturating_sub(1);
         for (i, d) in details.iter().enumerate() {
-            let branch = if i == last { "└─" } else { "├─" };
+            let branch = if i == last { "╰─" } else { "├─" };
             lines.push(format!("│  {branch} {d}"));
         }
     }
-    lines.push(format!("└─ {summary}"));
+    lines.push(format!("╰─ {summary}"));
     lines.join("\n")
 }
 
@@ -3180,7 +3181,7 @@ mod tests {
 
         assert_eq!(
             transcript(&app),
-            "❯ 12cm+34m\n\n  that's 3412 cm\n  ├─ calculator\n  └─ 1ms\n\n· unknown or incomplete command: /x"
+            "❯ 12cm+34m\n\n  that's 3412 cm\n  ├─ calculator\n  ╰─ 1ms\n\n· unknown or incomplete command: /x"
         );
     }
 
@@ -3574,7 +3575,7 @@ mod tests {
             tools_invoked: vec!["calculator".into()],
             ..TurnMetrics::default()
         };
-        assert_eq!(describe_turn(&instant), "├─ calculator\n└─ 1ms");
+        assert_eq!(describe_turn(&instant), "├─ calculator\n╰─ 1ms");
         let with_calls = TurnMetrics {
             total_ms: 1200,
             used_llm: true,
@@ -3594,7 +3595,7 @@ mod tests {
         };
         assert_eq!(
             describe_turn(&with_calls),
-            "├─ calendar\n│  └─ delete \"piano\"\n├─ media_control\n│  ├─ play\n│  └─ failed\n└─ 1.2s"
+            "├─ calendar\n│  ╰─ delete \"piano\"\n├─ media_control\n│  ├─ play\n│  ╰─ failed\n╰─ 1.2s"
         );
     }
 
