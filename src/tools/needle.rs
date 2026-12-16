@@ -1788,6 +1788,57 @@ fn grounded(value: &str, query: &str) -> bool {
 /// Deterministic check of a call that changes something: required fields for
 /// its action, parseable dates, valid choices, and text grounded in the query.
 /// `None` for tools it doesn't know (use the confidence check instead).
+/// `call` again with the closest real value, when it failed for a value
+/// that doesn't exist and the error lists the ones that do: "no calendar
+/// named 'wrok' (calendars: Home, Work)" -> calendar "Work". Only a close
+/// respelling, and only one.
+pub fn closest_listed_value(call: &ToolCall, error: &str) -> Option<ToolCall> {
+    // Past "tool 'calendar' error: ", the value that wasn't found, in quotes.
+    let error = error.split_once(" error: ").map_or(error, |(_, e)| e);
+    let start = error.find('\'')? + 1;
+    let given = &error[start..start + error[start..].find('\'')?];
+    // The choices: "(<things>: a, b, c)" at the end.
+    let open = error.rfind('(')?;
+    let (_, list) = error[open + 1..]
+        .trim_end()
+        .trim_end_matches(')')
+        .split_once(": ")?;
+    let choices: Vec<&str> = list
+        .split(", ")
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .collect();
+    let args = call.arguments.as_object()?;
+    let key = args
+        .iter()
+        .find(|(_, v)| {
+            v.as_str()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case(given))
+        })
+        .map(|(k, _)| k.clone())?;
+    let wanted = given.to_lowercase();
+    let allowed = (wanted.chars().count() / 3).clamp(1, 3);
+    let mut scored: Vec<(usize, &str)> = choices
+        .iter()
+        .map(|c| {
+            (
+                super::fast_router::edit_distance(&wanted, &c.to_lowercase()),
+                *c,
+            )
+        })
+        .filter(|(d, _)| *d <= allowed)
+        .collect();
+    scored.sort();
+    let best = match scored.as_slice() {
+        [(_, c)] => *c,
+        [(d1, c), (d2, _), ..] if d1 < d2 => *c,
+        _ => return None,
+    };
+    let mut fixed = call.clone();
+    fixed.arguments[key.as_str()] = serde_json::Value::String(best.to_owned());
+    Some(fixed)
+}
+
 pub fn validate_call(call: &ToolCall, query: &str) -> Option<bool> {
     use crate::tools::productivity::parse_datetime_input;
     let args = &call.arguments;

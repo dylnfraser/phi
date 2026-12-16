@@ -5478,3 +5478,25 @@ async fn this_means_the_selection_or_the_document_on_screen() {
     assert!(!refused[0].output.as_str().contains("not for reading"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_misspelled_name_is_retried_as_the_closest_listed_one() {
+    use fern::tools::needle::closest_listed_value;
+    let call = ToolCall {
+        name: "calendar".into(),
+        arguments: json!({ "action": "create", "title": "gym", "start": "6pm", "calendar": "wrok" }),
+    };
+    let error = "tool 'calendar' error: no calendar named 'wrok' (calendars: Home, Work, School)";
+    let fixed = closest_listed_value(&call, error).unwrap();
+    assert_eq!(fixed.arguments["calendar"], "Work");
+    assert_eq!(fixed.arguments["title"], "gym");
+    // Nothing close, or no list: no guess.
+    let far = ToolCall {
+        name: "calendar".into(),
+        arguments: json!({ "calendar": "fitness" }),
+    };
+    assert!(
+        closest_listed_value(&far, "no calendar named 'fitness' (calendars: Home, Work)").is_none()
+    );
+    assert!(closest_listed_value(&call, "no calendar named 'wrok'").is_none());
+}

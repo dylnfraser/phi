@@ -912,15 +912,20 @@ impl Model {
             ]
             .iter()
             .any(|w| reported.contains(w));
-            let retry = (failed && !unretryable)
-                .then(|| {
-                    let call = ToolCall {
-                        name: exec.tool.clone(),
-                        arguments: exec.arguments.clone(),
-                    };
-                    self.needle.retry_call(req, &call)
-                })
+            let call = ToolCall {
+                name: exec.tool.clone(),
+                arguments: exec.arguments.clone(),
+            };
+            // A value that doesn't exist, with the real ones listed ("no
+            // calendar named 'wrok' (calendars: Home, Work)"): the closest.
+            let respelled = failed
+                .then(|| crate::tools::needle::closest_listed_value(&call, exec.output.as_str()))
                 .flatten();
+            let retry = respelled.or_else(|| {
+                (failed && !unretryable)
+                    .then(|| self.needle.retry_call(req, &call))
+                    .flatten()
+            });
             match retry {
                 Some(call) => {
                     let again = self.needle.execute_calls(vec![call]).await?;
