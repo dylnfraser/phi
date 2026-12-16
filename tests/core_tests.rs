@@ -2538,7 +2538,7 @@ async fn invented_calls_are_rejected_and_false_claims_are_corrected() {
     assert!(seen.lock().unwrap().is_empty());
     // ...and its claim that it worked is corrected.
     assert!(
-        reply.ends_with("(that didn't go through: nothing was actually changed.)"),
+        reply.ends_with("(heads up: i didn't actually change anything.)"),
         "{reply}"
     );
 
@@ -2546,6 +2546,10 @@ async fn invented_calls_are_rejected_and_false_claims_are_corrected() {
     assert!(claims_change("Added piano practice for tomorrow at 6 pm."));
     assert!(claims_change("it is added now. check your calendar."));
     assert!(!claims_change("what time should i add it?"));
+    // Questions without their "?", as small models write them.
+    assert!(!claims_change("what should i set the event for tomorrow"));
+    assert!(!claims_change("should i put it on your work calendar"));
+    assert!(claims_change("moved piano to 7:00"));
     assert!(!claims_change("you have pilates tomorrow at 8:30 am."));
     for q in [
         "undo",
@@ -2745,7 +2749,7 @@ async fn unfinished_requests_stay_open_and_every_false_claim_is_corrected() {
         Needle::without_engine(),
     );
     let reply = model.prompt("piano at 6:00 pm tomorrow").await.unwrap();
-    assert!(reply.ends_with("nothing was actually changed.)"), "{reply}");
+    assert!(reply.ends_with("didn't actually change anything.)"), "{reply}");
 
     use fern::model::engine::claims_change;
     assert!(claims_change("added piano at 6pm tomorrow."));

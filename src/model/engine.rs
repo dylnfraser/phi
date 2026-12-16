@@ -3429,7 +3429,7 @@ fn day_was_said(day: &str, said: &str) -> bool {
 /// relative to an event.
 const REQUESTED_TIME: &str = "\u{0}requested";
 
-const NOT_DONE_NOTE: &str = "\n\n(that didn't go through: nothing was actually changed.)";
+const NOT_DONE_NOTE: &str = "\n\n(heads up: i didn't actually change anything.)";
 
 /// When every tool call this turn failed and `answer` doesn't say so (small
 /// models sometimes answer from memory instead): a note naming what failed.
@@ -3805,6 +3805,19 @@ pub fn claims_change(answer: &str) -> bool {
         .to_lowercase()
         .split_inclusive(['.', '!', '?', '\n'])
         .filter(|s| !s.trim_end().ends_with('?'))
+        // A question without its "?" ("what should i set the event for").
+        .filter(|s| {
+            const ASKING: &[&str] = &[
+                "what", "which", "when", "where", "who", "how", "should", "shall", "could",
+                "can", "would", "will", "do", "does", "did", "want", "is", "are", "any",
+            ];
+            let first = s
+                .trim_start_matches(|c: char| !c.is_alphanumeric())
+                .split(|c: char| !c.is_alphanumeric())
+                .next()
+                .unwrap_or("");
+            !ASKING.contains(&first)
+        })
         .any(|sentence| {
             let s = sentence
                 .trim()
