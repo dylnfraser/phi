@@ -258,7 +258,12 @@ async fn report() {
     let model_dir = std::env::var("FERN_SEMANTIC_MODEL")
         .unwrap_or_else(|_| "weights/potion-base-8M".to_owned());
     let started = Instant::now();
-    let index = ToolIndex::build(load_embedder(&model_dir).unwrap(), tools.iter());
+    // FERN_EXTRA_EXAMPLES=<file>: more examples (learned or generated), in
+    // `learned_examples.json` form, to see what they change.
+    let extra = std::env::var("FERN_EXTRA_EXAMPLES")
+        .map(|p| fern::tools::learned::Learned::load(std::path::Path::new(&p)))
+        .unwrap_or_default();
+    let index = ToolIndex::build_with(load_embedder(&model_dir).unwrap(), tools.iter(), &extra);
     println!(
         "index (embedding + training): {} examples from {} tools in {} ms\n",
         index.len(),

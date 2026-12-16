@@ -45,6 +45,19 @@ The training split is no longer a fair measure: some tool examples were written 
 - Phrasing audit: 74 of 74 (69 before tonight's news, research, and page rows).
 - Conversation eval (113 turns in 17 sessions, including memory, outside-text injection, dependent reminders, and list references): 113 of 113 in the last two full runs. The LLM varies from run to run; the gym-renaming turns ("actually make the gym one 8") still fail now and then.
 
+### Generated examples
+
+531 more examples, written by Gemma 4 E2B (8–15 new phrasings per tool and action, from the manifest's own; copies of held-out requests removed), loaded with `FERN_EXTRA_EXAMPLES=<file>`. Held out, December 15:
+
+| | Hand-written only | Plus generated |
+|---|---|---|
+| Right tool first | 83.1% | 84.6% |
+| Right tool in the top 3 | 100% | 98.5% |
+| Right action (when the tool is) | 81.4% | 70.5% |
+| Small talk taken as a tool request | 3 of 12 | 4 of 12 |
+
+The small model's phrasings blur which action is which: it wrote "Turn the volume up" for `set`, "Lower the volume please" for `mute`, and "Remind me to pay the electric bill" for completing a reminder. So they aren't used. Corrections from use (`learn_from_log`, "no, I meant ...") remain the way examples grow.
+
 ### Retiring the hand-written routes (`route_parity`)
 
 A route can go once the generic fast path (`confident_call`, any tool) makes the same right call on every request the route gets right. It doesn't yet: of 132 such requests, the generic path makes the same call on 44, a wrong one on 3 ("add eggs to my reminders" as a list, "its too quiet" as volume down), and none on the rest. Only `system_state` is at parity, on 2 requests. The misses are mostly the action: "open spotify" ranks quit first (the margin check stops it), "set volume to 30" is just under the action margin, and "what's on my screen" ties with system state. So every route stays for now; this report is the check to rerun after improving actions.
