@@ -2303,6 +2303,9 @@ impl Model {
         if let Some(answer) = self.apply_fact_request(req).await? {
             return Ok(answer);
         }
+        if let Some(answer) = self.answer_from_memory(req) {
+            return Ok(answer);
+        }
         self.begin_turn();
         let mut answer = self.prompt_turn(req).await?;
         self.learn_from_turn(req);
@@ -2327,6 +2330,10 @@ impl Model {
             return Ok(answer);
         }
         if let Some(answer) = self.apply_fact_request(req).await? {
+            on_token(&answer);
+            return Ok(answer);
+        }
+        if let Some(answer) = self.answer_from_memory(req) {
             on_token(&answer);
             return Ok(answer);
         }
@@ -2441,6 +2448,22 @@ impl Model {
             ms,
             vec![ToolUse::named("memory")],
         )))
+    }
+
+    /// A plain question about one saved memory ("what's my name"),
+    /// answered from it without the LLM.
+    fn answer_from_memory(&mut self, req: &str) -> Option<String> {
+        let store = self.memory_store.as_ref()?;
+        let saved = store.snapshot();
+        let keys: Vec<String> = saved.keys().cloned().collect();
+        let (key, said) = crate::context::facts::asked_memory(req, &keys)?;
+        let value = saved.get(&key)?.clone();
+        store.touch(std::slice::from_ref(&key));
+        let turn_start = Instant::now();
+        self.begin_turn();
+        self.set_router("memory-direct");
+        let answer = format!("your {said} is {value}");
+        Some(self.finish_direct(req, answer, turn_start, 0, vec![ToolUse::named("memory")]))
     }
 
     /// A yes or no to "want me to remember ...?": saves the fact or notes not

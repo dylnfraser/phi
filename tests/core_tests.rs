@@ -5300,3 +5300,43 @@ fn follow_ups_merge_new_details_into_the_last_call() {
         Some(json!({ "action": "set", "level": 50 }))
     );
 }
+
+#[test]
+fn plain_questions_about_a_memory_find_it() {
+    use fern::context::facts::asked_memory;
+    let keys: Vec<String> = [
+        "name",
+        "home city",
+        "dog",
+        "locker number",
+        "mom's birthday",
+        "wifi_password",
+    ]
+    .map(String::from)
+    .to_vec();
+    let asked = |q: &str| asked_memory(q, &keys);
+    assert_eq!(
+        asked("what's my name?"),
+        Some(("name".into(), "name".into()))
+    );
+    assert_eq!(
+        asked("whats my locker"),
+        Some(("locker number".into(), "locker number".into()))
+    );
+    assert_eq!(
+        asked("when's my mom's birthday again"),
+        Some(("mom's birthday".into(), "mom's birthday".into()))
+    );
+    assert_eq!(
+        asked("what's my dog's name"),
+        Some(("dog".into(), "dog".into()))
+    );
+    assert_eq!(
+        asked("what's my wifi password"),
+        Some(("wifi_password".into(), "wifi password".into()))
+    );
+    // Not about a saved memory, or not a plain question about one.
+    assert_eq!(asked("what's my schedule today"), None);
+    assert_eq!(asked("what's the weather in my home city"), None);
+    assert_eq!(asked("my name"), None);
+}

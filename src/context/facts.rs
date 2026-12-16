@@ -322,6 +322,65 @@ pub fn corrected_value(text: &str, said: &str) -> Option<String> {
     (distance <= allowed).then_some(t)
 }
 
+/// The memory a plain question asks for ("what's my name", "who is my
+/// dentist", "when's my mom's birthday again"), with what it's called in the
+/// answer: `(key, how it's said)`. Only the memory whose name matches the
+/// question (every word of it, or one key holding them all); `keys` are the
+/// saved memories' names.
+pub fn asked_memory(text: &str, keys: &[String]) -> Option<(String, String)> {
+    let t = clean(text);
+    let t = t.trim_end_matches('?').trim();
+    let subject = [
+        "what's my ",
+        "whats my ",
+        "what is my ",
+        "what was my ",
+        "who's my ",
+        "who is my ",
+        "when's my ",
+        "when is my ",
+        "remind me what my ",
+        "do you know my ",
+        "do you remember my ",
+        "tell me my ",
+    ]
+    .iter()
+    .find_map(|lead| t.strip_prefix(lead))?;
+    let subject = subject
+        .trim_end_matches(" again")
+        .trim_end_matches(" is")
+        .trim_end_matches(" called")
+        .trim();
+    let subject = subject.strip_suffix("'s name").unwrap_or(subject).trim();
+    if subject.is_empty() || subject.split_whitespace().count() > 4 {
+        return None;
+    }
+    let words = |s: &str| -> Vec<String> {
+        s.to_lowercase()
+            .replace(['_', '-'], " ")
+            .replace("'s", "")
+            .split_whitespace()
+            .filter(|w| *w != "my")
+            .map(str::to_owned)
+            .collect()
+    };
+    let wanted = words(subject);
+    if let Some(key) = keys.iter().find(|k| words(k) == wanted) {
+        return Some((key.clone(), subject.to_owned()));
+    }
+    let holding: Vec<&String> = keys
+        .iter()
+        .filter(|k| {
+            let have = words(k);
+            wanted.iter().all(|w| have.contains(w))
+        })
+        .collect();
+    match holding.as_slice() {
+        [key] => Some(((*key).clone(), words(key).join(" "))),
+        _ => None,
+    }
+}
+
 /// The fact `text` states, if it plainly states one worth keeping.
 pub fn stated_fact(text: &str) -> Option<Fact> {
     if text.trim_end().ends_with('?') {
