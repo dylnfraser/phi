@@ -1455,6 +1455,16 @@ async fn real_sessions_end_in_the_right_state() {
             ],
         ),
         (
+            "follow-ups add a detail",
+            vec![
+                ("what's the weather", any()),
+                ("and tomorrow?", weather_on(tomorrow)),
+                ("what about in chicago", weather_at("chicago", tomorrow)),
+                ("set the volume to 30", volume_is(30, false)),
+                ("make it 50 instead", volume_is(50, false)),
+            ],
+        ),
+        (
             "fixing a saved name",
             vec![
                 ("my name is alxe", any()),

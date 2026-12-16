@@ -5261,3 +5261,42 @@ async fn weather_forecasts_live() {
         );
     }
 }
+
+#[test]
+fn follow_ups_merge_new_details_into_the_last_call() {
+    let mut needle = Needle::without_engine();
+    needle.register_tool(fern::tools::web::WeatherTool::new());
+    needle.register_tool(fern::VolumeTool::new());
+    let weather = ToolCall {
+        name: "weather".into(),
+        arguments: json!({ "location": "" }),
+    };
+    let merged =
+        |req: &str, prev: &ToolCall| needle.merge_follow_up(req, prev).map(|c| c.arguments);
+    assert_eq!(
+        merged("and tomorrow?", &weather),
+        Some(json!({ "location": "", "day": "tomorrow" }))
+    );
+    let tomorrow = ToolCall {
+        name: "weather".into(),
+        arguments: json!({ "location": "", "day": "tomorrow" }),
+    };
+    assert_eq!(
+        merged("what about in boston", &tomorrow),
+        Some(json!({ "location": "boston", "day": "tomorrow" }))
+    );
+    // Nothing new, or a whole new request: not a follow-up.
+    assert_eq!(merged("thanks", &weather), None);
+    assert_eq!(
+        merged("can you tell me who won the world series in 1998", &weather),
+        None
+    );
+    let volume = ToolCall {
+        name: "volume".into(),
+        arguments: json!({ "action": "set", "level": 30 }),
+    };
+    assert_eq!(
+        merged("make it 50 instead", &volume),
+        Some(json!({ "action": "set", "level": 50 }))
+    );
+}

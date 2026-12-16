@@ -471,6 +471,9 @@ pub struct Model {
     last_item_desc: String,
     /// The previous turn's read-only lookups, for "how about now" follow-ups.
     last_reads: Vec<ToolCall>,
+    /// Every call that went through last turn, for follow-ups that add a
+    /// detail to one ("and on spotify").
+    last_calls: Vec<ToolCall>,
     /// An edit waiting for the user to say which item ("several match"):
     /// the tool and what was understood so far, merged with their answer.
     pending_edit: std::sync::Mutex<Option<(String, serde_json::Value)>>,
@@ -545,6 +548,7 @@ impl Model {
             last_item: None,
             last_item_desc: String::new(),
             last_reads: Vec::new(),
+            last_calls: Vec::new(),
             pending_edit: std::sync::Mutex::new(None),
             recent_items: Vec::new(),
             item_age: u8::MAX,
@@ -2179,6 +2183,7 @@ impl Model {
                 arguments: e.arguments.clone(),
             })
             .collect();
+        self.last_calls = self.turn_calls.clone();
         self.last_reads = executions
             .iter()
             .filter(|e| !e.changed && !e.arguments.is_null())
@@ -2870,6 +2875,20 @@ impl Model {
             .rev()
             .filter(|tool| tool.as_str() != "instant")
             .find_map(|tool| follow_up_route(req, tool))
+            .map(|mut call| {
+                // "what about in chicago" after tomorrow's weather: still
+                // tomorrow.
+                if call.name == "weather"
+                    && let Some(prev) = self.last_calls.iter().rev().find(|c| c.name == "weather")
+                    && let (Some(new), Some(old)) =
+                        (call.arguments.as_object_mut(), prev.arguments.as_object())
+                {
+                    for (k, v) in old {
+                        new.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
+                call
+            })
             .or_else(|| {
                 // "how about now?" after the weather: the same lookup again.
                 crate::tools::fast_router::asks_for_now(req)
@@ -2880,6 +2899,17 @@ impl Model {
                             .cloned()
                     })
                     .flatten()
+            })
+            .or_else(|| {
+                // Any other tool: the last call with the new details merged
+                // in ("and tomorrow?", "what about in chicago", "and on
+                // spotify"). Calendar and reminder changes have their own
+                // edits ("make it 4pm").
+                self.last_calls
+                    .iter()
+                    .rev()
+                    .filter(|c| c.name != "calendar" && c.name != "reminders")
+                    .find_map(|c| self.needle.merge_follow_up(req, c))
             })
     }
 

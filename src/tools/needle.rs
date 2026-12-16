@@ -993,6 +993,105 @@ impl Needle {
     /// [`slots::fill`](super::slots::fill)), and the call passes the argument
     /// checks. Only for tools whose manifest allows it (`direct`), and never
     /// for actions that delete or run arbitrary things.
+    /// A short follow-up to `previous` ("and tomorrow?", "what about in
+    /// chicago", "and on spotify", "make it 30 instead") as that call with
+    /// the new details merged in: the follow-up's values for the call's own
+    /// parameters, filled by kind, replace the old ones; everything else is
+    /// kept. `None` when it isn't one: too long, clearly for another tool,
+    /// nothing new in it, or a call that deletes things.
+    pub fn merge_follow_up(&self, request: &str, previous: &ToolCall) -> Option<ToolCall> {
+        use super::manifest::{self, Effect, ParamKind};
+        let norm = request
+            .trim()
+            .trim_end_matches(['?', '!', '.'])
+            .to_lowercase();
+        let words = norm.split_whitespace().count();
+        if words == 0 || words > 8 || super::fast_router::is_compound(request) {
+            return None;
+        }
+        // Said as an add-on, not a new request.
+        const LEADS: &[&str] = &[
+            "and ",
+            "what about",
+            "how about",
+            "also ",
+            "instead",
+            "actually ",
+            "now ",
+            "try ",
+            "make it ",
+            "on ",
+            "in ",
+            "for ",
+            "at ",
+            "with ",
+            "same ",
+            "but ",
+            "ok ",
+            "okay ",
+        ];
+        let add_on = LEADS
+            .iter()
+            .any(|l| norm.starts_with(l) || norm == l.trim())
+            || norm.ends_with(" instead")
+            || words <= 3;
+        if !add_on {
+            return None;
+        }
+        let tool = self.tools.get(&previous.name)?;
+        let m = manifest::for_tool(tool.as_ref());
+        let action = previous
+            .arguments
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        if m.effect_of_action(action.as_deref()) == Effect::Destructive {
+            return None;
+        }
+        // Clearly asking for something else ("and turn on dark mode").
+        if let Some(index) = self.tool_index() {
+            let ranked = index.rank(&norm, Some(&previous.name));
+            let own = ranked
+                .iter()
+                .find(|m| m.tool == previous.name)
+                .map_or(0.0, |m| m.score);
+            if let Some(top) = ranked.first()
+                && top.tool != previous.name
+                && top.score >= 0.5
+                && top.score - own >= 0.15
+            {
+                return None;
+            }
+        }
+        let filled = super::slots::fill(tool.as_ref(), action.as_deref(), &norm);
+        let mut merged = previous.arguments.as_object()?.clone();
+        let mut changed = false;
+        for (name, value) in filled.args {
+            // Only details with a shape (a day, a place, a number, an app):
+            // free text from a fragment would replace a whole title or query.
+            let structured = matches!(
+                m.kind(&name),
+                Some(
+                    ParamKind::Date
+                        | ParamKind::Datetime
+                        | ParamKind::Duration
+                        | ParamKind::Number
+                        | ParamKind::Place
+                        | ParamKind::App
+                        | ParamKind::CalendarName
+                )
+            );
+            if structured && merged.get(&name) != Some(&value) {
+                merged.insert(name, value);
+                changed = true;
+            }
+        }
+        changed.then(|| ToolCall {
+            name: previous.name.clone(),
+            arguments: serde_json::Value::Object(merged),
+        })
+    }
+
     /// A look-up (never a change) for a request that clearly asks for one
     /// tool, with its arguments filled from the request: for when the tool
     /// model called nothing ("what should i wear tomorrow" -> the weather).
