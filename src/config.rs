@@ -42,6 +42,12 @@ pub struct FernConfig {
     pub needle_confidence_threshold: Option<f32>,
     pub tts_enabled: bool,
     pub tts_voice: Option<String>,
+    /// `system` (the OS voice) or `caramel` (Caramel-2, if installed).
+    pub tts_engine: String,
+    /// Where Caramel-2 is installed.
+    pub caramel_dir: PathBuf,
+    /// `caramel-2-female` or `caramel-2-male`.
+    pub caramel_voice: String,
     pub whisper_model_path: PathBuf,
     pub whisper_server_url: Option<String>,
     pub hotkey: Option<String>,
@@ -135,6 +141,9 @@ impl Default for FernConfig {
             needle_confidence_threshold: Some(0.55),
             tts_enabled: false,
             tts_voice: None,
+            tts_engine: "system".to_owned(),
+            caramel_dir: crate::voice::caramel::default_dir(),
+            caramel_voice: "caramel-2-female".to_owned(),
             whisper_model_path: PathBuf::from("weights/ggml-base.en.bin"),
             whisper_server_url: None,
             hotkey: None,
@@ -371,6 +380,17 @@ impl FernConfig {
                 }
             }
             "tts_voice" => self.tts_voice = (!val.is_empty()).then_some(val),
+            "tts_engine" => {
+                if matches!(val.as_str(), "system" | "caramel") {
+                    self.tts_engine = val;
+                }
+            }
+            "caramel_dir" if !val.is_empty() => self.caramel_dir = expand_home(&val),
+            "caramel_voice" => {
+                if crate::voice::caramel::VOICES.contains(&val.as_str()) {
+                    self.caramel_voice = val;
+                }
+            }
             "whisper_model_path" => self.whisper_model_path = PathBuf::from(val),
             "whisper_server_url" => {
                 self.whisper_server_url = (!val.is_empty()).then_some(val);
@@ -819,5 +839,16 @@ fn toml_value(raw: &str) -> String {
         raw.to_owned()
     } else {
         format!("\"{}\"", raw.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+}
+
+/// `~/x` as a path in the home folder.
+fn expand_home(path: &str) -> PathBuf {
+    match path.strip_prefix("~/") {
+        Some(rest) => std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join(rest),
+        None => PathBuf::from(path),
     }
 }

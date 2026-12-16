@@ -224,6 +224,10 @@ async fn worker(
     ev: UnboundedSender<Ev>,
 ) {
     let _ = ev.send(Ev::Status(snapshot(&s)));
+    // Speech on from the start: the Caramel-2 voice (if chosen) loads now.
+    if s.speak {
+        s.tts.prepare();
+    }
     while let Some(cmd) = cmds.recv().await {
         match cmd {
             Cmd::Prompt(text) => {
@@ -241,11 +245,19 @@ async fn worker(
             }
             Cmd::Slash(SlashCommand::Speak) => {
                 s.speak = !s.speak;
-                if !s.speak {
+                if s.speak {
+                    s.tts.prepare();
+                } else {
                     s.tts.stop();
                 }
                 let state = if s.speak { "on" } else { "off" };
-                let _ = ev.send(Ev::Notice(vec![format!("speech output: {state}")]));
+                let mut notice = vec![format!("speech output: {state}")];
+                if s.speak
+                    && let Some(why) = s.tts.caramel_problem()
+                {
+                    notice.push(format!("using the system voice: {why}"));
+                }
+                let _ = ev.send(Ev::Notice(notice));
             }
             Cmd::Slash(SlashCommand::Listen) => match &s.stt {
                 None => {

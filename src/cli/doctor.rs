@@ -142,6 +142,28 @@ pub fn doctor_report(config: &FernConfig, llm_reachable: Option<bool>) -> String
         let _ = writeln!(out, "  {}{capability}: {detail}", mark(!found.is_empty()));
     }
 
+    if config.tts_engine == "caramel" {
+        let dir = &config.caramel_dir;
+        match crate::voice::caramel::missing(dir) {
+            None => {
+                let _ = writeln!(
+                    out,
+                    "  {}voice: Caramel-2 ({}, {})",
+                    mark(true),
+                    config.caramel_voice,
+                    dir.display()
+                );
+            }
+            Some(why) => {
+                let _ = writeln!(
+                    out,
+                    "  {}voice: Caramel-2 can't run ({why}); the system voice is used (see docs/caramel.md)",
+                    mark(false)
+                );
+            }
+        }
+    }
+
     let _ = writeln!(out, "\nllm server: {}", config.endpoint);
     let _ = match llm_reachable {
         Some(true) => writeln!(out, "  ok reachable"),

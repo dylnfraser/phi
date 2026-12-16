@@ -586,6 +586,9 @@ pub async fn run_repl(
     stt: Option<&dyn SttProvider>,
     mut speak_enabled: bool,
 ) -> Result<(), FernError> {
+    if speak_enabled {
+        tts.prepare();
+    }
     println!(
         "{}{}",
         theme::paint_bold("✦ fern", accent()),
