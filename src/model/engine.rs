@@ -271,13 +271,15 @@ const SCHEDULE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 const UNDO_DEPTH: usize = 20;
 /// Tools offered to the LLM per tool-calling request.
 const LLM_TOOL_COUNT: usize = 4;
-/// Conversation messages sent with a tool-picking request (2 exchanges): a
+/// Conversation messages sent with a tool-picking request (3 exchanges): a
 /// rolling window, with what's still in play pinned after the request
 /// instead ([`Model::pinned_state`]).
-const TOOL_HISTORY: usize = 4;
+const TOOL_HISTORY: usize = 6;
 /// Longest a message in that window may be (characters): a long reply (a
 /// week's events) is cut, not carried whole into every tool request.
 const TOOL_MESSAGE_CHARS: usize = 280;
+/// How many turns an item changed earlier stays pinned for the tool steps.
+const RECENT_ITEM_TURNS: u8 = 6;
 /// Tools offered to Needle for a self-contained request to do something.
 const NEEDLE_ACTION_TOOLS: usize = 3;
 
@@ -3133,11 +3135,17 @@ impl Model {
                 format!("{} {}", c.name, args.join(" ")).trim().to_owned()
             })
             .collect();
-        if calls.is_empty() {
-            String::new()
-        } else {
-            format!("\n[last: {}]", calls.join("; "))
+        let mut out = String::new();
+        if !calls.is_empty() {
+            let _ = write!(out, "\n[last: {}]", calls.join("; "));
         }
+        // An item changed a few turns back ("oh wait make lunch 12:30" after
+        // some small talk) has left the window, but is still what a change
+        // most likely means.
+        if self.item_age <= RECENT_ITEM_TURNS && !self.last_item_desc.is_empty() {
+            let _ = write!(out, "\n[recently changed: {}]", self.last_item_desc);
+        }
+        out
     }
 
     fn build_system_prompt(&self) -> String {
