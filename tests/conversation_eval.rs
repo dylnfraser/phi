@@ -1143,6 +1143,11 @@ async fn real_sessions_end_in_the_right_state() {
                 ),
                 ("remove the piano event", no_events()),
                 ("add it back", event_is("piano", "work", (19, 0), (22, 0))),
+                // The restored event is "it" again.
+                (
+                    "move it to 8:00",
+                    event_is("piano", "work", (20, 0), (23, 0)),
+                ),
             ],
         ),
         (

@@ -2749,7 +2749,10 @@ async fn unfinished_requests_stay_open_and_every_false_claim_is_corrected() {
         Needle::without_engine(),
     );
     let reply = model.prompt("piano at 6:00 pm tomorrow").await.unwrap();
-    assert!(reply.ends_with("didn't actually change anything.)"), "{reply}");
+    assert!(
+        reply.ends_with("didn't actually change anything.)"),
+        "{reply}"
+    );
 
     use fern::model::engine::claims_change;
     assert!(claims_change("added piano at 6pm tomorrow."));

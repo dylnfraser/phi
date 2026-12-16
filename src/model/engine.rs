@@ -1895,6 +1895,9 @@ impl Model {
             )));
         }
         let executions = self.needle.execute_calls(vec![undo.call.clone()]).await?;
+        // What the undo changed is now the item in play: "add it back", then
+        // "move it to 7".
+        self.note_changes(req, &executions);
         // Undone right away: what was learned from that request was wrong.
         if executions.first().is_some_and(|e| e.changed)
             && let Some(example) = self.last_learned.take()
@@ -3808,8 +3811,8 @@ pub fn claims_change(answer: &str) -> bool {
         // A question without its "?" ("what should i set the event for").
         .filter(|s| {
             const ASKING: &[&str] = &[
-                "what", "which", "when", "where", "who", "how", "should", "shall", "could",
-                "can", "would", "will", "do", "does", "did", "want", "is", "are", "any",
+                "what", "which", "when", "where", "who", "how", "should", "shall", "could", "can",
+                "would", "will", "do", "does", "did", "want", "is", "are", "any",
             ];
             let first = s
                 .trim_start_matches(|c: char| !c.is_alphanumeric())
