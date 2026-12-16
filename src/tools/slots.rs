@@ -569,12 +569,48 @@ fn place(words: &mut Words) -> Option<Value> {
         while end > at + 1 && {
             let w = words.norm[end - 1].as_str();
             TRAILING_FILLER.contains(&w)
-                || matches!(w, "now" | "right" | "currently" | "outside" | "there")
+                || matches!(
+                    w,
+                    "now"
+                        | "right"
+                        | "currently"
+                        | "outside"
+                        | "there"
+                        | "weekend"
+                        | "week"
+                        | "this"
+                        | "next"
+                        | "later"
+                )
                 || normalize_when(w).is_some()
         } {
             end -= 1;
         }
-        if end > at + 1 {
+        // "for" is more often a purpose than a place ("for my run", "for
+        // track practice tomorrow what should i wear"): only "weather for
+        // seattle", at the end, with no "my" or "the".
+        let only_times_after = words.norm[run.end..].iter().all(|w| {
+            TRAILING_FILLER.contains(&w.as_str())
+                || matches!(w.as_str(), "now" | "right" | "at" | "on" | "this" | "next")
+                || normalize_when(w).is_some()
+                || crate::tools::fast_router::parse_clock(w).is_some()
+        });
+        let purpose = words.norm[at] == "for"
+            && (!only_times_after
+                || matches!(
+                    words.norm[at + 1].as_str(),
+                    "my" | "the"
+                        | "a"
+                        | "an"
+                        | "our"
+                        | "your"
+                        | "his"
+                        | "her"
+                        | "their"
+                        | "this"
+                        | "that"
+                ));
+        if end > at + 1 && !purpose {
             let value = words.join(at + 1..end);
             words.use_range(at..run.end);
             return Some(Value::String(value));
