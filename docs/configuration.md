@@ -116,6 +116,9 @@ Tool ids: `calculator`, `memory`, `timer`, `weather`, `wikipedia`, `web_search`,
 | `hotkey` | `FERN_HOTKEY` | macOS: `option+space`; Linux/Windows: `ctrl+alt+space` | Daemon shortcut. macOS supports `option+space` and `cmd+shift+f`. Linux (X11) and Windows accept any combo like `super+shift+f` or `ctrl+alt+k`. `enter` always uses the Enter-key fallback. Where global hotkeys aren't possible (Wayland), bind `fern --listen` to a desktop shortcut instead. |
 | `tts_enabled` | `FERN_TTS` | `false` | Speak replies in single-shot mode (toggle with `/speak` in the REPL). |
 | `tts_voice` | `FERN_VOICE` | system default | `say -v` voice (macOS), `espeak-ng -v` voice (Linux), or SAPI voice name (Windows). |
+| `tts_engine` | | `system` | `system` (the OS voice) or `caramel` (the Caramel-2 voice, if installed; see [caramel.md](caramel.md)). |
+| `caramel_voice` | | `caramel-2-female` | `caramel-2-female` or `caramel-2-male`. |
+| `caramel_dir` | | `~/.local/share/fern/caramel-2` | Where Caramel-2 is installed. |
 | `whisper_model_path` | `FERN_WHISPER_MODEL` | `weights/ggml-base.en.bin` | Model for `whisper-cli`. |
 | `whisper_server_url` | `FERN_WHISPER_URL` | none | Use a running `whisper-server` instead of `whisper-cli`. |
 
