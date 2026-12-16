@@ -4958,6 +4958,7 @@ async fn this_means_the_page_on_screen() {
                     app: "Safari".into(),
                     title: "Lease terms explained".into(),
                     url: Some("https://example.com/lease".into()),
+                    ..ScreenItem::default()
                 })
             })
         }
@@ -5412,4 +5413,68 @@ async fn research_live() {
         "{:?}",
         out.map(|o| o.as_str().chars().take(900).collect::<String>())
     );
+}
+
+#[tokio::test]
+async fn this_means_the_selection_or_the_document_on_screen() {
+    use fern::context::screen::{ScreenItem, ScreenSource};
+    let dir = std::env::temp_dir().join(format!("fern-doc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let doc = dir.join("notes.md");
+    std::fs::write(
+        &doc,
+        "# Trip\n\nPack the blue tent and two sleeping bags.\n\nLeave by 7am on Saturday.",
+    )
+    .unwrap();
+    let other = dir.join("secret.txt");
+    std::fs::write(&other, "not for reading").unwrap();
+    struct Editor(std::path::PathBuf);
+    impl ScreenSource for Editor {
+        fn current(&self) -> BoxFuture<'_, Option<ScreenItem>> {
+            let path = self.0.clone();
+            Box::pin(async move {
+                Some(ScreenItem {
+                    app: "TextEdit".into(),
+                    title: "notes.md".into(),
+                    selection: Some("sleeping bags".into()),
+                    document: Some(path),
+                    ..ScreenItem::default()
+                })
+            })
+        }
+    }
+    let mut needle = Needle::without_engine().with_screen(Arc::new(Editor(doc.clone())));
+    needle.register_tool(fern::tools::ReadPageTool::new());
+    needle.register_tool(fern::WebSearchTool::new());
+    // "search this": the selected words.
+    let search = needle
+        .with_screen_references(ToolCall {
+            name: "web_search".into(),
+            arguments: json!({ "query": "this" }),
+        })
+        .await;
+    assert_eq!(search.arguments["query"], "sleeping bags");
+    // "summarize this": the document, read from disk.
+    let read = needle
+        .execute_calls(vec![ToolCall {
+            name: "read_page".into(),
+            arguments: json!({ "url": "this" }),
+        }])
+        .await
+        .unwrap();
+    assert!(
+        read[0].output.as_str().contains("blue tent"),
+        "{}",
+        read[0].output.as_str()
+    );
+    // Any other local file is refused.
+    let refused = needle
+        .execute_calls(vec![ToolCall {
+            name: "read_page".into(),
+            arguments: json!({ "url": format!("file://{}", other.display()) }),
+        }])
+        .await
+        .unwrap();
+    assert!(!refused[0].output.as_str().contains("not for reading"));
+    let _ = std::fs::remove_dir_all(&dir);
 }

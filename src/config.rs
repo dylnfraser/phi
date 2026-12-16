@@ -101,6 +101,8 @@ pub struct FernConfig {
     pub news_feeds: Vec<String>,
     /// Let "this" mean the page open in the browser (read only when asked about).
     pub screen_context: bool,
+    /// Apps "this" never reads from (e.g. `["1Password", "Messages"]`).
+    pub screen_context_exclude: Vec<String>,
     /// Learn tool examples from requests the tool model worked out.
     pub learn_from_log: bool,
     /// Facts said in passing: offer to remember them, save them, or neither.
@@ -167,6 +169,7 @@ impl Default for FernConfig {
             toolsets: crate::toolsets::Toolset::available_names(),
             disabled_tools: Vec::new(),
             news_feeds: Vec::new(),
+            screen_context_exclude: Vec::new(),
             screen_context: true,
             learn_from_log: false,
             memory_autosave: crate::context::facts::Autosave::Ask,
@@ -456,6 +459,7 @@ impl FernConfig {
             "toolsets" => self.toolsets = parse_list(raw_val.trim()),
             "disabled_tools" => self.disabled_tools = parse_list(raw_val.trim()),
             "news_feeds" => self.news_feeds = parse_list(raw_val.trim()),
+            "screen_context_exclude" => self.screen_context_exclude = parse_list(raw_val.trim()),
             "learn_from_log" => {
                 if let Ok(v) = val.parse() {
                     self.learn_from_log = v;

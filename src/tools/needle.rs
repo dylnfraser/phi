@@ -346,9 +346,20 @@ impl Needle {
         };
         for key in refs {
             let value = if key == "url" {
-                item.url.clone()
+                // The page, or else the document open in front.
+                item.url.clone().or_else(|| {
+                    item.document.as_ref().map(|path| {
+                        crate::context::screen::allow_file(path);
+                        format!("file://{}", path.display())
+                    })
+                })
             } else {
-                Some(item.title.clone()).filter(|t| !t.is_empty())
+                // Selected text is what "this" means most; else the page's
+                // or document's title.
+                item.selection
+                    .clone()
+                    .or_else(|| Some(item.title.clone()))
+                    .filter(|t| !t.is_empty())
             };
             if let Some(value) = value {
                 args.insert(key, serde_json::Value::String(value));

@@ -399,6 +399,64 @@ impl ReadPageTool {
     }
 }
 
+/// A file the user has open on screen, as a page: only one "this" pointed
+/// at, only text (plain, Markdown, code, HTML), and no bigger than a page
+/// may be.
+pub fn read_local_file(path: &std::path::Path) -> Result<Page, String> {
+    if !crate::context::screen::file_allowed(path) {
+        return Err("only the document open on screen can be read, not other files".to_owned());
+    }
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        ext.as_str(),
+        "pdf" | "docx" | "pages" | "key" | "numbers" | "png" | "jpg" | "jpeg" | "heic"
+    ) {
+        return Err(format!(
+            "can't read .{ext} files yet (try \"what's on my screen\" to read it from the screen)"
+        ));
+    }
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("couldn't open {}: {e}", path.display()))?;
+    if meta.len() as usize > MAX_PAGE_BYTES {
+        return Err(format!("{} is too big to read", path.display()));
+    }
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("couldn't read {}: {e}", path.display()))?;
+    if bytes.contains(&0) {
+        return Err(format!("{} isn't a text file", path.display()));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if matches!(ext.as_str(), "html" | "htm") {
+        let mut page = extract_page(&text, None)?;
+        if page.title.is_empty() {
+            page.title = name;
+        }
+        return Ok(page);
+    }
+    let paragraphs: Vec<String> = text
+        .split("\n\n")
+        .map(|p| p.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if paragraphs.is_empty() {
+        return Err(format!("{name} is empty"));
+    }
+    Ok(Page {
+        title: name,
+        site: None,
+        byline: None,
+        published: None,
+        paragraphs,
+    })
+}
+
 impl Tool for ReadPageTool {
     fn id(&self) -> &str {
         "read_page"
@@ -415,6 +473,15 @@ impl Tool for ReadPageTool {
                 return Err("missing 'url'".to_owned());
             }
             let address = recent_link(&given).unwrap_or(given);
+            // The document on screen ("summarize this" in TextEdit).
+            if let Some(path) = address.strip_prefix("file://") {
+                let page = read_local_file(std::path::Path::new(path))?;
+                return Ok(ToolOutput::Context(page_text(
+                    &page,
+                    path,
+                    args["question"].as_str(),
+                )));
+            }
             let address = if address.contains("://") {
                 address
             } else {

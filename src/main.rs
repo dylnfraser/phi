@@ -74,7 +74,9 @@ async fn run() -> Result<(), FernError> {
     };
     let mut needle = Needle::load_with_config(&config.weights_path, config.to_needle_config())?;
     if config.screen_context {
-        needle = needle.with_screen(Arc::new(fern::context::screen::BrowserTabs));
+        needle = needle.with_screen(Arc::new(fern::context::screen::FrontApp::new(
+            config.screen_context_exclude.clone(),
+        )));
     }
     let learned_path = config.memory_path.with_file_name("learned_examples.json");
     if config.learn_from_log {
