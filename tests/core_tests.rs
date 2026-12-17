@@ -1053,10 +1053,6 @@ fn ocr_backend_and_fast_routes_are_platform_neutral() {
         try_fast_route("next song on spotify"),
         Some(FastRoute::ToolCalls(c)) if c[0].arguments["app"] == "Spotify"
     ));
-    assert!(matches!(
-        try_fast_route("lock my computer"),
-        Some(FastRoute::ToolCalls(c)) if c[0].name == "system_state"
-    ));
 }
 
 #[test]
@@ -2032,7 +2028,6 @@ fn politeness_and_media_phrasings_route_instantly() {
         ("turn it down a bit", "volume", "down"),
         ("it's too loud", "volume", "down"),
         ("fern, set a timer for ten minutes", "timer", "set"),
-        ("please lock my computer", "system_state", "lock_screen"),
     ] {
         assert_eq!(route(q), Some((tool.to_owned(), json!(action))), "{q}");
     }
@@ -2368,7 +2363,6 @@ fn paraphrases_route_instantly() {
         ),
         ("how much time is left on my timer", "timer"),
         ("play next track on spotify", "media_control"),
-        ("put the display to sleep", "system_state"),
         ("find my lease pdf", "file_search"),
         ("search my files for taxes", "file_search"),
         ("git status", "git_status"),

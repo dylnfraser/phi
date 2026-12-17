@@ -148,12 +148,7 @@ fn route_single_clause(query: &str) -> Option<FastRoute> {
         return Some(FastRoute::ToolCalls(vec![call]));
     }
 
-    // 4. System state controls.
-    if let Some(call) = try_system_state_route(&norm) {
-        return Some(FastRoute::ToolCalls(vec![call]));
-    }
-
-    // 5. Timers.
+    // 4. Timers.
     if let Some(call) = try_timer_route(&norm) {
         return Some(FastRoute::ToolCalls(vec![call]));
     }
@@ -178,7 +173,7 @@ fn route_single_clause(query: &str) -> Option<FastRoute> {
         return Some(FastRoute::ToolCalls(vec![call]));
     }
 
-    // 6. Calendar queries.
+    // 5. Calendar queries.
     if let Some(call) = try_calendar_route(&norm) {
         return Some(FastRoute::ToolCalls(vec![call]));
     }
@@ -193,22 +188,22 @@ fn route_single_clause(query: &str) -> Option<FastRoute> {
         return Some(FastRoute::ToolCalls(vec![call]));
     }
 
-    // 7. Reminders list / complete / delete / simple create.
+    // 6. Reminders list / complete / delete / simple create.
     if let Some(call) = try_reminders_route(query.trim(), &norm) {
         return Some(FastRoute::ToolCalls(vec![call]));
     }
 
-    // 8. App launcher & Dark Mode.
+    // 7. App launcher & Dark Mode.
     if let Some(call) = try_app_control_route(query.trim(), &norm) {
         return Some(FastRoute::ToolCalls(vec![call]));
     }
 
-    // 9. Apple Shortcuts.
+    // 8. Apple Shortcuts.
     if let Some(call) = try_shortcuts_route(query.trim(), &norm) {
         return Some(FastRoute::ToolCalls(vec![call]));
     }
 
-    // 10. Local file search (Spotlight, locate, Windows Search).
+    // 9. Local file search (Spotlight, locate, Windows Search).
     if let Some(call) = try_file_search_route(query.trim(), &norm) {
         return Some(FastRoute::ToolCalls(vec![call]));
     }
@@ -218,7 +213,7 @@ fn route_single_clause(query: &str) -> Option<FastRoute> {
         return Some(FastRoute::ToolCalls(vec![call]));
     }
 
-    // 11. Pure arithmetic / explicit calculator prefix.
+    // 10. Pure arithmetic / explicit calculator prefix.
     if let Some(call) = try_calculator_route(query.trim(), &norm) {
         return Some(FastRoute::ToolCalls(vec![call]));
     }
@@ -503,29 +498,6 @@ fn try_media_route(norm: &str) -> Option<ToolCall> {
         name: "media_control".to_owned(),
         arguments,
     })
-}
-
-fn try_system_state_route(norm: &str) -> Option<ToolCall> {
-    match norm {
-        "lock screen" | "lock my screen" | "lock mac" | "lock the screen" | "lock computer"
-        | "lock my computer" | "lock pc" => Some(ToolCall {
-            name: "system_state".to_owned(),
-            arguments: json!({ "action": "lock_screen" }),
-        }),
-        "sleep display"
-        | "sleep screen"
-        | "turn off display"
-        | "turn off screen"
-        | "put the display to sleep"
-        | "put my display to sleep"
-        | "put the screen to sleep"
-        | "turn off the display"
-        | "turn off the screen" => Some(ToolCall {
-            name: "system_state".to_owned(),
-            arguments: json!({ "action": "sleep_display" }),
-        }),
-        _ => None,
-    }
 }
 
 fn try_timer_route(norm: &str) -> Option<ToolCall> {

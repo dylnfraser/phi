@@ -806,3 +806,51 @@ fn passages_are_picked_by_meaning() {
         ["The battery lasts about nine hours on a single charge."]
     );
 }
+
+/// Routes retired in favor of the generic fast path: it makes the same call
+/// on every phrasing the hand-written route knew.
+#[test]
+#[ignore = "needs weights/potion-base-8M; run with --ignored"]
+fn retired_routes_stay_covered() {
+    let mut needle = fern::Needle::without_engine()
+        .with_embedder(load_embedder("weights/potion-base-8M").unwrap());
+    for t in &tools() {
+        needle.register_tool_arc(Arc::clone(t));
+    }
+    let lock = [
+        "lock screen",
+        "lock my screen",
+        "lock mac",
+        "lock the screen",
+        "lock computer",
+        "lock my computer",
+        "lock pc",
+        "please lock my computer",
+    ];
+    let sleep = [
+        "sleep display",
+        "sleep screen",
+        "turn off display",
+        "turn off screen",
+        "put the display to sleep",
+        "put my display to sleep",
+        "put the screen to sleep",
+        "turn off the display",
+        "turn off the screen",
+    ];
+    let cases = lock
+        .iter()
+        .map(|q| (*q, "lock_screen"))
+        .chain(sleep.iter().map(|q| (*q, "sleep_display")));
+    for (q, action) in cases {
+        let call = needle.confident_call(q, None);
+        assert_eq!(
+            call.map(|c| (c.name, c.arguments)),
+            Some((
+                "system_state".to_owned(),
+                serde_json::json!({ "action": action })
+            )),
+            "{q}"
+        );
+    }
+}
