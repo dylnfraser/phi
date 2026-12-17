@@ -14,18 +14,25 @@ Protocol (one JSON object per line):
 """
 
 import json
+import math
 import queue
+import shutil
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 
+import numpy as np
+import pyloudnorm as pyln
+from scipy import ndimage, signal
+
 SAMPLE_RATE = 48000
 # Quality levels (`caramel_quality`): flow steps, and whether each sentence
-# gets Caramel-2's mastering pass (filtering and loudness, as its CLI does).
-# More steps sound smoother and less strained, but take longer; mastering
-# needs the whole sentence, so "best" plays each sentence once it's made.
+# gets Caramel-2's mastering pass (filtering, an Opus pass, and loudness, as
+# its CLI does). More steps sound smoother and less strained, but take
+# longer. Mastering runs as the audio is made (`StreamMaster`), so "best"
+# starts playing as soon as the rest will be ready in time, like the others.
 QUALITY = {
     "fast": (7, False),
     "balanced": (10, False),
@@ -45,13 +52,150 @@ PAD_AFTER = 0.35
 LEAD_IN = "<p:200> "
 
 
+
+class StreamMaster:
+    """Caramel-2's mastering (its `_master_audio`), a chunk at a time, so a
+    sentence can play while it's made: the same EQ (filter state carried
+    between chunks), the same Opus pass through one ffmpeg pipeline, and a
+    loudness gain measured on the first stretch of audio, not the whole."""
+
+    GAIN_WINDOW = 1.2   # seconds of audio the loudness gain is measured on
+    TARGET_LUFS = -16.0
+    CEILING = 10.0 ** (-1.35 / 20.0)
+    OPUS_SCALE = 0.5
+
+    def __init__(self, rate):
+        self.rate = rate
+        self.sos = signal.butter(2, 72, btype="highpass", fs=rate, output="sos")
+        self.zi_hp = np.zeros((self.sos.shape[0], 2))
+        w = 2.0 * math.pi * 2700.0 / rate
+        a = 10.0 ** (1.0 / 40.0)
+        alpha = math.sin(w) / 1.6
+        mid = -2.0 * math.cos(w)
+        self.b = [1.0 + alpha * a, mid, 1.0 - alpha * a]
+        self.a = [1.0 + alpha / a, mid, 1.0 - alpha / a]
+        self.zi_eq = np.zeros(2)
+        self.out = queue.Queue()
+        self.gain = None
+        self.held = []
+        ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+        fmt = ["-f", "f32le", "-ar", str(rate), "-ac", "1"]
+        ff = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"]
+        try:
+            self.enc = subprocess.Popen(
+                ff + fmt + ["-i", "-", "-c:a", "libopus", "-application", "voip", "-b:a", "48k",
+                            "-frame_duration", "20", "-vbr", "on", "-page_duration", "20000",
+                            "-flush_packets", "1", "-f", "ogg", "-"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            self.dec = subprocess.Popen(
+                ff + ["-probesize", "32", "-analyzeduration", "0", "-fflags", "nobuffer",
+                      "-f", "ogg", "-c:a", "libopus", "-i", "-"] + fmt + ["-flush_packets", "1", "-"],
+                stdin=self.enc.stdout, stdout=subprocess.PIPE)
+            self.enc.stdout.close()
+        except OSError:
+            self.enc = self.dec = None
+        self.fed = 0
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+
+    def feed(self, chunk):
+        x = np.asarray(chunk, dtype=np.float64)
+        y, self.zi_hp = signal.sosfilt(self.sos, x, zi=self.zi_hp)
+        y, self.zi_eq = signal.lfilter(self.b, self.a, y, zi=self.zi_eq)
+        self.fed += len(y)
+        if self.enc is None:
+            self.out.put(y)
+            return
+        try:
+            self.enc.stdin.write((y * self.OPUS_SCALE).astype("<f4").tobytes())
+            self.enc.stdin.flush()
+        except (BrokenPipeError, OSError):
+            pass
+
+    def finish(self):
+        if self.enc is None:
+            self.out.put(None)
+        else:
+            try:
+                self.enc.stdin.close()
+            except OSError:
+                pass
+
+    def close(self):
+        """Stop early (the sentence was dropped)."""
+        for proc in (self.enc, self.dec):
+            if proc is not None:
+                proc.kill()
+
+    def _read(self):
+        if self.enc is None:
+            return
+        got = 0
+        while True:
+            data = self.dec.stdout.read(4096 * 4)
+            if not data:
+                break
+            y = np.frombuffer(data[: len(data) // 4 * 4], "<f4").astype(np.float64) / self.OPUS_SCALE
+            self.out.put(y)
+        self.dec.wait()
+        self.enc.wait()
+        self.out.put(None)
+
+    def _gain_for(self, y):
+        padded = np.pad(y, (0, max(0, round(self.rate * 0.4) - len(y))))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            before = float(pyln.Meter(self.rate).integrated_loudness(padded))
+        if not np.isfinite(before) or before <= -55.0:
+            return 0.0
+        return min(24.0, self.TARGET_LUFS - before)
+
+    def _level(self, y):
+        size = self.rate // 1000
+        if len(y) == 0:
+            return y
+        factor = 10.0 ** (self.gain / 20.0)
+        peaks = np.maximum.reduceat(np.abs(y), np.arange(0, len(y), size))
+        trim = np.minimum(0.0, 20.0 * np.log10(self.CEILING / np.maximum(peaks * factor, 1e-9)))
+        if trim.min() < 0.0:
+            held = ndimage.minimum_filter1d(trim, 45, origin=10, mode="nearest")
+            smooth = ndimage.gaussian_filter1d(held, 4, truncate=2.5, mode="nearest")
+            env = np.interp(np.arange(len(y)) / size, np.arange(len(smooth)), smooth)
+            out = y * (10.0 ** ((self.gain + env) / 20.0))
+        else:
+            out = y * factor
+        return np.clip(out, -self.CEILING, self.CEILING).astype(np.float32)
+
+    def chunks(self, block=False):
+        """Mastered audio ready so far (or, with block, until the end)."""
+        while True:
+            try:
+                y = self.out.get(block=block)
+            except queue.Empty:
+                return
+            if y is None:
+                if self.gain is None and self.held:
+                    whole = np.concatenate(self.held)
+                    self.gain = self._gain_for(whole)
+                    self.held = []
+                    yield self._level(whole)
+                return
+            if self.gain is None:
+                self.held.append(y)
+                if sum(len(h) for h in self.held) >= self.GAIN_WINDOW * self.rate:
+                    whole = np.concatenate(self.held)
+                    self.held = []
+                    self.gain = self._gain_for(whole)
+                    yield self._level(whole)
+                continue
+            yield self._level(y)
+
+
 def main() -> None:
     install = Path(sys.argv[1])
     voice = sys.argv[2] if len(sys.argv) > 2 else "caramel-2-female"
     steps, master = QUALITY.get(sys.argv[3] if len(sys.argv) > 3 else "best", QUALITY["best"])
     sys.path.insert(0, str(install))
     import mlx.core as mx
-    import numpy as np
     import caramel
 
     engine = caramel.CaramelEngine(install / "weights")
@@ -114,20 +258,25 @@ def main() -> None:
                 head_start = max(0.6, expected * (1.0 - min(speed, 1.0)) + 0.3)
                 t0 = time.perf_counter()
                 total = 0.0
-                if master:
-                    # Mastered as a whole, then played.
-                    made = [c for c in chunks(text) if gen == generation[0]]
-                    if made and gen == generation[0]:
-                        whole = caramel._master_audio(np.concatenate(made), SAMPLE_RATE)
-                        whole = np.asarray(whole, dtype=np.float32)
-                        total = len(whole) / SAMPLE_RATE
-                        audio.put(("chunk", whole, True))
-                    made = []
-                for c in ([] if master else chunks(text)):
+                mastering = StreamMaster(SAMPLE_RATE) if master else None
+                for c in chunks(text):
                     if gen != generation[0]:
                         break
-                    total += len(c) / SAMPLE_RATE
-                    audio.put(("chunk", c, total >= head_start))
+                    if mastering is None:
+                        made = [c]
+                    else:
+                        mastering.feed(c)
+                        made = list(mastering.chunks())
+                    for m in made:
+                        total += len(m) / SAMPLE_RATE
+                        audio.put(("chunk", m, total >= head_start))
+                if mastering is not None:
+                    if gen != generation[0]:
+                        mastering.close()
+                    mastering.finish()
+                    for m in mastering.chunks(block=True):
+                        total += len(m) / SAMPLE_RATE
+                        audio.put(("chunk", m, total >= head_start))
                 took = time.perf_counter() - t0
                 log(f"{sid} made {total:.1f}s in {took:.1f}s (head start {head_start:.1f}s)")
                 if total > 0.5 and took > 0:

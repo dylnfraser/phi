@@ -31,7 +31,7 @@ Then set `tts_engine = "caramel"` (or `/config` in the terminal UI) and restart 
   | `high` | 16 | no | about 0.6x real time |
   | `best` (default) | 16 | yes (Caramel-2's own filtering and loudness pass) | about 0.5x real time |
 
-  Higher levels sound smoother and less strained, especially in longer sentences; 7 steps sounded grainy. Below real time, Fern buffers more of each sentence before playing it, so replies start later. `best` masters each whole sentence before playing it, so a longer sentence can take several seconds to start, and there may be short pauses between sentences. Under memory pressure (when macOS is swapping), every level is much slower.
+  Higher levels sound smoother and less strained, especially in longer sentences; 7 steps sounded grainy. Below real time, Fern buffers more of each sentence before playing it, so replies start later. `best` masters the audio as it's made (the same filtering, Opus pass, and loudness as Caramel-2's CLI, with the loudness set from the first second or so of each sentence), so it starts playing like the other levels: a two-sentence reply measured 2.3 s to the first sound, down from 6.5 s when each whole sentence was mastered first. Under memory pressure (when macOS is swapping), every level is much slower.
 - Also chosen by listening: the default seed (others sometimes added a stray sound after the last word), and a short pause before each sentence.
 - If the helper can't start or fails, that sentence and the rest are spoken with the system voice. `FERN_CARAMEL_DEBUG=1` prints the helper's timings.
 
