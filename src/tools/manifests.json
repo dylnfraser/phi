@@ -46,7 +46,8 @@
       ["count down 10 minutes", "set"], ["pasta timer 11 min", "set"], ["give me a 5 minute countdown", "set"],
       ["time 45 minutes for the laundry", "set"], ["start timing 2 minutes", "set"], ["set a half hour timer", "set"],
       ["how long is left", "list"], ["check my timers", "list"], ["is my timer still going", "list"],
-      ["when does the pasta timer go off", "list"],
+      ["when does the pasta timer go off", "list"], ["how much longer on the timer", "list"],
+      ["what timers do i have going", "list"], ["time remaining on the countdown", "list"],
       ["stop the timer", "cancel"], ["kill the tea timer", "cancel"], ["cancel all my timers", "cancel"],
       ["get rid of that countdown", "cancel"]
     ],
