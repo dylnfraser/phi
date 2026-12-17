@@ -141,6 +141,84 @@ fn which_item_fix(mut args: serde_json::Value) -> serde_json::Value {
     args
 }
 
+/// The new time or day in a plain retime of `title` ("oh wait make lunch
+/// 12:30" -> "12:30", "move the gym to 8am" -> "8am"), or `None` when the
+/// message says anything more than that.
+fn retime_words(req: &str, title: &str) -> Option<String> {
+    const FILLER: &[&str] = &[
+        "oh",
+        "wait",
+        "actually",
+        "ok",
+        "okay",
+        "um",
+        "uh",
+        "please",
+        "can",
+        "could",
+        "you",
+        "u",
+        "make",
+        "move",
+        "change",
+        "set",
+        "put",
+        "reschedule",
+        "the",
+        "my",
+        "one",
+        "thing",
+        "to",
+        "it",
+        "s",
+    ];
+    let title_words: Vec<String> = title
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let lower = req.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !(c.is_alphanumeric() || c == ':'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let asks = words.iter().any(|w| {
+        matches!(
+            *w,
+            "make" | "move" | "change" | "reschedule" | "set" | "put"
+        )
+    });
+    let rest: Vec<&str> = words
+        .into_iter()
+        .filter(|w| !FILLER.contains(w) && !title_words.iter().any(|t| t == w))
+        .collect();
+    let when = rest.join(" ").trim_start_matches("at ").to_owned();
+    let when = when.strip_prefix("for ").unwrap_or(&when).to_owned();
+    let timely = when.chars().any(|c| c.is_ascii_digit())
+        || crate::tools::productivity::parse_datetime_input(&when).is_ok();
+    (asks
+        && !when.is_empty()
+        && timely
+        && !when.split_whitespace().any(|w| {
+            matches!(
+                w,
+                "later"
+                    | "earlier"
+                    | "by"
+                    | "back"
+                    | "forward"
+                    | "hour"
+                    | "hours"
+                    | "minutes"
+                    | "min"
+                    | "mins"
+            )
+        })
+        && crate::tools::productivity::parse_datetime_input(&when).is_ok())
+    .then_some(when)
+}
+
 /// What was understood before a "which one?" plus the answer's details.
 fn merge_edit(mut before: serde_json::Value, answer: serde_json::Value) -> serde_json::Value {
     if let (Some(before), Some(answer)) = (before.as_object_mut(), answer.as_object()) {
@@ -1086,7 +1164,12 @@ impl Model {
         // Anything else about the item just changed ("pm", "make it the
         // evening one", "an hour later", "the 17th actually"): the model reads
         // it against the item's details.
-        if let Some((call, understood)) = self.llm_item_edit(req).await {
+        let plain = self.plain_item_edit(req);
+        let edit = match plain {
+            Some(edit) => Some(edit),
+            None => self.llm_item_edit(req).await,
+        };
+        if let Some((call, understood)) = edit {
             let by_title = call.arguments.get("title").is_some();
             let tool = call.name.clone();
             let executions = self.needle.execute_calls(vec![call]).await?;
@@ -1309,6 +1392,47 @@ impl Model {
     /// the time, and returns the change as absolute values, which are applied
     /// to the item by id. `None` when no item is in play, the message isn't
     /// about it, or the server can't help (then routing carries on).
+    /// "oh wait make lunch 12:30", "move the gym to 8am": a recent item named
+    /// and nothing else but a new time or day. Read without a model, so the
+    /// answer doesn't depend on the clock in the prompt. Anything more (a
+    /// shift, a rename, "the thursday one") is left to the model.
+    fn plain_item_edit(&self, req: &str) -> Option<(ToolCall, serde_json::Value)> {
+        if !self
+            .pending_edit
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_none()
+            || req.split_whitespace().count() > ITEM_EDIT_MAX_WORDS
+        {
+            return None;
+        }
+        // Short names count here ("gym"): the rest must be a time anyway.
+        let lower = req.to_lowercase();
+        let said: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).collect();
+        let (tool, title) = self
+            .recent_items
+            .iter()
+            .rev()
+            .find(|(_, title)| {
+                title
+                    .to_lowercase()
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| w.len() >= 3 && !matches!(*w, "the" | "and" | "with" | "for"))
+                    .any(|t| said.contains(&t))
+            })
+            .cloned()?;
+        let when = retime_words(req, &title)?;
+        let args = json!({ "time": when });
+        let target = match &self.last_item {
+            Some((in_play, id)) if *in_play == tool && self.item_just_changed(&tool) => {
+                edit_target(id, &self.last_item_desc, &json!({ "title": title }))
+            }
+            _ => json!({ "title": title }),
+        };
+        let call = item_edit_call(&tool, target, &args)?;
+        Some((call, json!({ "time": when, "title": title })))
+    }
+
     async fn llm_item_edit(&self, req: &str) -> Option<(ToolCall, serde_json::Value)> {
         // An unanswered "which one?" is used once, by this message or not at all.
         let pending = self
@@ -4204,6 +4328,32 @@ mod item_title_tests {
         );
         assert_eq!(item_title("moved 'gym' to 8"), "gym");
         assert_eq!(item_title("no quotes here"), "");
+    }
+}
+
+#[cfg(test)]
+mod retime_tests {
+    use super::retime_words;
+
+    #[test]
+    fn plain_retimes_are_read_without_a_model() {
+        let t = |req, title| retime_words(req, title);
+        assert_eq!(
+            t("oh wait make lunch 12:30", "lunch with sam").as_deref(),
+            Some("12:30")
+        );
+        assert_eq!(t("move the gym to 8am", "gym").as_deref(), Some("8am"));
+        assert_eq!(
+            t("move my dentist appointment to 4", "dentist").as_deref(),
+            None
+        );
+        assert_eq!(t("push the dentist back an hour", "dentist"), None);
+        assert_eq!(
+            t("rename the dentist one to dentist checkup", "dentist"),
+            None
+        );
+        assert_eq!(t("cancel the gym", "gym"), None);
+        assert_eq!(t("lunch at 12:30 sounds good", "lunch with sam"), None);
     }
 }
 

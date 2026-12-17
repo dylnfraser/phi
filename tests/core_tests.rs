@@ -4360,7 +4360,10 @@ async fn edits_to_the_item_just_added_are_understood_by_the_model() {
     // The model sometimes puts the item it means in new_title.
     *backend.tool_calls.lock().unwrap() =
         vec![change(json!({ "new_title": "gym", "time": "8:00" }))];
-    model.prompt("actually make the gym one 8").await.unwrap();
+    model
+        .prompt("the gym should be at 8 instead")
+        .await
+        .unwrap();
     // The gym is the item in play now, so it's addressed by id.
     assert_eq!(
         calendar.calls.lock().unwrap().last().unwrap(),
