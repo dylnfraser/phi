@@ -33,6 +33,16 @@ pub struct TtsEngine {
     system_pending: Arc<AtomicUsize>,
 }
 
+/// Where the Caramel-2 voice is (see [`TtsEngine::caramel_state`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceState {
+    /// Still loading: what it's doing ("loading voice") and for how long.
+    Loading(&'static str, Duration),
+    Ready,
+    /// It can't be used, and why: the system voice speaks instead.
+    Failed(String),
+}
+
 struct CaramelSetup {
     dir: std::path::PathBuf,
     voice: String,
@@ -83,6 +93,27 @@ impl TtsEngine {
                 .unwrap_or_else(|p| p.into_inner())
                 .as_ref()
                 .is_some_and(|v| v.is_ready())
+        })
+    }
+
+    /// Where the chosen Caramel-2 voice is: still loading, ready, or not
+    /// usable (`None` when it isn't chosen or hasn't been started).
+    pub fn caramel_state(&self) -> Option<VoiceState> {
+        let setup = self.caramel.as_ref()?;
+        if let Some(why) = self.caramel_problem() {
+            return Some(VoiceState::Failed(why));
+        }
+        let voice = setup
+            .running
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()?;
+        Some(if voice.is_ready() {
+            VoiceState::Ready
+        } else if let Some((what, elapsed)) = voice.loading() {
+            VoiceState::Loading(what, elapsed)
+        } else {
+            VoiceState::Failed("the Caramel-2 helper stopped while loading".to_owned())
         })
     }
 

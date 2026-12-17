@@ -5581,13 +5581,23 @@ async fn caramel_voice_speaks_a_reply() {
     let started = std::time::Instant::now();
     tts.prepare();
     // Loads and warms up in the background; replies before then wait for it.
-    while !tts.caramel_ready()
-        && tts.caramel_problem().is_none()
-        && started.elapsed().as_secs() < 60
-    {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // Progress while it loads, for the status bar.
+    let mut stages = Vec::new();
+    while let Some(fern::voice::VoiceState::Loading(what, _)) = tts.caramel_state() {
+        if stages.last() != Some(&what) {
+            stages.push(what);
+        }
+        if started.elapsed().as_secs() >= 60 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    println!("loaded in {:.1}s", started.elapsed().as_secs_f32());
+    println!(
+        "loaded in {:.1}s ({})",
+        started.elapsed().as_secs_f32(),
+        stages.join(" -> ")
+    );
+    assert!(stages.contains(&"loading voice") && stages.contains(&"warming up voice"));
     assert_eq!(tts.caramel_problem(), None);
     assert!(tts.caramel_ready());
     let spoken = std::time::Instant::now();

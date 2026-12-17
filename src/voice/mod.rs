@@ -13,7 +13,7 @@ pub use hotkey::{
 pub use stt::{
     WhisperCliStt, WhisperServerStt, build_whisper_multipart_body, clean_whisper_transcript,
 };
-pub use tts::{SentenceChunker, TtsEngine, sanitize_for_speech};
+pub use tts::{SentenceChunker, TtsEngine, VoiceState, sanitize_for_speech};
 pub use vad::{VadConfig, VadDetector, VadEvent, WakeWordDetector, write_wav_i16};
 
 /// Pluggable Speech-to-Text interface for local transcription engines

@@ -88,6 +88,8 @@ const LOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 pub struct CaramelVoice {
     stdin: Mutex<Option<mpsc::UnboundedSender<String>>>,
     started: std::time::Instant,
+    /// How far loading has got: 0 starting, 1 loading the model, 2 warming up.
+    stage: Arc<std::sync::atomic::AtomicU8>,
     ready: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     next_id: AtomicU64,
@@ -134,6 +136,7 @@ impl CaramelVoice {
         let mut child_in: ChildStdin = child.stdin.take().ok_or("no helper input")?;
         let child_out = child.stdout.take().ok_or("no helper output")?;
         let ready = Arc::new(AtomicBool::new(false));
+        let stage = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let alive = Arc::new(AtomicBool::new(true));
         let sent: Arc<Mutex<HashMap<u64, Sent>>> = Arc::default();
 
@@ -148,9 +151,10 @@ impl CaramelVoice {
                 }
             }
         });
-        // Reads "ready", "done <id>", "error <id> ...".
+        // Reads "loading", "warming", "ready", "done <id>", "error <id> ...".
         {
             let ready = Arc::clone(&ready);
+            let stage = Arc::clone(&stage);
             let alive = Arc::clone(&alive);
             let sent = Arc::clone(&sent);
             tokio::spawn(async move {
@@ -158,6 +162,8 @@ impl CaramelVoice {
                 while let Ok(Some(line)) = lines.next_line().await {
                     let mut words = line.split_whitespace();
                     match words.next() {
+                        Some("loading") => stage.store(1, Ordering::SeqCst),
+                        Some("warming") => stage.store(2, Ordering::SeqCst),
                         Some("ready") => ready.store(true, Ordering::SeqCst),
                         Some(kind @ ("done" | "error")) => {
                             let id = words.next().and_then(|w| w.parse::<u64>().ok());
@@ -189,6 +195,7 @@ impl CaramelVoice {
         Ok(Arc::new(Self {
             stdin: Mutex::new(Some(tx)),
             started: std::time::Instant::now(),
+            stage,
             ready,
             alive,
             next_id: AtomicU64::new(1),
@@ -199,6 +206,19 @@ impl CaramelVoice {
     /// Whether the model is loaded and the helper is running.
     pub fn is_ready(&self) -> bool {
         self.ready.load(Ordering::SeqCst) && self.alive.load(Ordering::SeqCst)
+    }
+
+    /// While it loads: what it's doing ("loading voice") and for how long.
+    pub fn loading(&self) -> Option<(&'static str, std::time::Duration)> {
+        if self.is_ready() || !self.is_alive() {
+            return None;
+        }
+        let what = match self.stage.load(Ordering::SeqCst) {
+            0 => "starting voice",
+            1 => "loading voice",
+            _ => "warming up voice",
+        };
+        Some((what, self.started.elapsed()))
     }
 
     /// Whether it's worth queueing a sentence: ready, or still loading but

@@ -114,7 +114,7 @@ pub async fn run_tui(
             model,
             memory,
             config,
-            tts,
+            tts: Arc::new(tts),
             stt,
             speak,
         },
@@ -162,7 +162,7 @@ struct Session {
     model: Model,
     memory: MemoryStore,
     config: FernConfig,
-    tts: TtsEngine,
+    tts: Arc<TtsEngine>,
     stt: Option<Box<dyn SttProvider>>,
     speak: bool,
 }
@@ -189,6 +189,8 @@ enum Ev {
     Confirm(String, std::sync::mpsc::Sender<bool>),
     /// A tool started running: what to show while waiting.
     Activity(String),
+    /// The Caramel-2 voice is loading ("loading voice 3s"), or done (`None`).
+    VoiceLoading(Option<String>),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -227,6 +229,7 @@ async fn worker(
     // Speech on from the start: the Caramel-2 voice (if chosen) loads now.
     if s.speak {
         s.tts.prepare();
+        watch_voice_loading(Arc::clone(&s.tts), ev.clone());
     }
     while let Some(cmd) = cmds.recv().await {
         match cmd {
@@ -247,6 +250,7 @@ async fn worker(
                 s.speak = !s.speak;
                 if s.speak {
                     s.tts.prepare();
+                    watch_voice_loading(Arc::clone(&s.tts), ev.clone());
                 } else {
                     s.tts.stop();
                 }
@@ -293,6 +297,39 @@ async fn worker(
         }
         let _ = ev.send(Ev::Status(snapshot(&s)));
     }
+}
+
+/// Shows the Caramel-2 voice's loading progress in the status bar until
+/// it's ready, and says so if it can't load.
+fn watch_voice_loading(tts: Arc<TtsEngine>, ev: UnboundedSender<Ev>) {
+    use crate::voice::VoiceState;
+    if !matches!(tts.caramel_state(), Some(VoiceState::Loading(..))) {
+        return;
+    }
+    tokio::spawn(async move {
+        loop {
+            let shown = match tts.caramel_state() {
+                Some(VoiceState::Loading(what, elapsed)) => {
+                    Ev::VoiceLoading(Some(format!("{what} {}s", elapsed.as_secs())))
+                }
+                Some(VoiceState::Failed(why)) => {
+                    let _ = ev.send(Ev::VoiceLoading(None));
+                    let _ = ev.send(Ev::Notice(vec![format!(
+                        "the Caramel-2 voice couldn't load ({why}): using the system voice"
+                    )]));
+                    return;
+                }
+                _ => {
+                    let _ = ev.send(Ev::VoiceLoading(None));
+                    return;
+                }
+            };
+            if ev.send(shown).is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    });
 }
 
 async fn run_turn(
@@ -776,6 +813,8 @@ struct App {
     log: Vec<Entry>,
     /// What the running turn is doing ("checking your calendar"), if a tool said.
     activity: Option<String>,
+    /// The Caramel-2 voice's loading progress, while it loads.
+    voice_loading: Option<String>,
     /// The blank line before the next message is already printed.
     separated: bool,
     /// Warms the connections a message being typed will likely need.
@@ -873,6 +912,7 @@ impl App {
             printed_any: false,
             log: Vec::new(),
             activity: None,
+            voice_loading: None,
             separated: false,
             warmer: None,
             history_path: None,
@@ -1083,10 +1123,11 @@ impl App {
     }
 
     /// Whether the status line is shown: always, except in chat-only mode,
-    /// where it only appears while the server needs attention.
+    /// where it only appears while the server needs attention or the voice
+    /// is loading.
     fn show_status(&self) -> bool {
         let trouble = matches!(self.health, BackendHealth::Loading | BackendHealth::Offline);
-        !self.chat_only() || trouble
+        !self.chat_only() || trouble || (self.status.speak && self.voice_loading.is_some())
     }
 
     /// A reply, spinner, or listening indicator needs the live row.
@@ -1459,6 +1500,7 @@ impl App {
             Ev::ContextWindow(n) => self.context_window = Some(n),
             Ev::Confirm(cmd, reply) => self.confirm = Some((cmd, reply)),
             Ev::Activity(label) => self.activity = Some(label),
+            Ev::VoiceLoading(label) => self.voice_loading = label,
         }
     }
 
@@ -2230,6 +2272,9 @@ impl App {
         }
         if self.status.speak {
             spans.push(Span::styled("♪ ", fg(accent_alt())));
+            if let Some(loading) = &self.voice_loading {
+                spans.push(Span::styled(format!("{loading} "), fg(warn())));
+            }
         }
         spans
     }
@@ -3118,6 +3163,23 @@ mod tests {
         app.health = BackendHealth::Offline;
         assert_eq!(app.viewport_height(), IDLE_HEIGHT);
         assert!(screen(&app, 120, IDLE_HEIGHT).contains("offline"));
+    }
+
+    #[test]
+    fn voice_loading_progress_shows_in_the_status_bar() {
+        let mut app = sample_app();
+        app.health = BackendHealth::Online;
+        app.status.speak = true;
+        app.on_event(Ev::VoiceLoading(Some("warming up voice 4s".to_owned())));
+        assert!(screen(&app, 120, IDLE_HEIGHT).contains("♪ warming up voice 4s"));
+        // Shown in chat-only mode too, until it's done.
+        app.status.config = Some(Box::new(FernConfig {
+            chat_only: true,
+            ..FernConfig::default()
+        }));
+        assert!(screen(&app, 120, IDLE_HEIGHT).contains("warming up voice 4s"));
+        app.on_event(Ev::VoiceLoading(None));
+        assert!(!screen(&app, 120, IDLE_HEIGHT).contains("voice"));
     }
 
     #[test]

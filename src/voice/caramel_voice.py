@@ -8,7 +8,9 @@ gap, while the next sentence is generated.
 Protocol (one JSON object per line):
   stdin:  {"say": "text", "id": 3}   queue a sentence
           {"stop": true}             drop everything queued and stop playing
-  stdout: ready                      the model is loaded and warmed up
+  stdout: loading                    the model is loading (progress, for Fern to show)
+          warming                    the model is loaded and warming up
+          ready                      the model is loaded and warmed up
           done 3                     sentence 3 finished playing (or was dropped)
           error 3 <message>          sentence 3 couldn't be spoken
 """
@@ -195,6 +197,7 @@ def main() -> None:
     voice = sys.argv[2] if len(sys.argv) > 2 else "caramel-2-female"
     steps, master = QUALITY.get(sys.argv[3] if len(sys.argv) > 3 else "best", QUALITY["best"])
     sys.path.insert(0, str(install))
+    print("loading", flush=True)
     import mlx.core as mx
     import caramel
 
@@ -217,6 +220,7 @@ def main() -> None:
 
     # Warm up (the first sentence otherwise takes several seconds), and
     # measure how fast audio is made, to know how much to buffer.
+    print("warming", flush=True)
     started = time.perf_counter()
     made = sum(len(c) for c in chunks("okay, ready.")) / SAMPLE_RATE
     speed = max(0.3, made / max(time.perf_counter() - started, 1e-3))
