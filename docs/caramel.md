@@ -18,7 +18,7 @@ Then set `tts_engine = "caramel"` (or `/config` in the terminal UI) and restart 
 
 ## How Fern uses it
 
-- Fern starts a small helper (`src/voice/caramel_voice.py`, written into the install folder) when speech is turned on. It keeps the model loaded, so it loads once (a few seconds, warming up included); until then, replies are spoken with the system voice.
+- Fern starts a small helper (`src/voice/caramel_voice.py`, written into the install folder) when speech is turned on. It keeps the model loaded, so it loads once (a few seconds, warming up included, longer when macOS is swapping). A reply that comes while it loads waits for it, for up to 30 seconds; after that, replies are spoken with the system voice until it's ready.
 - Each sentence is sent as Fern writes it, and played as soon as it's far enough ahead to play without a gap, while the next is generated. The first sound comes about half a second after a sentence is written.
 - Numbers, times, units, and symbols are written out as words first ("8:30" → "eight thirty", "30m" → "thirty minutes", "61°F" → "sixty-one degrees", "#2" → "number two"): Caramel-2 garbles them.
 - A reply that opens with a short, clipped line ("timer set for 30 minutes") is spoken with "okay," in front: without it, Caramel-2 turned the first word into gibberish in listening tests. Longer sentences, and lines that already open with "sure", "got it", and the like, are spoken as written.

@@ -56,8 +56,8 @@ impl TtsEngine {
         }
     }
 
-    /// Speaks with Caramel-2, installed in `dir`, once it has loaded (the
-    /// system voice until then, and if it can't run).
+    /// Speaks with Caramel-2, installed in `dir` (replies wait while it
+    /// loads; the system voice if it can't run).
     pub fn with_caramel(mut self, dir: std::path::PathBuf, voice: &str, quality: &str) -> Self {
         self.caramel = Some(CaramelSetup {
             dir,
@@ -132,13 +132,13 @@ impl TtsEngine {
         }
     }
 
-    /// Plays `cleaned` with Caramel-2 when it's ready and the system voice
+    /// Plays `cleaned` with Caramel-2 when it's ready (or about to be) and the system voice
     /// isn't mid-reply; `false` if it should go to the system voice.
     fn enqueue_caramel(&self, cleaned: &str) -> bool {
         let Some(voice) = self.caramel_voice() else {
             return false;
         };
-        if !voice.is_ready() || self.system_pending.load(Ordering::SeqCst) > 0 {
+        if !voice.will_speak() || self.system_pending.load(Ordering::SeqCst) > 0 {
             return false;
         }
         // Nothing playing or queued: this sentence starts a reply.

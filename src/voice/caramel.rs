@@ -28,8 +28,7 @@ const HELPER_NAME: &str = "fern_caramel_voice.py";
 pub const VOICES: &[&str] = &["caramel-2-female", "caramel-2-male"];
 
 /// Quality levels, fastest first: `fast` (7 flow steps), `balanced` (10),
-/// `high` (16), `best` (16, plus mastering, each sentence made whole before
-/// it plays). Higher sounds smoother and less strained, but takes longer.
+/// `high` (16), `best` (16, plus mastering as the audio is made). Higher sounds smoother and less strained, but takes longer.
 pub const QUALITIES: &[&str] = &["fast", "balanced", "high", "best"];
 
 /// Where Caramel-2 is installed by default: `~/.local/share/fern/caramel-2`.
@@ -79,9 +78,16 @@ struct Sent {
     on_done: Box<dyn FnOnce(bool) + Send>,
 }
 
+/// How long replies wait for the helper to load before the system voice
+/// takes them instead. Loading takes a few seconds, longer when macOS is
+/// swapping; without the wait, every reply in that time came out in the
+/// system voice.
+const LOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The running helper.
 pub struct CaramelVoice {
     stdin: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    started: std::time::Instant,
     ready: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     next_id: AtomicU64,
@@ -182,6 +188,7 @@ impl CaramelVoice {
         }
         Ok(Arc::new(Self {
             stdin: Mutex::new(Some(tx)),
+            started: std::time::Instant::now(),
             ready,
             alive,
             next_id: AtomicU64::new(1),
@@ -192,6 +199,12 @@ impl CaramelVoice {
     /// Whether the model is loaded and the helper is running.
     pub fn is_ready(&self) -> bool {
         self.ready.load(Ordering::SeqCst) && self.alive.load(Ordering::SeqCst)
+    }
+
+    /// Whether it's worth queueing a sentence: ready, or still loading but
+    /// recently started (the helper speaks what's queued once it's loaded).
+    pub fn will_speak(&self) -> bool {
+        self.is_ready() || (self.is_alive() && self.started.elapsed() < LOAD_WAIT)
     }
 
     /// Whether the helper is still running (loading or ready).

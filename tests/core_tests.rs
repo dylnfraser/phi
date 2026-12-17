@@ -5580,8 +5580,7 @@ async fn caramel_voice_speaks_a_reply() {
     let tts = fern::TtsEngine::new(None).with_caramel(dir, "caramel-2-female", &quality);
     let started = std::time::Instant::now();
     tts.prepare();
-    // Loads and warms up in the background; replies before then use the
-    // system voice.
+    // Loads and warms up in the background; replies before then wait for it.
     while !tts.caramel_ready()
         && tts.caramel_problem().is_none()
         && started.elapsed().as_secs() < 60
