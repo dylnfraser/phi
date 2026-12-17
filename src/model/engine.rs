@@ -1184,9 +1184,10 @@ impl Model {
             }
             // An edit to a named item that doesn't exist was probably
             // something else ("set up a meeting with jo"): route it normally.
-            let not_found = executions
-                .iter()
-                .all(|e| e.output.as_str().contains("' error: "));
+            let not_found = executions.iter().all(|e| {
+                let out = e.output.as_str();
+                out.contains("' error: ") && !out.contains("ask the user which one")
+            });
             if !(by_title && not_found) {
                 self.set_router("item-edit");
                 return Ok((executions, None));
