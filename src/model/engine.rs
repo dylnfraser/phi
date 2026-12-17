@@ -141,6 +141,15 @@ fn which_item_fix(mut args: serde_json::Value) -> serde_json::Value {
     args
 }
 
+/// Said instead of a reply that was only an emoji ("👍") when emoji are off.
+const EMOJI_ONLY_REPLY: &str = "sounds good";
+
+/// `answer` with emoji removed, or `None` when that leaves nothing to say.
+fn without_emoji(answer: &str) -> Option<String> {
+    let stripped = crate::model::style::strip_emoji(answer);
+    (stripped.chars().any(char::is_alphanumeric) || answer.trim().is_empty()).then_some(stripped)
+}
+
 /// The new time or day in a plain retime of `title` ("oh wait make lunch
 /// 12:30" -> "12:30", "move the gym to 8am" -> "8am"), or `None` when the
 /// message says anything more than that.
@@ -2890,7 +2899,8 @@ impl Model {
             (Err(err), None) => return Err(err),
         };
         let mut answer = if self.emoji_policy.strips_for(req) {
-            crate::model::style::strip_emoji(&answer)
+            // A reply that was only an emoji ("👍") still says something.
+            without_emoji(&answer).unwrap_or_else(|| EMOJI_ONLY_REPLY.to_owned())
         } else {
             answer
         };
@@ -3022,7 +3032,11 @@ impl Model {
             (Err(err), _) => return Err(err),
         };
         let mut answer = if strip {
-            crate::model::style::strip_emoji(&answer)
+            // Nothing was shown for a reply that was only an emoji ("👍").
+            without_emoji(&answer).unwrap_or_else(|| {
+                on_token(EMOJI_ONLY_REPLY);
+                EMOJI_ONLY_REPLY.to_owned()
+            })
         } else {
             answer
         };
@@ -4355,6 +4369,21 @@ mod retime_tests {
         );
         assert_eq!(t("cancel the gym", "gym"), None);
         assert_eq!(t("lunch at 12:30 sounds good", "lunch with sam"), None);
+    }
+}
+
+#[cfg(test)]
+mod emoji_reply_tests {
+    use super::without_emoji;
+
+    #[test]
+    fn an_emoji_only_reply_is_not_left_empty() {
+        assert_eq!(without_emoji("👍"), None);
+        assert_eq!(
+            without_emoji("lol 😊").as_deref().map(str::trim),
+            Some("lol")
+        );
+        assert_eq!(without_emoji("").as_deref(), Some(""));
     }
 }
 
