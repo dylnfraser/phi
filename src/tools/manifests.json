@@ -36,6 +36,11 @@
     ]
   },
   "timer": {
+    "cues": {
+      "set": ["set a", "start a", "timer for", "countdown", "count down", "minute timer", "second timer", "hour timer"],
+      "list": ["how much time", "how long is left", "time left", "time remaining", "timers running", "active timers", "show timers", "list timers", "what timers", "check my timer", "check the timer"],
+      "cancel": ["cancel", "stop", "kill", "get rid", "delete", "remove", "turn off"]
+    },
     "effect": "change",
     "direct": true,
     "params": {"set": ["seconds!", "label"]},
@@ -180,6 +185,13 @@
     "counter": ["turn up the heat", "turn down the lights", "it's loud in this cafe"]
   },
   "media_control": {
+    "cues": {
+      "next": ["next", "skip", "next track", "next song"],
+      "previous": ["previous", "go back", "back a song", "last song", "rewind", "play the last song", "play the previous song"],
+      "pause": ["pause", "stop the music", "stop playing"],
+      "play": ["play", "resume", "unpause", "continue"],
+      "current": ["what song", "who sings", "what's playing", "whats playing", "who is this", "what is this song", "song is this", "who's singing"]
+    },
     "effect": "change",
     "direct": true,
     "params": {"play": ["query", "app"], "pause": ["app"], "next": ["app"], "previous": ["app"]},
@@ -202,6 +214,10 @@
     "counter": ["play a game with me", "let's play twenty questions", "skip the small talk"]
   },
   "system_state": {
+    "cues": {
+      "lock_screen": ["lock"],
+      "sleep_display": ["sleep", "turn off the display", "turn off the screen", "turn off display", "turn off screen"]
+    },
     "effect": "change",
     "direct": true,
     "examples": [
@@ -213,6 +229,11 @@
     "counter": ["i'm going to sleep", "lock the front door"]
   },
   "app_control": {
+    "cues": {
+      "open": ["open", "launch", "start up", "fire up", "bring up"],
+      "quit": ["close", "quit", "exit", "kill", "shut down"],
+      "dark_mode": ["dark mode", "light mode"]
+    },
     "effect": "change",
     "direct": true,
     "params": {"open": ["app!"], "quit": ["app!"], "dark_mode": ["mode"]},
@@ -250,6 +271,10 @@
     ]
   },
   "shortcuts": {
+    "cues": {
+      "run": ["run", "start the shortcut", "run shortcut"],
+      "list": ["list", "what shortcuts", "which shortcuts", "my shortcuts"]
+    },
     "effect": "change",
     "direct": true,
     "params": {"run": ["name!"]},

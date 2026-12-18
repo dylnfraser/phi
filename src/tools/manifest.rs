@@ -142,9 +142,58 @@ pub struct Manifest {
     /// required one ("title!"). Tools without actions use the key "".
     #[serde(default)]
     pub params: BTreeMap<String, Vec<String>>,
+    /// Words or phrases that clearly mean one action ("launch" for open,
+    /// "skip" for next). The static embedding model often can't tell short
+    /// verbs apart ("open spotify" ranks quit first), so a request whose
+    /// words point to one action gets that action (see
+    /// [`Manifest::cued_action`]).
+    #[serde(default)]
+    pub cues: BTreeMap<String, Vec<String>>,
 }
 
 impl Manifest {
+    /// The action `request`'s words clearly ask for: the action with the
+    /// longest cue found as whole words ("play next track" -> next, by "next
+    /// track"; "unpause" isn't "pause"). `None` when no cue is found, or two
+    /// actions' cues tie.
+    pub fn cued_action(&self, request: &str) -> Option<&str> {
+        let words: Vec<String> = request
+            .to_lowercase()
+            .replace('\u{2019}', "'")
+            .split(|c: char| !(c.is_alphanumeric() || c == '\''))
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let found = |cue: &str| {
+            let cue: Vec<&str> = cue.split_whitespace().collect();
+            !cue.is_empty()
+                && words
+                    .windows(cue.len())
+                    .any(|w| w.iter().zip(&cue).all(|(a, b)| a == b))
+        };
+        let mut best: Option<(&str, usize)> = None;
+        let mut tie = false;
+        for (action, cues) in &self.cues {
+            let Some(len) = cues
+                .iter()
+                .filter(|c| found(c))
+                .map(|c| c.split_whitespace().count())
+                .max()
+            else {
+                continue;
+            };
+            match best {
+                Some((_, l)) if l > len => {}
+                Some((_, l)) if l == len => tie = true,
+                _ => {
+                    best = Some((action.as_str(), len));
+                    tie = false;
+                }
+            }
+        }
+        if tie { None } else { best.map(|(a, _)| a) }
+    }
+
     /// The effect of calling the tool with `args`.
     pub fn effect_of(&self, args: &Value) -> Effect {
         args.get("action")
@@ -199,6 +248,7 @@ impl Manifest {
         }
         merged.kinds.extend(self.kinds.clone());
         merged.params.extend(self.params.clone());
+        merged.cues.extend(self.cues.clone());
         merged.direct |= self.direct;
         merged.external |= self.external;
         merged
@@ -327,6 +377,38 @@ mod tests {
         );
         assert_eq!(builtin("weather").unwrap().effect, Effect::Read);
         assert_eq!(calendar.kind("start"), Some(ParamKind::Datetime));
+    }
+
+    #[test]
+    fn cues_settle_which_action() {
+        let media = builtin("media_control").unwrap();
+        let cued = |q| media.cued_action(q);
+        assert_eq!(cued("skip this song"), Some("next"));
+        assert_eq!(cued("play next track on spotify"), Some("next"));
+        assert_eq!(cued("go back a song"), Some("previous"));
+        assert_eq!(cued("unpause"), Some("play"));
+        assert_eq!(cued("who sings this"), Some("current"));
+        assert_eq!(cued("turn it up"), None);
+        let apps = builtin("app_control").unwrap();
+        assert_eq!(apps.cued_action("open spotify"), Some("open"));
+        assert_eq!(apps.cued_action("close chrome"), Some("quit"));
+    }
+
+    #[test]
+    fn cues_name_actions_the_tool_has() {
+        for (tool, manifest) in builtins() {
+            let actions: Vec<&str> = manifest
+                .examples
+                .iter()
+                .filter_map(|e| e.action.as_deref())
+                .collect();
+            for action in manifest.cues.keys() {
+                assert!(
+                    actions.contains(&action.as_str()),
+                    "{tool}: cue for unknown action {action:?}"
+                );
+            }
+        }
     }
 
     #[test]

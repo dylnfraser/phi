@@ -1158,16 +1158,22 @@ impl Needle {
             return None;
         }
         let ranked = index.rank_embedded(&query, prev_tool);
-        let top = ranked.first()?;
+        let mut top = ranked.first()?.clone();
         let runner_up = ranked.get(1).map_or(0.0, |m| m.score);
+        let tool = self.tools.get(&top.tool)?;
+        let manifest = manifest::for_tool(tool.as_ref());
+        // Words that clearly ask for one action ("launch", "skip") settle
+        // which action, where the embedding can't tell short verbs apart.
+        let cued = manifest.cued_action(request).map(str::to_owned);
+        if let Some(action) = cued.clone() {
+            top.action = Some(action);
+        }
         if top.score < thresholds.min_score
             || top.score - runner_up < thresholds.min_margin
-            || top.action_margin < thresholds.min_action_margin
+            || (cued.is_none() && top.action_margin < thresholds.min_action_margin)
         {
             return None;
         }
-        let tool = self.tools.get(&top.tool)?;
-        let manifest = manifest::for_tool(tool.as_ref());
         if (only_direct && !manifest.direct)
             || manifest.effect_of_action(top.action.as_deref()) == Effect::Destructive
         {
