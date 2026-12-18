@@ -141,24 +141,20 @@ fn which_item_fix(mut args: serde_json::Value) -> serde_json::Value {
     args
 }
 
-/// The time as the tool models see it: the day and the hour ("Friday Dec 18
-/// 2026, 9-10 PM"), not the minute. Enough for "tonight" or "this
-/// morning" (Fern's own date code works out exact times), and the same
-/// for an hour, so a request is read the same way from one minute to the
-/// next.
+/// The time as the tool models see it: the day and the part of the day
+/// ("Friday Dec 18 2026, afternoon"), not the clock. Enough for "tonight"
+/// or "this morning" (Fern's own date code works out exact times), and the
+/// same for hours, so a request is read the same way from one minute to the
+/// next. An hour range ("2-3 PM") was copied as an event's time.
 fn now_for_models(now: chrono::NaiveDateTime) -> String {
-    let next = now + chrono::Duration::hours(1);
-    let (half, next_half) = (now.format("%p").to_string(), next.format("%p").to_string());
-    let from = if half == next_half {
-        now.format("%-I").to_string()
-    } else {
-        now.format("%-I %p").to_string()
+    use chrono::Timelike;
+    let part = match now.hour() {
+        5..=11 => "morning",
+        12..=16 => "afternoon",
+        17..=20 => "evening",
+        _ => "night",
     };
-    format!(
-        "{}, {from}-{}",
-        now.format("%A %b %-d %Y"),
-        next.format("%-I %p")
-    )
+    format!("{}, {part}", now.format("%A %b %-d %Y"))
 }
 
 /// Said instead of a reply that was only an emoji ("👍") when emoji are off.
@@ -4397,23 +4393,18 @@ mod now_for_models_tests {
     use super::now_for_models;
 
     #[test]
-    fn the_time_models_see_changes_by_the_hour() {
+    fn the_time_models_see_is_the_part_of_the_day() {
         let at = |h, m| {
             chrono::NaiveDate::from_ymd_opt(2026, 12, 18)
                 .unwrap()
                 .and_hms_opt(h, m, 0)
                 .unwrap()
         };
-        assert_eq!(now_for_models(at(21, 5)), "Friday Dec 18 2026, 9-10 PM");
-        assert_eq!(now_for_models(at(21, 55)), now_for_models(at(21, 5)));
-        assert_eq!(
-            now_for_models(at(11, 30)),
-            "Friday Dec 18 2026, 11 AM-12 PM"
-        );
-        assert_eq!(
-            now_for_models(at(23, 30)),
-            "Friday Dec 18 2026, 11 PM-12 AM"
-        );
+        assert_eq!(now_for_models(at(14, 5)), "Friday Dec 18 2026, afternoon");
+        assert_eq!(now_for_models(at(16, 55)), now_for_models(at(12, 0)));
+        assert_eq!(now_for_models(at(9, 30)), "Friday Dec 18 2026, morning");
+        assert_eq!(now_for_models(at(19, 0)), "Friday Dec 18 2026, evening");
+        assert_eq!(now_for_models(at(23, 30)), "Friday Dec 18 2026, night");
     }
 }
 
