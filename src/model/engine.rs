@@ -141,6 +141,26 @@ fn which_item_fix(mut args: serde_json::Value) -> serde_json::Value {
     args
 }
 
+/// The time as the tool models see it: the day and the hour ("Friday Dec 18
+/// 2026, 9-10 PM"), not the minute. Enough for "tonight" or "this
+/// morning" (Fern's own date code works out exact times), and the same
+/// for an hour, so a request is read the same way from one minute to the
+/// next.
+fn now_for_models(now: chrono::NaiveDateTime) -> String {
+    let next = now + chrono::Duration::hours(1);
+    let (half, next_half) = (now.format("%p").to_string(), next.format("%p").to_string());
+    let from = if half == next_half {
+        now.format("%-I").to_string()
+    } else {
+        now.format("%-I %p").to_string()
+    };
+    format!(
+        "{}, {from}-{}",
+        now.format("%A %b %-d %Y"),
+        next.format("%-I %p")
+    )
+}
+
 /// Said instead of a reply that was only an emoji ("👍") when emoji are off.
 const EMOJI_ONLY_REPLY: &str = "sounds good";
 
@@ -1365,7 +1385,7 @@ impl Model {
         // system prompt) so the server's cached prefix stays valid.
         let mut request = format!(
             "{req}\n\n[now: {}]",
-            chrono::Local::now().format("%A %b %-d %Y, %-I:%M %p")
+            now_for_models(chrono::Local::now().naive_local())
         );
         // What "it" means, unless the user has moved on to something else.
         if self
@@ -1497,7 +1517,7 @@ impl Model {
         };
         let request = format!(
             "{context}\n[now: {}]\nmessage: {req}",
-            chrono::Local::now().format("%A %Y-%m-%d %H:%M"),
+            now_for_models(chrono::Local::now().naive_local()),
         );
         let prompt = if pending.is_none() && in_play.is_some() {
             ITEM_EDIT_PROMPT
@@ -1654,7 +1674,7 @@ impl Model {
         let tools = serde_json::Value::Array(specs);
         let request = format!(
             "{req}\n\n[now: {}]",
-            chrono::Local::now().format("%A %b %-d %Y, %-I:%M %p")
+            now_for_models(chrono::Local::now().naive_local())
         );
         let messages =
             self.assemble_recent(SCHEDULE_CHECK_PROMPT, Cow::Owned(request), TOOL_HISTORY);
@@ -4369,6 +4389,31 @@ mod retime_tests {
         );
         assert_eq!(t("cancel the gym", "gym"), None);
         assert_eq!(t("lunch at 12:30 sounds good", "lunch with sam"), None);
+    }
+}
+
+#[cfg(test)]
+mod now_for_models_tests {
+    use super::now_for_models;
+
+    #[test]
+    fn the_time_models_see_changes_by_the_hour() {
+        let at = |h, m| {
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 18)
+                .unwrap()
+                .and_hms_opt(h, m, 0)
+                .unwrap()
+        };
+        assert_eq!(now_for_models(at(21, 5)), "Friday Dec 18 2026, 9-10 PM");
+        assert_eq!(now_for_models(at(21, 55)), now_for_models(at(21, 5)));
+        assert_eq!(
+            now_for_models(at(11, 30)),
+            "Friday Dec 18 2026, 11 AM-12 PM"
+        );
+        assert_eq!(
+            now_for_models(at(23, 30)),
+            "Friday Dec 18 2026, 11 PM-12 AM"
+        );
     }
 }
 
