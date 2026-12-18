@@ -805,34 +805,49 @@ fn next_630pm_day() -> chrono::NaiveDate {
     }
 }
 
-fn next_tuesday() -> chrono::NaiveDate {
+/// The day a weekday means when first said with a time ("friday at 2pm"):
+/// today if it's that weekday and the time is still ahead, else the next
+/// one, as Fern reads it.
+fn upcoming_weekday(weekday: chrono::Weekday, h: u32, m: u32) -> chrono::NaiveDate {
     use chrono::Datelike;
+    let now = Local::now().naive_local();
+    if today().weekday() == weekday && now < today().and_hms_opt(h, m, 0).unwrap() {
+        return today();
+    }
     let mut d = today() + Duration::days(1);
-    while d.weekday() != chrono::Weekday::Tue {
+    while d.weekday() != weekday {
         d += Duration::days(1);
     }
     d
 }
 
-fn next_wednesday() -> chrono::NaiveDate {
-    use chrono::Datelike;
-    let mut d = today() + Duration::days(1);
-    while d.weekday() != chrono::Weekday::Wed {
-        d += Duration::days(1);
-    }
-    d
+fn tuesday_7am() -> chrono::NaiveDate {
+    upcoming_weekday(chrono::Weekday::Tue, 7, 0)
 }
 
-fn next_thursday() -> chrono::NaiveDate {
-    use chrono::Datelike;
-    let mut d = today() + Duration::days(1);
-    while d.weekday() != chrono::Weekday::Thu {
-        d += Duration::days(1);
-    }
-    d
+fn wednesday_7am() -> chrono::NaiveDate {
+    upcoming_weekday(chrono::Weekday::Wed, 7, 0)
 }
 
-fn next_friday() -> chrono::NaiveDate {
+fn thursday_7am() -> chrono::NaiveDate {
+    upcoming_weekday(chrono::Weekday::Thu, 7, 0)
+}
+
+fn thursday_630pm() -> chrono::NaiveDate {
+    upcoming_weekday(chrono::Weekday::Thu, 18, 30)
+}
+
+fn friday_10am() -> chrono::NaiveDate {
+    upcoming_weekday(chrono::Weekday::Fri, 10, 0)
+}
+
+fn friday_2pm() -> chrono::NaiveDate {
+    upcoming_weekday(chrono::Weekday::Fri, 14, 0)
+}
+
+/// A later Friday: a bare "friday" said on a Friday ("push it to friday")
+/// means next week (today would be "today").
+fn later_friday() -> chrono::NaiveDate {
     use chrono::Datelike;
     let mut d = today() + Duration::days(1);
     while d.weekday() != chrono::Weekday::Fri {
@@ -1232,14 +1247,14 @@ async fn real_sessions_end_in_the_right_state() {
             vec![
                 (
                     "pls put dentist on my calendar for friday 2pm",
-                    has_event("dentist", next_friday, (14, 0)),
+                    has_event("dentist", friday_2pm, (14, 0)),
                 ),
                 ("whats the time", any()),
                 ("thx", any()),
                 ("how r u", any()),
                 (
                     "can you bump my dentist appt to 3:30",
-                    has_event("dentist", next_friday, (15, 30)),
+                    has_event("dentist", friday_2pm, (15, 30)),
                 ),
                 (
                     "set up a meeting with jo tmrw 10am",
@@ -1268,11 +1283,11 @@ async fn real_sessions_end_in_the_right_state() {
                 ),
                 (
                     "actually push it to friday",
-                    reminder_at("call mom", next_friday, (19, 0)),
+                    reminder_at("call mom", later_friday, (19, 0)),
                 ),
                 (
                     "rename it to call mom and dad",
-                    reminder_at("call mom and dad", next_friday, (19, 0)),
+                    reminder_at("call mom and dad", later_friday, (19, 0)),
                 ),
                 ("mark it done", reminder_done("call mom and dad")),
             ],
@@ -1286,7 +1301,7 @@ async fn real_sessions_end_in_the_right_state() {
                 ),
                 (
                     "remind me to pay rent on friday at 10am",
-                    reminder_at("pay rent", next_friday, (10, 0)),
+                    reminder_at("pay rent", friday_10am, (10, 0)),
                 ),
                 ("thanks", any()),
                 ("what time is it", any()),
@@ -1304,11 +1319,11 @@ async fn real_sessions_end_in_the_right_state() {
             vec![
                 (
                     "add gym to my calendar tuesday at 7am",
-                    events_at("gym", vec![(next_tuesday, (7, 0))]),
+                    events_at("gym", vec![(tuesday_7am, (7, 0))]),
                 ),
                 (
                     "add gym to my calendar thursday at 7am",
-                    events_at("gym", vec![(next_tuesday, (7, 0)), (next_thursday, (7, 0))]),
+                    events_at("gym", vec![(tuesday_7am, (7, 0)), (thursday_7am, (7, 0))]),
                 ),
                 ("thanks", any()),
                 ("what time is it", any()),
@@ -1316,11 +1331,11 @@ async fn real_sessions_end_in_the_right_state() {
                 // Which one? Nothing moves until it's clear.
                 (
                     "move the gym to 8am",
-                    events_at("gym", vec![(next_tuesday, (7, 0)), (next_thursday, (7, 0))]),
+                    events_at("gym", vec![(tuesday_7am, (7, 0)), (thursday_7am, (7, 0))]),
                 ),
                 (
                     "the thursday one",
-                    events_at("gym", vec![(next_tuesday, (7, 0)), (next_thursday, (8, 0))]),
+                    events_at("gym", vec![(tuesday_7am, (7, 0)), (thursday_7am, (8, 0))]),
                 ),
             ],
         ),
@@ -1329,7 +1344,7 @@ async fn real_sessions_end_in_the_right_state() {
             vec![
                 (
                     "add dentist to my calendar friday at 2pm",
-                    has_event("dentist", next_friday, (14, 0)),
+                    has_event("dentist", friday_2pm, (14, 0)),
                 ),
                 (
                     "add gym to my calendar tomorrow at 7 in the morning",
@@ -1337,11 +1352,11 @@ async fn real_sessions_end_in_the_right_state() {
                 ),
                 (
                     "move my dentist appointment to 4",
-                    has_event("dentist", next_friday, (16, 0)),
+                    has_event("dentist", friday_2pm, (16, 0)),
                 ),
                 (
                     "can u push the dentist thing back an hour",
-                    has_event("dentist", next_friday, (17, 0)),
+                    has_event("dentist", friday_2pm, (17, 0)),
                 ),
                 (
                     "actually make the gym one 8",
@@ -1349,7 +1364,7 @@ async fn real_sessions_end_in_the_right_state() {
                 ),
                 (
                     "rename the dentist one to dentist checkup",
-                    has_event("dentist checkup", next_friday, (17, 0)),
+                    has_event("dentist checkup", friday_2pm, (17, 0)),
                 ),
                 ("cancel the gym", no_event("gym")),
             ],
@@ -1387,20 +1402,20 @@ async fn real_sessions_end_in_the_right_state() {
                 ),
                 (
                     "hmm actually do thursday",
-                    event_on("piano", "work", next_thursday, (18, 30), (19, 30)),
+                    event_on("piano", "work", thursday_630pm, (18, 30), (19, 30)),
                 ),
                 // Not edits: the event stays put.
                 (
                     "how long do piano lessons usually take",
-                    event_on("piano", "work", next_thursday, (18, 30), (19, 30)),
+                    event_on("piano", "work", thursday_630pm, (18, 30), (19, 30)),
                 ),
                 (
                     "nice, i'm excited",
-                    event_on("piano", "work", next_thursday, (18, 30), (19, 30)),
+                    event_on("piano", "work", thursday_630pm, (18, 30), (19, 30)),
                 ),
                 (
                     "what's 15% of 84",
-                    event_on("piano", "work", next_thursday, (18, 30), (19, 30)),
+                    event_on("piano", "work", thursday_630pm, (18, 30), (19, 30)),
                 ),
             ],
         ),
@@ -1430,11 +1445,11 @@ async fn real_sessions_end_in_the_right_state() {
                 ),
                 (
                     "friday instead",
-                    event_on("piano practice", "work", next_friday, (19, 0), (20, 0)),
+                    event_on("piano practice", "work", later_friday, (19, 0), (20, 0)),
                 ),
                 (
                     "at 6:30",
-                    event_on("piano practice", "work", next_friday, (18, 30), (19, 30)),
+                    event_on("piano practice", "work", later_friday, (18, 30), (19, 30)),
                 ),
             ],
         ),
@@ -1443,7 +1458,7 @@ async fn real_sessions_end_in_the_right_state() {
             vec![
                 (
                     "ad yoga to my calender on wendesday at 7am",
-                    has_event("yoga", next_wednesday, (7, 0)),
+                    has_event("yoga", wednesday_7am, (7, 0)),
                 ),
                 ("whats on my calender wendesday", any()),
                 ("turn it up a little", volume_between(41, 70, false)),
@@ -1540,15 +1555,15 @@ async fn real_sessions_end_in_the_right_state() {
             vec![
                 (
                     "add dentist friday at 2pm",
-                    event_on("dentist", "home", next_friday, (14, 0), (15, 0)),
+                    event_on("dentist", "home", friday_2pm, (14, 0), (15, 0)),
                 ),
                 (
                     "remind me to leave 20 minutes before the dentist",
-                    reminder_starting_at("leave", next_friday, (13, 40)),
+                    reminder_starting_at("leave", friday_2pm, (13, 40)),
                 ),
                 (
                     "and remind me to buy floss 10 minutes after the dentist",
-                    reminder_starting_at("buy floss", next_friday, (15, 10)),
+                    reminder_starting_at("buy floss", friday_2pm, (15, 10)),
                 ),
             ],
         ),
