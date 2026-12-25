@@ -13,9 +13,7 @@ use std::path::{Path, PathBuf};
 
 use super::SysResult;
 
-// ---------------------------------------------------------------------------
 // Linux: desktop entries and /proc.
-// ---------------------------------------------------------------------------
 
 /// The keys of a `.desktop` file that say which process an app runs as.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -305,9 +303,7 @@ pub fn desktop_dirs(
     dirs
 }
 
-// ---------------------------------------------------------------------------
 // Windows: Get-Process output.
-// ---------------------------------------------------------------------------
 
 /// One process from `Get-Process`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

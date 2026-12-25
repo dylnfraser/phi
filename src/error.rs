@@ -1,6 +1,6 @@
 use std::{fmt, path::PathBuf};
 
-/// Unified error type for all Phi operations.
+/// Anything that can go wrong in Phi.
 #[derive(Debug)]
 pub enum PhiError {
     /// Network or HTTP client error while talking to an LLM backend.

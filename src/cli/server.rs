@@ -12,12 +12,12 @@ struct PromptPayload {
     query: String,
 }
 
-/// Runs a lightweight localhost HTTP/1.1 JSON server (`127.0.0.1:<port>`) so
-/// launchers, scripts, Apple Shortcuts, or Raycast can query Phi with <1ms local IPC overhead.
+/// Runs a small JSON server on localhost (`127.0.0.1:<port>`) so
+/// launchers, scripts, Apple Shortcuts, or Raycast can query Phi.
 ///
 /// Endpoints:
 /// - `GET  /health` -> `{"status":"ok"}`
-/// - `GET  /stats`  -> session latency & zero-LLM telemetry JSON
+/// - `GET  /stats`  -> session totals as JSON
 /// - `POST /prompt` -> `{"query":"..."}` -> `{"reply":"...","used_llm":false,"total_ms":1}`
 pub async fn run_http_server(model: &mut Model, port: u16) -> Result<(), PhiError> {
     let addr = format!("127.0.0.1:{port}");

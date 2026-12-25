@@ -34,7 +34,7 @@ pub enum VadEvent {
     SpeechEnd(Vec<i16>),
 }
 
-/// Zero-dependency RMS energy Voice Activity Detector for 16-bit PCM audio frames.
+/// Detects speech by RMS energy in 16-bit PCM audio frames.
 pub struct VadDetector {
     config: VadConfig,
     in_speech: bool,
@@ -191,7 +191,7 @@ impl WakeWordDetector {
 
         for phrase in &self.phrases {
             if let Some(after_lower) = lower.strip_prefix(phrase.as_str()) {
-                // Ensure word boundary after the wake phrase.
+                // "philosophy" isn't "phi".
                 if let Some(first_ch) = after_lower.chars().next()
                     && first_ch.is_alphanumeric()
                 {

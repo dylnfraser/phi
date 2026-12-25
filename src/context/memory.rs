@@ -77,8 +77,7 @@ impl MemoryEntry {
     }
 }
 
-/// Backward-compatible deserialization wrapper so legacy `"key": "value"` JSON
-/// files load seamlessly alongside rich [`MemoryEntry`] records.
+/// Accepts both [`MemoryEntry`] records and the older plain `"key": "value"` form.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum RawMemoryValue {
@@ -86,12 +85,11 @@ enum RawMemoryValue {
     Legacy(String),
 }
 
-/// Persistent, thread-safe, tiered ambient memory store backed by atomic JSON
-/// persistence (default `~/.config/phi/memory.json`).
+/// Memories, saved as JSON and written atomically (default `~/.config/phi/memory.json`).
 ///
-/// - `Core` memories stay pinned in the static leading system prompt (KV-cache friendly).
-/// - `Normal` and `Ephemeral` memories are retrieved on-demand via zero-LLM
-///   relevance + recency-decay scoring, and auto-pruned once expired.
+/// - `Core` memories are always in the system prompt.
+/// - `Normal` and `Ephemeral` memories are looked up when relevant, favoring
+///   recent ones, and dropped once they expire.
 #[derive(Clone)]
 pub struct MemoryStore {
     path: PathBuf,
@@ -321,8 +319,8 @@ impl MemoryStore {
             .collect()
     }
 
-    /// Zero-LLM relevance + recency-decay retrieval over non-`Core`, non-expired
-    /// memories. Updates `last_accessed_at` and `access_count` for returned hits.
+    /// Finds the unexpired, non-`Core` memories most relevant to `query`,
+    /// favoring recent ones. Updates `last_accessed_at` and `access_count` for returned hits.
     pub fn retrieve_relevant(&self, query: &str, top_k: usize) -> Vec<(String, String)> {
         self.retrieve_relevant_at(query, top_k, now_unix())
     }

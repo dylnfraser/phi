@@ -4,7 +4,7 @@ use serde_json::json;
 
 use crate::tools::{ToolCall, ToolExecution, ToolOutput};
 
-/// Outcome of the deterministic zero-LLM pre-router (Tier -1 / Tier 0).
+/// What the fast router decided.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FastRoute {
     /// Answered completely without waking Needle or the LLM (e.g. current time/date).
@@ -13,11 +13,8 @@ pub enum FastRoute {
     ToolCalls(Vec<ToolCall>),
 }
 
-/// Zero-LLM, sub-millisecond deterministic intent router for unambiguous,
-/// high-frequency Siri commands.
-///
-/// Running this before Needle and the main LLM saves battery, cuts latency to
-/// <1ms, and guarantees 100% precision on exact commands.
+/// Matches common commands by pattern, before Needle or the LLM gets involved.
+/// Returns `None` for anything it isn't sure about.
 pub fn try_fast_route(query: &str) -> Option<FastRoute> {
     let expanded = expand_shorthand(query);
     let trimmed = expanded.trim();

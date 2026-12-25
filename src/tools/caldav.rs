@@ -32,9 +32,7 @@ use crate::{
     },
 };
 
-// ---------------------------------------------------------------------------
 // Configuration
-// ---------------------------------------------------------------------------
 
 /// CalDAV connection settings.
 #[derive(Clone, Default)]
@@ -69,9 +67,7 @@ impl fmt::Debug for CalDavConfig {
     }
 }
 
-// ---------------------------------------------------------------------------
 // iCalendar parsing & building
-// ---------------------------------------------------------------------------
 
 /// One content line of an iCalendar component (`NAME;PARAM=V:value`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -740,9 +736,7 @@ pub fn single_event<T>(
     }
 }
 
-// ---------------------------------------------------------------------------
 // WebDAV multistatus parsing
-// ---------------------------------------------------------------------------
 
 /// One resource from a `207 Multi-Status` response.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -891,9 +885,7 @@ pub fn resolve_href(collection_url: &str, href: &str) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
 // HTTP client
-// ---------------------------------------------------------------------------
 
 struct DavClient {
     http: Client,
@@ -1310,9 +1302,7 @@ fn best_match<'a>(
     Some((&resources[*idx], title.clone()))
 }
 
-// ---------------------------------------------------------------------------
 // Tools
-// ---------------------------------------------------------------------------
 
 /// Calendar events over CalDAV (same id, schema, and replies as the Apple calendar tool).
 pub struct CalDavCalendarTool {

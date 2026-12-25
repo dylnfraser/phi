@@ -434,7 +434,7 @@ const DEFAULT_MAX_CORE_MEMORIES: usize = 15;
 const DEFAULT_RETRIEVED_MEMORIES: usize = 5;
 const DEFAULT_NEEDLE_WEIGHTS: &str = "weights/needle3.cact";
 
-/// Per-turn latency and execution path telemetry.
+/// How long a turn took and which path it went through.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TurnMetrics {
     pub total_ms: u64,
@@ -480,7 +480,7 @@ impl ToolUse {
     }
 }
 
-/// Cumulative session latency and zero-LLM battery-savings telemetry.
+/// Totals for the session: turns, time, and how many skipped the LLM.
 #[derive(Clone, Debug, Default)]
 pub struct SessionStats {
     pub total_turns: u64,
@@ -905,7 +905,7 @@ impl Model {
         self.needle.tool_names()
     }
 
-    /// Returns cumulative session latency & zero-LLM telemetry.
+    /// Returns the totals for this session.
     /// When enabled, instant tool answers (calendar, timers, math, ...) are handed
     /// to the LLM to phrase as a natural reply instead of being returned verbatim.
     /// Falls back to the raw answer if the LLM is unreachable.
@@ -1106,7 +1106,7 @@ impl Model {
 
     /// Runs tool routing and, when the query is headed for Needle (likely ending at
     /// the LLM), fetches live context and prefills the LLM's KV cache at the same
-    /// time. Fast-routed queries skip both so instant answers stay zero-LLM.
+    /// time. Fast-routed queries skip both so instant answers never touch the LLM.
     async fn tools_and_context(
         &self,
         req: &str,
@@ -2413,8 +2413,8 @@ impl Model {
         self.undo_stack.drain(..excess);
     }
 
-    /// Sends `req` through zero-LLM fast routing, conversation-aware Needle routing
-    /// (with bounded multi-step chaining), and—only when needed—the LLM backend.
+    /// Tries the fast router, then Needle (which can chain a few steps), and
+    /// calls the LLM only if it's still needed.
     /// What Phi does with facts said in passing (default: nothing). Needs a
     /// memory store and the `memory` tool.
     pub fn with_memory_autosave(mut self, mode: crate::context::facts::Autosave) -> Self {
@@ -3431,7 +3431,7 @@ fn split_chained_steps(req: &str, max_hops: usize) -> Vec<&str> {
     vec![req]
 }
 
-/// Fast zero-dependency token count heuristic (~4 bytes per token + per-message framing).
+/// Rough token count: about 4 bytes per token, plus a little per message.
 pub fn estimate_tokens(text: &str) -> usize {
     text.len().div_ceil(4) + 4
 }

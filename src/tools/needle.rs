@@ -65,9 +65,9 @@ pub struct NeedleConfig {
     /// v3: skip Needle entirely when no tool shares any keyword with the query
     /// (chit-chat like "tell me a joke"), handing straight to the LLM.
     pub skip_unmatched_queries: bool,
-    /// Skip Needle inference entirely for trivial greetings/acknowledgements (Tier -1).
+    /// Skip Needle inference for greetings and acknowledgements ("hi", "thanks").
     pub skip_trivial_queries: bool,
-    /// Run zero-LLM deterministic pattern router before Needle for unambiguous commands
+    /// Try the pattern router before Needle for unambiguous commands
     /// (time/date, math, timers, volume, media, simple calendar/reminders).
     pub enable_fast_router: bool,
 }
@@ -104,13 +104,13 @@ enum NeedleBackend {
 /// Lightweight local tool router powered by Needle 3 (`V3Engine`), with
 /// transparent fallback for legacy Needle 2 `.cact` containers.
 ///
-/// Key optimizations:
-/// - **Needle 3 Int8 KV cache** (`KvPrecision::Int8`) for low-RAM/mid-end CPUs.
-/// - **Current date/time context injection** into Needle's system prompt.
-/// - **Confidence gating** via `V3Engine::confidence_for` to suppress false-positive tool calls.
-/// - **Constrained & capped generation** (`constrain: true`, `max_new_tokens: 96`).
-/// - **Tier -1 trivial pre-filter**: bypasses Needle for simple greetings/acknowledgements.
-/// - **Non-blocking & concurrent**: runs inference on `spawn_blocking` and executes
+/// How it stays fast and accurate:
+/// - Needle 3 Int8 KV cache (`KvPrecision::Int8`) for low-RAM/mid-end CPUs.
+/// - Current date/time context injection into Needle's system prompt.
+/// - Confidence gating via `V3Engine::confidence_for` to suppress false-positive tool calls.
+/// - Constrained & capped generation (`constrain: true`, `max_new_tokens: 96`).
+/// - Trivial pre-filter: bypasses Needle for simple greetings/acknowledgements.
+/// - Non-blocking & concurrent: runs inference on `spawn_blocking` and executes
 ///   multiple matched tools concurrently.
 pub struct Needle {
     tools: BTreeMap<String, Arc<dyn Tool>>,
@@ -1684,7 +1684,7 @@ fn rank_tools_by_query(
 }
 
 /// Returns `true` for short conversational greetings/acknowledgements that never
-/// require waking the Needle neural router (Tier -1 pre-filter).
+/// require waking the Needle neural router.
 /// Tools whose parameter descriptions carry formats Needle needs ("YYYY-MM-DD
 /// HH:MM", seconds, snake_case keys), kept even in compact mode.
 const KEEP_PARAM_DOCS: &[&str] = &["calendar", "reminders", "timer", "memory"];

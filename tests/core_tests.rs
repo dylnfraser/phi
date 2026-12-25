@@ -306,7 +306,7 @@ async fn model_builds_kv_cache_friendly_messages_and_avoids_noise() {
     assert_eq!(calls.len(), 1);
     let msgs = &calls[0];
 
-    // Strict [System, User] alternation — no trailing System messages and no "no tool found" noise.
+    // Strict [System, User] alternation: no trailing System messages and no "no tool found" noise.
     assert_eq!(msgs.len(), 2);
     assert_eq!(msgs[0].role, Role::System);
     assert_eq!(
@@ -335,14 +335,14 @@ async fn model_history_is_transactional_and_trimmed_by_sliding_window() {
     model.prompt("turn 1").await.unwrap();
     assert_eq!(model.history().len(), 2);
 
-    // Turn 2 fails — history must remain clean with no orphaned User message.
+    // Turn 2 fails: history must remain clean with no orphaned User message.
     backend.set_fail_next(true);
     let err = model.prompt("turn 2 failed").await;
     assert!(matches!(err, Err(PhiError::ApiStatus { status: 503, .. })));
     assert_eq!(model.history().len(), 2);
     assert_eq!(model.history()[0].content, "turn 1");
 
-    // Turn 2 & Turn 3 succeed — sliding window caps history at 4 messages (2 pairs).
+    // Turn 2 & Turn 3 succeed: sliding window caps history at 4 messages (2 pairs).
     model.prompt("turn 2").await.unwrap();
     model.prompt("turn 3").await.unwrap();
     assert_eq!(model.history().len(), 4);

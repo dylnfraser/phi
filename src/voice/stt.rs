@@ -103,7 +103,7 @@ impl SttProvider for WhisperCliStt {
 /// Low-latency persistent HTTP Speech-to-Text provider targeting `whisper-server`
 /// (from `whisper.cpp`, e.g. `whisper-server -m weights/ggml-base.en.bin --port 8178`).
 ///
-/// Eliminates the 0.5–2s per-utterance model reload overhead of `whisper-cli`.
+/// Saves the 0.5-2 s `whisper-cli` spends reloading the model each time.
 #[derive(Clone)]
 pub struct WhisperServerStt {
     client: Client,
@@ -138,8 +138,8 @@ impl WhisperServerStt {
         self
     }
 
-    /// Uploads raw WAV bytes to `whisper-server` using a lightweight zero-dep
-    /// `multipart/form-data` payload and returns the cleaned transcript.
+    /// Uploads raw WAV bytes to `whisper-server` as
+    /// `multipart/form-data` and returns the cleaned transcript.
     pub async fn transcribe_wav_bytes(&self, wav_bytes: &[u8]) -> Result<String, PhiError> {
         let boundary = "----phiWhisperBoundary7MA4YWxkTrZu0gW";
         let body = build_whisper_multipart_body(boundary, wav_bytes);

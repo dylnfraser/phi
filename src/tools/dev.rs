@@ -114,7 +114,7 @@ impl ShellTool {
             if let Some(handler) = handler {
                 return handler(cmd);
             }
-            eprint!("phi wants to run: `{cmd}` — allow? [y/N]: ");
+            eprint!("phi wants to run: `{cmd}`. allow? [y/N]: ");
             let _ = io::stderr().flush();
             let mut line = String::new();
             io::stdin().read_line(&mut line).is_ok()

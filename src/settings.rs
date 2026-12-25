@@ -56,7 +56,7 @@ pub const SETTINGS: &[SettingSpec] = &[
         "Conversation",
         Bool,
         true,
-        "Have the LLM phrase instant answers from data-heavy tools (calendar, reminders, ...) as natural replies. Off: raw, zero-LLM answers.",
+        "Have the LLM phrase instant answers from data-heavy tools (calendar, reminders, ...) as natural replies. Off: raw answers, no LLM.",
     ),
     spec(
         "conversational_tools",

@@ -490,7 +490,7 @@ mod macos_tap {
                     if tap.is_null() {
                         drop(Box::from_raw(ctx));
                         let _ = init_tx.send(Err(
-                            "CGEventTapCreate returned null — grant Accessibility permission to Phi in macOS System Settings".to_owned(),
+                            "CGEventTapCreate returned null; grant Accessibility permission to Phi in macOS System Settings".to_owned(),
                         ));
                         return;
                     }

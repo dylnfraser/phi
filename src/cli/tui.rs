@@ -154,9 +154,7 @@ pub async fn run_tui(
     result
 }
 
-// ---------------------------------------------------------------------------
 // Worker: owns the model; everything that can block lives here.
-// ---------------------------------------------------------------------------
 
 struct Session {
     model: Model,
@@ -496,9 +494,7 @@ fn reanchor<B: Backend>(terminal: &mut Terminal<B>) -> Result<(), B::Error> {
     terminal.resize(Rect::new(0, 0, size.width, size.height))
 }
 
-// ---------------------------------------------------------------------------
 // Command menu.
-// ---------------------------------------------------------------------------
 
 /// One row of the `/` menu.
 #[derive(Clone, Debug, PartialEq)]
@@ -663,9 +659,7 @@ fn menu_items(input: &str, status: &Status) -> Vec<MenuItem> {
         .collect()
 }
 
-// ---------------------------------------------------------------------------
 // Settings editor.
-// ---------------------------------------------------------------------------
 
 #[derive(Default)]
 struct Editor {
@@ -711,9 +705,7 @@ impl Editor {
     }
 }
 
-// ---------------------------------------------------------------------------
 // UI state and rendering.
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Who {
