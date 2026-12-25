@@ -4,20 +4,20 @@ use std::{
     sync::Arc,
 };
 
-use fern::{
-    FernConfig, FernError, MemoryStore, Model, Needle, OpenAiCompatBackend, SentenceChunker,
+use phi::{
+    MemoryStore, Model, Needle, OpenAiCompatBackend, PhiConfig, PhiError, SentenceChunker,
     SttProvider, TtsEngine, WakeWordDetector, WhisperCliStt, WhisperServerStt, build_tools,
     cli::theme::{self, accent, muted},
     doctor_report, probe_endpoint, run_http_server, run_repl, start_trigger,
 };
 
 // Usage descriptions macOS requires before prompting for Calendar/Reminders access.
-#[cfg(all(fern_macos, feature = "eventkit"))]
+#[cfg(all(phi_macos, feature = "eventkit"))]
 embed_plist::embed_info_plist!("../Info.plist");
 
-/// Fern's persona: a warm, quick friend texting back. Kept short so it stays in
+/// Phi's persona: a warm, quick friend texting back. Kept short so it stays in
 /// the cached prompt prefix and small models actually follow it.
-const SYSTEM_PROMPT: &str = "you are fern, the user's personal assistant, living on their computer. \
+const SYSTEM_PROMPT: &str = "you are phi, the user's personal assistant, living on their computer. \
 talk like a sharp, warm friend texting back: lowercase, plain text, usually one or two short sentences. \
 answer first. skip greetings, filler, and sign-offs; don't announce what you're doing or recap the question. \
 be easygoing and lightly dry when it fits, never forced or over-eager. no emojis unless the user uses them first. \
@@ -33,18 +33,18 @@ don't flatter or over-agree. if asked what you are, keep it light and don't name
 #[tokio::main]
 async fn main() {
     if let Err(err) = run().await {
-        eprintln!("{}{err}", fern::cli::theme::error_prefix());
+        eprintln!("{}{err}", phi::cli::theme::error_prefix());
         std::process::exit(1);
     }
 }
 
-async fn run() -> Result<(), FernError> {
+async fn run() -> Result<(), PhiError> {
     // JSON Schema for the settings file (editor autocomplete/validation).
     if env::args().nth(1).as_deref() == Some("--config-schema") {
-        println!("{:#}", fern::settings::json_schema());
+        println!("{:#}", phi::settings::json_schema());
         return Ok(());
     }
-    let config = FernConfig::load()?;
+    let config = PhiConfig::load()?;
     theme::set_mode(config.theme);
     let mut args: Vec<String> = env::args().skip(1).collect();
     // `--plain` forces the line-based REPL even in a terminal.
@@ -62,25 +62,25 @@ async fn run() -> Result<(), FernError> {
             let mark = if ok { "ok" } else { "--" };
             report.push_str(&format!("  {mark} tool server reachable\n"));
         }
-        print!("{}", fern::cli::style_report(&report));
+        print!("{}", phi::cli::style_report(&report));
         return Ok(());
     }
 
     let memory = MemoryStore::load(&config.memory_path)?;
     let backend = OpenAiCompatBackend::new(config.to_backend_config())?;
-    let tool_backend: Option<Arc<dyn fern::LlmBackend>> = match config.to_tool_backend_config() {
+    let tool_backend: Option<Arc<dyn phi::LlmBackend>> = match config.to_tool_backend_config() {
         Some(cfg) => Some(Arc::new(OpenAiCompatBackend::new(cfg)?)),
         None => None,
     };
     let mut needle = Needle::load_with_config(&config.weights_path, config.to_needle_config())?;
     if config.screen_context {
-        needle = needle.with_screen(Arc::new(fern::context::screen::FrontApp::new(
+        needle = needle.with_screen(Arc::new(phi::context::screen::FrontApp::new(
             config.screen_context_exclude.clone(),
         )));
     }
     let learned_path = config.memory_path.with_file_name("learned_examples.json");
     if config.learn_from_log {
-        needle = needle.with_learned(fern::tools::learned::Learned::load(&learned_path));
+        needle = needle.with_learned(phi::tools::learned::Learned::load(&learned_path));
     }
     match config.semantic_embedder() {
         Some(Ok(embedder)) => needle = needle.with_embedder(embedder),
@@ -108,9 +108,9 @@ async fn run() -> Result<(), FernError> {
         model = model.with_learning(learned_path);
     }
 
-    // Live context providers (TTL-cached; see `fern::context::system`).
+    // Live context providers (TTL-cached; see `phi::context::system`).
     let (providers, unknown) =
-        fern::context::system::build_providers(&config.effective_context_providers());
+        phi::context::system::build_providers(&config.effective_context_providers());
     for name in unknown {
         eprintln!(
             "{}",
@@ -124,7 +124,7 @@ async fn run() -> Result<(), FernError> {
         model.add_dynamic(provider);
     }
 
-    // Register the configured toolsets (see `fern::toolsets`).
+    // Register the configured toolsets (see `phi::toolsets`).
     let workdir = env::current_dir().unwrap_or_else(|_| ".".into());
     let (tools, skipped) = build_tools(&config, &memory, workdir);
     for name in skipped {
@@ -149,7 +149,7 @@ async fn run() -> Result<(), FernError> {
             &config.caramel_quality,
         );
     }
-    // Prefer persistent whisper-server when FERN_WHISPER_URL is set (eliminates cold model reloads).
+    // Prefer persistent whisper-server when PHI_WHISPER_URL is set (eliminates cold model reloads).
     let stt: Box<dyn SttProvider> = match &config.whisper_server_url {
         Some(url) => Box::new(WhisperServerStt::new(url)?),
         None => Box::new(WhisperCliStt::new(&config.whisper_model_path)),
@@ -165,7 +165,7 @@ async fn run() -> Result<(), FernError> {
         model.tool_warmer().warm_all();
     }
 
-    // Optional localhost HTTP server mode for launchers, scripts & Shortcuts (`fern --serve [port]`).
+    // Optional localhost HTTP server mode for launchers, scripts & Shortcuts (`phi --serve [port]`).
     if args.first().map(String::as_str) == Some("--serve") {
         let port = args
             .get(1)
@@ -174,11 +174,11 @@ async fn run() -> Result<(), FernError> {
         return run_http_server(&mut model, port).await;
     }
 
-    // One voice turn, then exit: bind `fern --listen` to a desktop shortcut where
+    // One voice turn, then exit: bind `phi --listen` to a desktop shortcut where
     // global hotkeys aren't available (e.g. Wayland).
     if args.first().map(String::as_str) == Some("--listen") {
         let raw = stt.listen_once().await?;
-        let query = WakeWordDetector::default_fern()
+        let query = WakeWordDetector::default_phi()
             .strip_wake_word(&raw)
             .unwrap_or(raw);
         if query.trim().is_empty() {
@@ -206,10 +206,10 @@ async fn run() -> Result<(), FernError> {
     // Voice daemon: global hotkey on macOS/Linux (X11)/Windows, or Enter as a fallback.
     if args.first().map(String::as_str) == Some("--daemon") {
         let (trigger, how) = start_trigger(config.hotkey.as_deref());
-        let wake = WakeWordDetector::default_fern();
+        let wake = WakeWordDetector::default_phi();
         println!(
             "{}{}",
-            theme::paint_bold("✦ fern", accent()),
+            theme::paint_bold("✦ phi", accent()),
             theme::paint(&format!("  ·  voice ready  ·  {how} to speak"), muted())
         );
 
@@ -247,7 +247,7 @@ async fn run() -> Result<(), FernError> {
         }
     }
 
-    // Single-shot mode if arguments were passed (`fern "what is 15% of 42?"`), else REPL.
+    // Single-shot mode if arguments were passed (`phi "what is 15% of 42?"`), else REPL.
     if !args.is_empty() {
         let query = args.join(" ");
         let mut chunker = SentenceChunker::new();
@@ -279,9 +279,9 @@ async fn run() -> Result<(), FernError> {
         if !plain
             && io::stdin().is_terminal()
             && io::stdout().is_terminal()
-            && fern::cli::tui::terminal_supported()
+            && phi::cli::tui::terminal_supported()
         {
-            return fern::cli::tui::run_tui(
+            return phi::cli::tui::run_tui(
                 model,
                 memory,
                 config.clone(),

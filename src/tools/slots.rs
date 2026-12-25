@@ -1,7 +1,7 @@
 //! Filling in a tool's arguments from the user's words, by the kind of value
 //! each parameter holds (see [`ParamKind`]) instead of by per-tool patterns.
 //!
-//! Exact values go first, each through Fern's own parsers: the calendar name,
+//! Exact values go first, each through Phi's own parsers: the calendar name,
 //! dates and times, durations, numbers, and listed choices. What's left of the
 //! request then fills places ("in chicago") and text such as titles, songs,
 //! and search words, after removing the words people use to ask for the tool.
@@ -242,7 +242,7 @@ impl Phrasing {
 }
 
 /// Text as it's read for arguments: shorthand spelled out ("tmr" ->
-/// "tomorrow"), without "please" or "hey fern".
+/// "tomorrow"), without "please" or "hey phi".
 fn prepare(text: &str) -> String {
     expand_shorthand(strip_politeness(text.trim()))
 }

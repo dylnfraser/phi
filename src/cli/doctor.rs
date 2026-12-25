@@ -1,10 +1,10 @@
-//! `fern --doctor`: reports what Fern can do on this machine (compiled features,
+//! `phi --doctor`: reports what Phi can do on this machine (compiled features,
 //! toolsets, OS helpers found on `PATH`, OCR/TTS/hotkey choices, LLM server).
 
 use std::{fmt::Write, time::Duration};
 
 use crate::{
-    FernConfig,
+    PhiConfig,
     apple::{eventkit, vision},
     platform::{Os, which},
     system::default_backend,
@@ -65,15 +65,15 @@ fn helper_commands(os: Os) -> &'static [(&'static str, &'static [&'static str])]
 }
 
 /// Builds the doctor report. `llm_reachable` is the result of probing the endpoint.
-pub fn doctor_report(config: &FernConfig, llm_reachable: Option<bool>) -> String {
+pub fn doctor_report(config: &PhiConfig, llm_reachable: Option<bool>) -> String {
     let os = Os::current();
     let mut out = String::new();
     let mark = |ok: bool| if ok { "ok " } else { "-- " };
 
-    let _ = writeln!(out, "fern doctor ({})", os.name());
+    let _ = writeln!(out, "phi doctor ({})", os.name());
     let _ = writeln!(out, "\nbuild features");
     for (name, on) in [
-        ("macos", cfg!(fern_macos)),
+        ("macos", cfg!(phi_macos)),
         ("eventkit", eventkit::AVAILABLE),
         ("vision", vision::AVAILABLE),
         ("hotkey", cfg!(feature = "hotkey")),
@@ -201,10 +201,10 @@ pub fn doctor_report(config: &FernConfig, llm_reachable: Option<bool>) -> String
     out
 }
 
-/// "what fern can do here": every registered tool and its actions, with notes
+/// "what phi can do here": every registered tool and its actions, with notes
 /// on which calendar/reminders backend is in use and what it supports.
-fn capabilities(config: &FernConfig, out: &mut String) {
-    let _ = writeln!(out, "\nwhat fern can do here");
+fn capabilities(config: &PhiConfig, out: &mut String) {
+    let _ = writeln!(out, "\nwhat phi can do here");
     let memory = match crate::MemoryStore::load(&config.memory_path) {
         Ok(memory) => memory,
         Err(err) => {

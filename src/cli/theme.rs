@@ -1,4 +1,4 @@
-//! Fern's terminal palette, shared by the full-screen UI and the plain
+//! Phi's terminal palette, shared by the full-screen UI and the plain
 //! line-based output (REPL, `--doctor`, voice modes).
 //!
 //! Colors are defined once as RGB, in a dark and a light variant. Terminals
@@ -19,7 +19,7 @@ pub type Rgb = (u8, u8, u8);
 /// One set of colors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {
-    /// Fern green: the brand color (assistant marker, prompt, highlights).
+    /// Phi green: the brand color (assistant marker, prompt, highlights).
     pub accent: Rgb,
     /// Cool blue for the user's side and choice values.
     pub accent_alt: Rgb,

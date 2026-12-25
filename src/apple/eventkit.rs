@@ -6,7 +6,7 @@
 use chrono::NaiveDateTime;
 
 /// Whether native EventKit support was compiled in.
-pub const AVAILABLE: bool = cfg!(all(fern_macos, feature = "eventkit"));
+pub const AVAILABLE: bool = cfg!(all(phi_macos, feature = "eventkit"));
 
 /// Fields for a new calendar event.
 #[derive(Clone, Debug)]
@@ -264,7 +264,7 @@ pub fn single_match<T>(
     }
 }
 
-#[cfg(all(fern_macos, feature = "eventkit"))]
+#[cfg(all(phi_macos, feature = "eventkit"))]
 mod imp {
     use chrono::{DateTime, Duration, Local, NaiveDateTime, TimeZone};
     use eventkit::{
@@ -624,7 +624,7 @@ mod imp {
     }
 }
 
-#[cfg(not(all(fern_macos, feature = "eventkit")))]
+#[cfg(not(all(phi_macos, feature = "eventkit")))]
 mod imp {
     use chrono::NaiveDateTime;
 

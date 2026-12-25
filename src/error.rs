@@ -1,8 +1,8 @@
 use std::{fmt, path::PathBuf};
 
-/// Unified error type for all Fern operations.
+/// Unified error type for all Phi operations.
 #[derive(Debug)]
-pub enum FernError {
+pub enum PhiError {
     /// Network or HTTP client error while talking to an LLM backend.
     Http(reqwest::Error),
     /// Non-success HTTP status returned by the LLM backend.
@@ -28,7 +28,7 @@ pub enum FernError {
     Io(std::io::Error),
 }
 
-impl fmt::Display for FernError {
+impl fmt::Display for PhiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Http(err) => write!(f, "http error: {err}"),
@@ -38,7 +38,7 @@ impl fmt::Display for FernError {
             Self::EmptyResponse => write!(f, "llm backend returned an empty response"),
             Self::BackendUnreachable(endpoint) => write!(
                 f,
-                "can't reach the llm server at {endpoint}; is llama-server running? (`fern --doctor` checks)"
+                "can't reach the llm server at {endpoint}; is llama-server running? (`phi --doctor` checks)"
             ),
             Self::StreamInterrupted(reason) => {
                 write!(f, "llm reply was cut off ({reason}); try again")
@@ -60,7 +60,7 @@ impl fmt::Display for FernError {
     }
 }
 
-impl std::error::Error for FernError {
+impl std::error::Error for PhiError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Http(err) => Some(err),
@@ -77,25 +77,25 @@ impl std::error::Error for FernError {
     }
 }
 
-impl From<reqwest::Error> for FernError {
+impl From<reqwest::Error> for PhiError {
     fn from(err: reqwest::Error) -> Self {
         Self::Http(err)
     }
 }
 
-impl From<tokio::task::JoinError> for FernError {
+impl From<tokio::task::JoinError> for PhiError {
     fn from(err: tokio::task::JoinError) -> Self {
         Self::TaskJoin(err)
     }
 }
 
-impl From<serde_json::Error> for FernError {
+impl From<serde_json::Error> for PhiError {
     fn from(err: serde_json::Error) -> Self {
         Self::Serialization(err)
     }
 }
 
-impl From<std::io::Error> for FernError {
+impl From<std::io::Error> for PhiError {
     fn from(err: std::io::Error) -> Self {
         Self::Io(err)
     }

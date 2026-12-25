@@ -1,11 +1,11 @@
-//! The last list of events or reminders Fern showed, so "cancel the second
+//! The last list of events or reminders Phi showed, so "cancel the second
 //! one" or "mark the first one done" can name an item by its place in it.
 
 use std::sync::Mutex;
 
 use chrono::NaiveDateTime;
 
-/// An item of a list Fern showed.
+/// An item of a list Phi showed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listed {
     pub title: String,
@@ -113,7 +113,7 @@ pub fn reference_in(text: &str) -> Option<String> {
     })
 }
 
-/// The tool whose list Fern showed last, and the item `reference` names.
+/// The tool whose list Phi showed last, and the item `reference` names.
 pub fn last_item(reference: &str) -> Option<(String, Listed)> {
     let tool = LAST_LIST
         .lock()

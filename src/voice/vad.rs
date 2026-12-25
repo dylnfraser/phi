@@ -1,6 +1,6 @@
 use std::{fs::File, io::Write, path::Path};
 
-use crate::error::FernError;
+use crate::error::PhiError;
 
 /// Configuration for the RMS energy-based [`VadDetector`].
 #[derive(Clone, Debug)]
@@ -124,7 +124,7 @@ pub fn write_wav_i16(
     path: impl AsRef<Path>,
     samples: &[i16],
     sample_rate: u32,
-) -> Result<(), FernError> {
+) -> Result<(), PhiError> {
     let data_bytes = (samples.len() * 2) as u32;
     let riff_size = 36 + data_bytes;
     let byte_rate = sample_rate * 2;
@@ -150,7 +150,7 @@ pub fn write_wav_i16(
     Ok(())
 }
 
-/// Detects configurable wake phrases (e.g. `"Hey Fern"`) in transcripts and strips
+/// Detects configurable wake phrases (e.g. `"Hey Phi"`) in transcripts and strips
 /// the wake prefix to extract the actual user command.
 #[derive(Clone, Debug)]
 pub struct WakeWordDetector {
@@ -158,9 +158,12 @@ pub struct WakeWordDetector {
 }
 
 impl WakeWordDetector {
-    /// Creates a wake-word detector with default Fern wake phrases.
-    pub fn default_fern() -> Self {
-        Self::new(["hey fern", "okay fern", "ok fern", "hi fern", "fern"])
+    /// Creates a wake-word detector with default Phi wake phrases.
+    pub fn default_phi() -> Self {
+        // Whisper often hears "phi" as "fi" or "fie".
+        Self::new([
+            "hey phi", "okay phi", "ok phi", "hi phi", "phi", "hey fi", "hey fie",
+        ])
     }
 
     pub fn new<I, S>(phrases: I) -> Self
@@ -173,7 +176,7 @@ impl WakeWordDetector {
             .map(|p| p.into().trim().to_ascii_lowercase())
             .filter(|p| !p.is_empty())
             .collect();
-        // Match longest phrase first so "hey fern" wins over "fern".
+        // Match longest phrase first so "hey phi" wins over "phi".
         normalized.sort_by_key(|a| std::cmp::Reverse(a.len()));
         Self {
             phrases: normalized,
@@ -208,6 +211,6 @@ impl WakeWordDetector {
 
 impl Default for WakeWordDetector {
     fn default() -> Self {
-        Self::default_fern()
+        Self::default_phi()
     }
 }

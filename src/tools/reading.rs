@@ -1,10 +1,10 @@
 //! Reading the web: whole pages (`read_page`) and news headlines from feeds
-//! (`news`). Both return text from outside, which Fern shows the model as
+//! (`news`). Both return text from outside, which Phi shows the model as
 //! reference material only (see the `external` manifest flag).
 //!
 //! Pages are fetched only from public http(s) addresses: local and private
 //! addresses are refused before connecting and after every redirect, so a
-//! page can't steer Fern at services on this machine or its network.
+//! page can't steer Phi at services on this machine or its network.
 
 use std::{
     net::{IpAddr, ToSocketAddrs},
@@ -169,7 +169,7 @@ fn reading_client_builder() -> reqwest::ClientBuilder {
     Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(12))
-        .user_agent("Mozilla/5.0 (compatible; fern-assistant/0.1)")
+        .user_agent("Mozilla/5.0 (compatible; phi-assistant/0.1)")
         // Redirects are followed by `fetch_text`, which checks and pins
         // each hop like the first address.
         .redirect(redirect::Policy::none())
@@ -556,7 +556,7 @@ pub fn one_per_site(links: Vec<(String, String)>, max: usize) -> Vec<(String, St
 }
 
 /// The `n` paragraphs of `page` that best answer `question`, in page
-/// order: by meaning when Fern has its embedder (plus a little for shared
+/// order: by meaning when Phi has its embedder (plus a little for shared
 /// words), else by shared words (none if nothing matches).
 pub fn best_passages(page: &Page, question: &str, n: usize) -> Vec<String> {
     best_passages_with(

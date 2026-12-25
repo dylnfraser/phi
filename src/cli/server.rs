@@ -5,7 +5,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-use crate::{FernError, Model};
+use crate::{Model, PhiError};
 
 #[derive(Deserialize)]
 struct PromptPayload {
@@ -13,16 +13,16 @@ struct PromptPayload {
 }
 
 /// Runs a lightweight localhost HTTP/1.1 JSON server (`127.0.0.1:<port>`) so
-/// launchers, scripts, Apple Shortcuts, or Raycast can query Fern with <1ms local IPC overhead.
+/// launchers, scripts, Apple Shortcuts, or Raycast can query Phi with <1ms local IPC overhead.
 ///
 /// Endpoints:
 /// - `GET  /health` -> `{"status":"ok"}`
 /// - `GET  /stats`  -> session latency & zero-LLM telemetry JSON
 /// - `POST /prompt` -> `{"query":"..."}` -> `{"reply":"...","used_llm":false,"total_ms":1}`
-pub async fn run_http_server(model: &mut Model, port: u16) -> Result<(), FernError> {
+pub async fn run_http_server(model: &mut Model, port: u16) -> Result<(), PhiError> {
     let addr = format!("127.0.0.1:{port}");
     let listener = TcpListener::bind(&addr).await?;
-    println!("fern local server listening on http://{addr}");
+    println!("phi local server listening on http://{addr}");
 
     loop {
         let (stream, _) = listener.accept().await?;
@@ -30,7 +30,7 @@ pub async fn run_http_server(model: &mut Model, port: u16) -> Result<(), FernErr
     }
 }
 
-async fn handle_connection(mut stream: TcpStream, model: &mut Model) -> Result<(), FernError> {
+async fn handle_connection(mut stream: TcpStream, model: &mut Model) -> Result<(), PhiError> {
     let mut buf = vec![0u8; 32 * 1024];
     let n = stream.read(&mut buf).await?;
     if n == 0 {

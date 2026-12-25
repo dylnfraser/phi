@@ -2,7 +2,7 @@
 //! `VNRecognizeTextRequest` locally; nothing leaves the machine.
 
 /// Whether native Vision OCR support was compiled in.
-pub const AVAILABLE: bool = cfg!(all(fern_macos, feature = "vision"));
+pub const AVAILABLE: bool = cfg!(all(phi_macos, feature = "vision"));
 
 /// Recognizes text in the image at `path`, one line per observation.
 pub async fn recognize_image(path: std::path::PathBuf) -> Result<String, String> {
@@ -11,7 +11,7 @@ pub async fn recognize_image(path: std::path::PathBuf) -> Result<String, String>
         .map_err(|e| format!("vision task failed: {e}"))?
 }
 
-#[cfg(all(fern_macos, feature = "vision"))]
+#[cfg(all(phi_macos, feature = "vision"))]
 mod imp {
     use std::path::Path;
 
@@ -58,7 +58,7 @@ mod imp {
     }
 }
 
-#[cfg(not(all(fern_macos, feature = "vision")))]
+#[cfg(not(all(phi_macos, feature = "vision")))]
 mod imp {
     pub fn recognize_file(_: &std::path::Path) -> Result<String, String> {
         Err("Apple Vision OCR is unavailable (requires macOS and the `vision` feature)".to_owned())

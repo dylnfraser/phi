@@ -110,7 +110,7 @@ fn amount_minutes(amount: &[&str]) -> Option<i64> {
 /// Whether a relative `phrase` surely names an event, so a call mustn't run
 /// at a guessed time when no such event is found. "after work" or "after
 /// lunch" may be a plain part of the day; "after the dentist", "10 minutes
-/// after gym" and "before lunch" (the event form Fern has always read) name
+/// after gym" and "before lunch" (the event form Phi has always read) name
 /// one.
 pub fn names_an_event(phrase: &str) -> bool {
     let Some(r) = relative_time(phrase) else {

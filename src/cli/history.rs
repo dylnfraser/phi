@@ -7,13 +7,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::FernConfig;
+use crate::PhiConfig;
 
 /// Entries kept between sessions.
 pub const HISTORY_LIMIT: usize = 1000;
 
 /// Where input history is saved for `config`.
-pub fn history_path(config: &FernConfig) -> PathBuf {
+pub fn history_path(config: &PhiConfig) -> PathBuf {
     config.memory_path.with_file_name("input_history.jsonl")
 }
 

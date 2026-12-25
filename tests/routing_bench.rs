@@ -10,7 +10,7 @@
 //! ```bash
 //! cargo test --release --test routing_bench -- --ignored --nocapture
 //! ```
-#![cfg(fern_macos)]
+#![cfg(phi_macos)]
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,7 +18,7 @@ use std::{
     time::Instant,
 };
 
-use fern::{
+use phi::{
     FastRoute, MemoryStore, Tool,
     tools::{
         follow_up_route, manifest,
@@ -48,7 +48,7 @@ struct Row {
 
 /// Whether `got` has the arguments `want` describes, for `tool`.
 fn args_match(tool: &dyn Tool, want: &serde_json::Map<String, Value>, got: &Value) -> Vec<String> {
-    use fern::tools::{manifest::ParamKind, productivity::parse_datetime_input};
+    use phi::tools::{manifest::ParamKind, productivity::parse_datetime_input};
     let m = manifest::for_tool(tool);
     let mut wrong = Vec::new();
     for (keys, expected) in want {
@@ -98,8 +98,8 @@ fn rows() -> Vec<Row> {
 
 fn tools() -> Vec<Arc<dyn Tool>> {
     let memory =
-        MemoryStore::load(std::env::temp_dir().join("fern-routing-bench-mem.json")).unwrap();
-    fern::build_tools(&fern::FernConfig::default(), &memory, ".".into()).0
+        MemoryStore::load(std::env::temp_dir().join("phi-routing-bench-mem.json")).unwrap();
+    phi::build_tools(&phi::PhiConfig::default(), &memory, ".".into()).0
 }
 
 /// `(tool, action)` alternatives for one expected call.
@@ -255,13 +255,13 @@ fn tools_covered(row: &Row, got: &[String]) -> bool {
 async fn report() {
     let tools = tools();
     let by_id: BTreeMap<&str, &Arc<dyn Tool>> = tools.iter().map(|t| (t.id(), t)).collect();
-    let model_dir = std::env::var("FERN_SEMANTIC_MODEL")
-        .unwrap_or_else(|_| "weights/potion-base-8M".to_owned());
+    let model_dir =
+        std::env::var("PHI_SEMANTIC_MODEL").unwrap_or_else(|_| "weights/potion-base-8M".to_owned());
     let started = Instant::now();
-    // FERN_EXTRA_EXAMPLES=<file>: more examples (learned or generated), in
+    // PHI_EXTRA_EXAMPLES=<file>: more examples (learned or generated), in
     // `learned_examples.json` form, to see what they change.
-    let extra = std::env::var("FERN_EXTRA_EXAMPLES")
-        .map(|p| fern::tools::learned::Learned::load(std::path::Path::new(&p)))
+    let extra = std::env::var("PHI_EXTRA_EXAMPLES")
+        .map(|p| phi::tools::learned::Learned::load(std::path::Path::new(&p)))
         .unwrap_or_default();
     let index = ToolIndex::build_with(load_embedder(&model_dir).unwrap(), tools.iter(), &extra);
     println!(
@@ -389,7 +389,7 @@ async fn report() {
             m.entry("needs tool: nearest")
                 .or_default()
                 .add(knn_any == needs);
-            m.entry("needs tool: fern's gate")
+            m.entry("needs tool: phi's gate")
                 .or_default()
                 .add(gate == needs);
             if needs && !gate {
@@ -412,7 +412,7 @@ async fn report() {
                 m.entry("chat flagged as tool: nearest")
                     .or_default()
                     .add(knn_any);
-                m.entry("chat flagged as tool: fern's gate")
+                m.entry("chat flagged as tool: phi's gate")
                     .or_default()
                     .add(gate);
                 if gate {
@@ -427,7 +427,7 @@ async fn report() {
                     let changes = manifest::for_tool(tool.as_ref())
                         .effect_of_action(a)
                         .changes();
-                    let kw = fern::tools::fast_router::asks_to_change(&row.request.to_lowercase());
+                    let kw = phi::tools::fast_router::asks_to_change(&row.request.to_lowercase());
                     m.entry("read/change: keywords")
                         .or_default()
                         .add(kw == changes);
@@ -510,7 +510,7 @@ async fn report() {
             let (t, action) = alts[0];
             let Some(tool) = by_id.get(t) else { continue };
             labeled += 1;
-            let filled = fern::tools::slots::fill(tool.as_ref(), action, &row.request);
+            let filled = phi::tools::slots::fill(tool.as_ref(), action, &row.request);
             let got = Value::Object(filled.args.clone());
             let wrong = args_match(tool.as_ref(), &row.args, &got);
             if wrong.is_empty() {
@@ -554,16 +554,16 @@ async fn report() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs weights/potion-base-8M; run with --ignored --nocapture"]
 async fn direct_calls() {
-    use fern::tools::needle::DirectThresholds;
+    use phi::tools::needle::DirectThresholds;
     let tools = tools();
-    let mut needle = fern::Needle::without_engine()
+    let mut needle = phi::Needle::without_engine()
         .with_embedder(load_embedder("weights/potion-base-8M").unwrap());
     for t in &tools {
         needle.register_tool_arc(Arc::clone(t));
     }
     let by_id: BTreeMap<&str, &Arc<dyn Tool>> = tools.iter().map(|t| (t.id(), t)).collect();
     let rows = rows();
-    let judge = |row: &Row, call: &fern::ToolCall| -> bool {
+    let judge = |row: &Row, call: &phi::ToolCall| -> bool {
         row.expect.len() == 1
             && call_matches(&row.expect[0], &call.name, &call.arguments)
             && by_id
@@ -583,7 +583,7 @@ async fn direct_calls() {
             made += 1;
             // Only calls the instant router wouldn't already make save an LLM call.
             let instant = match &row.prev_tool {
-                Some(prev) => fern::tools::follow_up_route(&row.request, prev).is_some(),
+                Some(prev) => phi::tools::follow_up_route(&row.request, prev).is_some(),
                 None => try_fast_route(&row.request).is_some(),
             };
             let ok = judge(row, &call);
@@ -613,12 +613,12 @@ async fn direct_calls() {
         (made, right, wrong, wrong_changes, per_tool, misses)
     };
     let run = |split: &str, th: DirectThresholds| run_with(split, th, false);
-    // What Fern does: only tools whose manifest says `direct`.
+    // What Phi does: only tools whose manifest says `direct`.
     for split in ["train", "test"] {
         let (made, right, wrong, wrong_changes, per_tool, _) =
             run_with(split, DirectThresholds::default(), true);
         println!(
-            "fern {split}: made {made} without the LLM, right {right}, wrong {wrong} ({wrong_changes} changes) {per_tool:?}"
+            "phi {split}: made {made} without the LLM, right {right}, wrong {wrong} ({wrong_changes} changes) {per_tool:?}"
         );
     }
     let mut grid = Vec::new();
@@ -668,12 +668,12 @@ async fn direct_calls() {
 #[test]
 #[ignore = "needs weights/potion-base-8M; run with --ignored"]
 fn failed_calls_retry_with_the_right_action() {
-    let mut needle = fern::Needle::without_engine()
+    let mut needle = phi::Needle::without_engine()
         .with_embedder(load_embedder("weights/potion-base-8M").unwrap());
     for t in tools() {
         needle.register_tool_arc(t);
     }
-    let failed = fern::ToolCall {
+    let failed = phi::ToolCall {
         name: "media_control".to_owned(),
         arguments: serde_json::json!({ "action": "play_pause", "app": "Spotify" }),
     };
@@ -686,7 +686,7 @@ fn failed_calls_retry_with_the_right_action() {
         "motion sickness by phoebe bridgers"
     );
     // The same action again isn't a retry.
-    let failed_play = fern::ToolCall {
+    let failed_play = phi::ToolCall {
         name: "media_control".to_owned(),
         arguments: serde_json::json!({ "action": "play", "query": "x" }),
     };
@@ -726,13 +726,13 @@ fn misspellings_are_fixed_for_finding_tools() {
 #[ignore = "needs weights/potion-base-8M; run with --ignored --nocapture"]
 async fn route_parity() {
     let tools = tools();
-    let mut needle = fern::Needle::without_engine()
+    let mut needle = phi::Needle::without_engine()
         .with_embedder(load_embedder("weights/potion-base-8M").unwrap());
     for t in &tools {
         needle.register_tool_arc(Arc::clone(t));
     }
     let by_id: BTreeMap<&str, &Arc<dyn Tool>> = tools.iter().map(|t| (t.id(), t)).collect();
-    let judge = |row: &Row, call: &fern::ToolCall| -> bool {
+    let judge = |row: &Row, call: &phi::ToolCall| -> bool {
         row.expect.len() == 1
             && call_matches(&row.expect[0], &call.name, &call.arguments)
             && by_id
@@ -781,7 +781,7 @@ async fn route_parity() {
 #[test]
 #[ignore = "needs weights/potion-base-8M; run with --ignored"]
 fn passages_are_picked_by_meaning() {
-    use fern::tools::reading::{Page, best_passages_with};
+    use phi::tools::reading::{Page, best_passages_with};
     let embedder = load_embedder("weights/potion-base-8M").unwrap();
     let page = Page {
         title: "t".into(),
@@ -812,7 +812,7 @@ fn passages_are_picked_by_meaning() {
 #[test]
 #[ignore = "needs weights/potion-base-8M; run with --ignored"]
 fn retired_routes_stay_covered() {
-    let mut needle = fern::Needle::without_engine()
+    let mut needle = phi::Needle::without_engine()
         .with_embedder(load_embedder("weights/potion-base-8M").unwrap());
     for t in &tools() {
         needle.register_tool_arc(Arc::clone(t));

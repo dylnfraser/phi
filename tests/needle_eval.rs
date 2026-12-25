@@ -1,16 +1,16 @@
 //! Real Needle routing + argument accuracy & latency evaluation harness.
 //!
-//! Run locally with your loaded weights (`weights/needle3.cact` or `FERN_WEIGHTS`):
+//! Run locally with your loaded weights (`weights/needle3.cact` or `PHI_WEIGHTS`):
 //! ```bash
 //! cargo test --test needle_eval -- --ignored --nocapture
 //! ```
 //!
-//! The eval set covers the macOS toolset, so it only builds with `cfg(fern_macos)`.
-#![cfg(fern_macos)]
+//! The eval set covers the macOS toolset, so it only builds with `cfg(phi_macos)`.
+#![cfg(phi_macos)]
 
 use std::{env, path::PathBuf, time::Instant};
 
-use fern::{
+use phi::{
     CalculatorTool, CalendarTool, MediaControlTool, MemoryStore, MemoryTool, Needle, NeedleConfig,
     NotesTool, RemindersTool, TimerTool, VolumeTool, WeatherTool, WebSearchTool, WikipediaTool,
 };
@@ -98,7 +98,7 @@ const EVAL_CASES: &[EvalCase] = &[
 #[tokio::test]
 #[ignore = "requires local weights/needle3.cact or weights/needle2.cact"]
 async fn eval_needle_routing_accuracy_and_latency() {
-    let weights_path = env::var("FERN_WEIGHTS")
+    let weights_path = env::var("PHI_WEIGHTS")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
             let v3 = PathBuf::from("weights/needle3.cact");
@@ -112,7 +112,7 @@ async fn eval_needle_routing_accuracy_and_latency() {
     let mut needle = Needle::load_with_config(&weights_path, NeedleConfig::default())
         .expect("failed to load needle weights");
 
-    let tmp_mem = env::temp_dir().join("fern_eval_mem.json");
+    let tmp_mem = env::temp_dir().join("phi_eval_mem.json");
     let store = MemoryStore::load(&tmp_mem).unwrap();
 
     needle.register_tool(CalculatorTool::new());

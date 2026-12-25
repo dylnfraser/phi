@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use tokio::sync::{Mutex, mpsc};
 
-use crate::{BoxFuture, error::FernError, voice::HotkeyTrigger};
+use crate::{BoxFuture, error::PhiError, voice::HotkeyTrigger};
 
 /// Virtual keycodes (macOS HIToolbox `kVK_*` constants).
 pub mod keycode {
@@ -81,7 +81,7 @@ pub struct MacOsHotkeyTrigger {
 impl MacOsHotkeyTrigger {
     /// Starts a background `CFRunLoop` thread monitoring global `KeyDown` and `KeyUp`
     /// events for `combo`.
-    pub fn start(combo: HotkeyCombo) -> Result<Self, FernError> {
+    pub fn start(combo: HotkeyCombo) -> Result<Self, PhiError> {
         #[cfg(target_os = "macos")]
         {
             macos_tap::spawn_event_tap(combo).map(|rx| Self {
@@ -92,7 +92,7 @@ impl MacOsHotkeyTrigger {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = combo;
-            Err(FernError::Io(std::io::Error::new(
+            Err(PhiError::Io(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "CGEventTap global hotkeys are only supported on macOS",
             )))
@@ -104,10 +104,10 @@ impl MacOsHotkeyTrigger {
     }
 
     /// Awaits the next [`HotkeyEvent`] (`Pressed` or `Released`) for push-to-talk workflows.
-    pub async fn next_event(&self) -> Result<HotkeyEvent, FernError> {
+    pub async fn next_event(&self) -> Result<HotkeyEvent, PhiError> {
         let mut guard = self.rx.lock().await;
         guard.recv().await.ok_or_else(|| {
-            FernError::Io(std::io::Error::new(
+            PhiError::Io(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "global hotkey listener thread terminated",
             ))
@@ -116,7 +116,7 @@ impl MacOsHotkeyTrigger {
 }
 
 impl HotkeyTrigger for MacOsHotkeyTrigger {
-    fn wait_for_activation(&self) -> BoxFuture<'_, Result<(), FernError>> {
+    fn wait_for_activation(&self) -> BoxFuture<'_, Result<(), PhiError>> {
         Box::pin(async move {
             loop {
                 if self.next_event().await? == HotkeyEvent::Pressed {
@@ -139,7 +139,7 @@ pub struct GlobalHotkeyTrigger {
 
 impl GlobalHotkeyTrigger {
     /// Registers `spec` system-wide on a dedicated listener thread.
-    pub fn start(spec: &str) -> Result<Self, FernError> {
+    pub fn start(spec: &str) -> Result<Self, PhiError> {
         #[cfg(all(feature = "hotkey", any(target_os = "linux", target_os = "windows")))]
         {
             portable::spawn(spec).map(|rx| Self {
@@ -150,7 +150,7 @@ impl GlobalHotkeyTrigger {
         #[cfg(not(all(feature = "hotkey", any(target_os = "linux", target_os = "windows"))))]
         {
             let _ = spec;
-            Err(FernError::Io(std::io::Error::new(
+            Err(PhiError::Io(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "global hotkeys need Linux (X11) or Windows with the `hotkey` feature",
             )))
@@ -162,10 +162,10 @@ impl GlobalHotkeyTrigger {
     }
 
     /// Awaits the next [`HotkeyEvent`] (`Pressed` or `Released`).
-    pub async fn next_event(&self) -> Result<HotkeyEvent, FernError> {
+    pub async fn next_event(&self) -> Result<HotkeyEvent, PhiError> {
         let mut guard = self.rx.lock().await;
         guard.recv().await.ok_or_else(|| {
-            FernError::Io(std::io::Error::new(
+            PhiError::Io(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "global hotkey listener thread terminated",
             ))
@@ -174,7 +174,7 @@ impl GlobalHotkeyTrigger {
 }
 
 impl HotkeyTrigger for GlobalHotkeyTrigger {
-    fn wait_for_activation(&self) -> BoxFuture<'_, Result<(), FernError>> {
+    fn wait_for_activation(&self) -> BoxFuture<'_, Result<(), PhiError>> {
         Box::pin(async move {
             loop {
                 if self.next_event().await? == HotkeyEvent::Pressed {
@@ -207,12 +207,12 @@ impl Default for EnterKeyTrigger {
 }
 
 impl HotkeyTrigger for EnterKeyTrigger {
-    fn wait_for_activation(&self) -> BoxFuture<'_, Result<(), FernError>> {
+    fn wait_for_activation(&self) -> BoxFuture<'_, Result<(), PhiError>> {
         Box::pin(async move {
             let mut lines = self.lines.lock().await;
             match lines.next_line().await? {
                 Some(_) => Ok(()),
-                None => Err(FernError::Io(std::io::Error::new(
+                None => Err(PhiError::Io(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "stdin closed",
                 ))),
@@ -237,12 +237,11 @@ pub fn start_trigger(spec: Option<&str>) -> (Box<dyn HotkeyTrigger>, String) {
         return (Box::new(EnterKeyTrigger::new()), "press Enter".to_owned());
     }
 
-    let attempt: Result<(Box<dyn HotkeyTrigger>, String), FernError> = if cfg!(target_os = "macos")
-    {
+    let attempt: Result<(Box<dyn HotkeyTrigger>, String), PhiError> = if cfg!(target_os = "macos") {
         let combo = spec
             .map(|s| {
                 HotkeyCombo::parse(s).ok_or_else(|| {
-                    FernError::Io(std::io::Error::new(
+                    PhiError::Io(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         format!("unsupported macOS hotkey '{s}' (use option+space or cmd+shift+f)"),
                     ))
@@ -285,13 +284,13 @@ mod portable {
     use tokio::sync::mpsc;
 
     use super::HotkeyEvent;
-    use crate::error::FernError;
+    use crate::error::PhiError;
 
-    fn err(msg: String) -> FernError {
-        FernError::Io(std::io::Error::other(msg))
+    fn err(msg: String) -> PhiError {
+        PhiError::Io(std::io::Error::other(msg))
     }
 
-    pub fn spawn(spec: &str) -> Result<mpsc::UnboundedReceiver<HotkeyEvent>, FernError> {
+    pub fn spawn(spec: &str) -> Result<mpsc::UnboundedReceiver<HotkeyEvent>, PhiError> {
         let hotkey: HotKey = spec
             .parse()
             .map_err(|e| err(format!("invalid hotkey '{spec}': {e}")))?;
@@ -311,7 +310,7 @@ mod portable {
         // The manager must live on a thread that keeps running (and, on Windows,
         // pumps Win32 messages so hotkey events are delivered).
         thread::Builder::new()
-            .name("fern-hotkey".to_owned())
+            .name("phi-hotkey".to_owned())
             .spawn(move || {
                 let manager = match GlobalHotKeyManager::new() {
                     Ok(m) => m,
@@ -375,7 +374,7 @@ mod macos_tap {
     use tokio::sync::mpsc;
 
     use super::{HotkeyCombo, HotkeyEvent};
-    use crate::error::FernError;
+    use crate::error::PhiError;
 
     type CFMachPortRef = *mut c_void;
     type CFRunLoopSourceRef = *mut c_void;
@@ -463,12 +462,12 @@ mod macos_tap {
 
     pub fn spawn_event_tap(
         combo: HotkeyCombo,
-    ) -> Result<mpsc::UnboundedReceiver<HotkeyEvent>, FernError> {
+    ) -> Result<mpsc::UnboundedReceiver<HotkeyEvent>, PhiError> {
         let (tx, rx) = mpsc::unbounded_channel();
         let (init_tx, init_rx) = std_mpsc::sync_channel::<Result<(), String>>(1);
 
         thread::Builder::new()
-            .name("fern-hotkey".to_owned())
+            .name("phi-hotkey".to_owned())
             .spawn(move || {
                 let ctx = Box::into_raw(Box::new(TapContext {
                     combo,
@@ -491,7 +490,7 @@ mod macos_tap {
                     if tap.is_null() {
                         drop(Box::from_raw(ctx));
                         let _ = init_tx.send(Err(
-                            "CGEventTapCreate returned null — grant Accessibility permission to Fern in macOS System Settings".to_owned(),
+                            "CGEventTapCreate returned null — grant Accessibility permission to Phi in macOS System Settings".to_owned(),
                         ));
                         return;
                     }
@@ -505,15 +504,15 @@ mod macos_tap {
                     CFRunLoopRun();
                 }
             })
-            .map_err(FernError::Io)?;
+            .map_err(PhiError::Io)?;
 
         match init_rx.recv() {
             Ok(Ok(())) => Ok(rx),
-            Ok(Err(msg)) => Err(FernError::Io(std::io::Error::new(
+            Ok(Err(msg)) => Err(PhiError::Io(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 msg,
             ))),
-            Err(_) => Err(FernError::Io(std::io::Error::other(
+            Err(_) => Err(PhiError::Io(std::io::Error::other(
                 "hotkey thread exited during initialization",
             ))),
         }

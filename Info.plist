@@ -3,16 +3,16 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleIdentifier</key>
-    <string>dev.fern.cli</string>
+    <string>dev.phi.cli</string>
     <key>CFBundleName</key>
-    <string>fern</string>
+    <string>phi</string>
     <key>NSCalendarsFullAccessUsageDescription</key>
-    <string>Fern reads and edits your calendar events when you ask about your schedule.</string>
+    <string>Phi reads and edits your calendar events when you ask about your schedule.</string>
     <key>NSCalendarsUsageDescription</key>
-    <string>Fern reads and edits your calendar events when you ask about your schedule.</string>
+    <string>Phi reads and edits your calendar events when you ask about your schedule.</string>
     <key>NSRemindersFullAccessUsageDescription</key>
-    <string>Fern creates, lists, and completes reminders when you ask.</string>
+    <string>Phi creates, lists, and completes reminders when you ask.</string>
     <key>NSRemindersUsageDescription</key>
-    <string>Fern creates, lists, and completes reminders when you ask.</string>
+    <string>Phi creates, lists, and completes reminders when you ask.</string>
 </dict>
 </plist>

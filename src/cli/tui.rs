@@ -36,7 +36,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
-    BackendHealth, FernConfig, FernError, LlmBackend, Model, TokenUsage, TurnMetrics,
+    BackendHealth, LlmBackend, Model, PhiConfig, PhiError, TokenUsage, TurnMetrics,
     cli::{
         history,
         repl::{COMMANDS, SlashCommand, activity_label, apply_command, parse_slash_command},
@@ -77,11 +77,11 @@ pub fn terminal_supported() -> bool {
 pub async fn run_tui(
     model: Model,
     memory: MemoryStore,
-    config: FernConfig,
+    config: PhiConfig,
     tts: TtsEngine,
     stt: Option<Box<dyn SttProvider>>,
     speak: bool,
-) -> Result<(), FernError> {
+) -> Result<(), PhiError> {
     // `terminal_supported` may have learned the real background color.
     theme::set_mode(config.theme);
     let backend = Arc::clone(model.backend());
@@ -161,7 +161,7 @@ pub async fn run_tui(
 struct Session {
     model: Model,
     memory: MemoryStore,
-    config: FernConfig,
+    config: PhiConfig,
     tts: Arc<TtsEngine>,
     stt: Option<Box<dyn SttProvider>>,
     speak: bool,
@@ -170,7 +170,7 @@ struct Session {
 enum Cmd {
     Prompt(String),
     Slash(SlashCommand),
-    /// Fern is closing: note anything worth recalling, then stop.
+    /// Phi is closing: note anything worth recalling, then stop.
     Shutdown,
 }
 
@@ -203,7 +203,7 @@ struct Status {
     /// Saved memory keys (for `/memory delete` completion).
     memory_keys: Vec<String>,
     /// Current settings (for the editor and `/config set` completion).
-    config: Option<Box<FernConfig>>,
+    config: Option<Box<PhiConfig>>,
 }
 
 fn snapshot(s: &Session) -> Box<Status> {
@@ -460,7 +460,7 @@ enum ResizeAction {
     /// transcript is intact: just find the pinned area again and redraw it.
     Reanchor,
     /// The width changed and the terminal may have reflowed everything:
-    /// reprint the transcript at the new width, purging scrollback if Fern had
+    /// reprint the transcript at the new width, purging scrollback if Phi had
     /// printed anything into it.
     Rebuild { purge: bool },
 }
@@ -718,7 +718,7 @@ impl Editor {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Who {
     User,
-    Fern,
+    Phi,
     System,
     Error,
 }
@@ -752,7 +752,7 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 /// Message markers, drawn in the gutter of each message's first row.
 const USER_MARK: &str = "❯";
 /// Brand mark for the settings title (replies have none).
-const FERN_MARK: &str = "✦";
+const PHI_MARK: &str = "✦";
 const SYSTEM_MARK: &str = "·";
 const ERROR_MARK: &str = "✕";
 /// The gutter: continuation rows (and metadata) line up with the text after a marker.
@@ -835,7 +835,7 @@ struct App {
     thinking: &'static str,
 }
 
-/// What the spinner says while Fern works, one picked at random per turn.
+/// What the spinner says while Phi works, one picked at random per turn.
 const THINKING: &[&str] = &[
     "thinking",
     "pondering",
@@ -932,7 +932,7 @@ impl App {
         mut events: UnboundedReceiver<Ev>,
         cmds: UnboundedSender<Cmd>,
         cancel: UnboundedSender<()>,
-    ) -> Result<(), FernError> {
+    ) -> Result<(), PhiError> {
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         // The tick only runs while a reply is live; don't replay the ticks
         // missed while idle as a burst of frames when the next one starts.
@@ -1208,7 +1208,7 @@ impl App {
         Ok(())
     }
 
-    /// Whether Fern has printed (or is printing) anything into scrollback.
+    /// Whether Phi has printed (or is printing) anything into scrollback.
     fn has_transcript(&self) -> bool {
         !self.log.is_empty() || self.reply.is_some()
     }
@@ -1219,10 +1219,10 @@ impl App {
     /// conversation wrapped to the new width with the input area below it.
     ///
     /// With `purge` the scrollback is cleared too. That also removes whatever
-    /// was there before Fern started, but it is the only way to avoid a second,
+    /// was there before Phi started, but it is the only way to avoid a second,
     /// mangled copy of the conversation in scrollback: terminals offer no way
     /// to erase part of the scrollback, and after a reflow the number of rows
-    /// Fern's lines take up there (and whether they were rewrapped or cut off)
+    /// Phi's lines take up there (and whether they were rewrapped or cut off)
     /// depends on the terminal. Without a transcript there is nothing to
     /// duplicate, so the scrollback is left alone.
     fn rebuild(
@@ -1264,7 +1264,7 @@ impl App {
         if let Some(text) = self.reply.as_ref().map(|r| r.text.clone()) {
             self.separate();
             let complete = wrap(&text, self.body_width()).len().saturating_sub(1);
-            self.emit_rows(Who::Fern, &text, 0..complete);
+            self.emit_rows(Who::Phi, &text, 0..complete);
             if let Some(reply) = self.reply.as_mut() {
                 reply.flushed = complete;
             }
@@ -1355,7 +1355,7 @@ impl App {
     fn body_line(who: Who, row: &str, first: bool, links: &[Link]) -> Line<'static> {
         let (mark, mark_style, text_style) = match who {
             Who::User => (USER_MARK, fg(accent_alt()).bold(), fg(text())),
-            Who::Fern => ("", Style::new(), Style::new()),
+            Who::Phi => ("", Style::new(), Style::new()),
             Who::System => (SYSTEM_MARK, fg(muted()).bold(), fg(subtle())),
             Who::Error => (ERROR_MARK, fg(error()).bold(), fg(error())),
         };
@@ -1406,7 +1406,7 @@ impl App {
         reply.flushed = complete.max(reply.flushed);
         if start < complete {
             let text = reply.text.clone();
-            self.emit_rows(Who::Fern, &text, start..complete);
+            self.emit_rows(Who::Phi, &text, start..complete);
         }
     }
 
@@ -1415,8 +1415,8 @@ impl App {
         let Some(reply) = self.reply.take() else {
             return;
         };
-        self.emit_rows(Who::Fern, &reply.text, reply.flushed..usize::MAX);
-        self.remember(Entry::Message(Who::Fern, reply.text));
+        self.emit_rows(Who::Phi, &reply.text, reply.flushed..usize::MAX);
+        self.remember(Entry::Message(Who::Phi, reply.text));
         if let Some(meta) = meta.filter(|m| !m.is_empty()) {
             self.pending.extend(meta.lines().map(Self::meta_line));
             self.remember(Entry::Meta(meta));
@@ -2154,7 +2154,7 @@ impl App {
         } else if text.is_empty() {
             vec![Line::from(vec![
                 Span::raw(" "),
-                Span::styled("ask fern anything", fg(muted())),
+                Span::styled("ask phi anything", fg(muted())),
                 Span::styled(" · ", fg(dim())),
                 Span::styled("/", fg(subtle())),
                 Span::styled(" for commands", fg(muted())),
@@ -2337,7 +2337,7 @@ impl App {
             .border_type(BorderType::Rounded)
             .border_style(fg(dim()))
             .title(Line::from(vec![
-                Span::styled(format!(" {FERN_MARK} "), fg(accent()).bold()),
+                Span::styled(format!(" {PHI_MARK} "), fg(accent()).bold()),
                 Span::styled("settings ", fg(text()).bold()),
             ]))
             .title_bottom(Line::from(hint_spans).right_aligned());
@@ -2889,7 +2889,7 @@ mod tests {
             }),
             speak: false,
             memory_keys: vec!["city".into(), "coffee".into()],
-            config: Some(Box::new(FernConfig::default())),
+            config: Some(Box::new(PhiConfig::default())),
         };
         app.health = BackendHealth::Online;
         app.context_window = Some(4096);
@@ -2957,7 +2957,7 @@ mod tests {
         assert_eq!(resize_action((80, 24), (80, 10), false, true), Reanchor);
         // A drag that wobbled the height and came back still re-anchors.
         assert_eq!(resize_action((80, 24), (80, 24), false, true), Reanchor);
-        // Width changes rebuild, purging only what Fern printed would be duplicated.
+        // Width changes rebuild, purging only what Phi printed would be duplicated.
         assert_eq!(
             resize_action((80, 24), (100, 24), false, true),
             Rebuild { purge: true }
@@ -3137,14 +3137,14 @@ mod tests {
     #[test]
     fn chat_only_hides_the_status_bar_and_reply_timings() {
         let mut app = sample_app();
-        app.status.config = Some(Box::new(FernConfig {
+        app.status.config = Some(Box::new(PhiConfig {
             chat_only: true,
-            ..FernConfig::default()
+            ..PhiConfig::default()
         }));
         app.health = BackendHealth::Online;
         assert_eq!(app.viewport_height(), IDLE_HEIGHT);
         let text = screen(&app, 120, IDLE_HEIGHT);
-        assert!(text.contains("ask fern anything"), "{text}");
+        assert!(text.contains("ask phi anything"), "{text}");
         for hidden in ["gemma", "%", "━"] {
             assert!(!text.contains(hidden), "{hidden:?} shown:\n{text}");
         }
@@ -3173,9 +3173,9 @@ mod tests {
         app.on_event(Ev::VoiceLoading(Some("warming up voice 4s".to_owned())));
         assert!(screen(&app, 120, IDLE_HEIGHT).contains("♪ warming up voice 4s"));
         // Shown in chat-only mode too, until it's done.
-        app.status.config = Some(Box::new(FernConfig {
+        app.status.config = Some(Box::new(PhiConfig {
             chat_only: true,
-            ..FernConfig::default()
+            ..PhiConfig::default()
         }));
         assert!(screen(&app, 120, IDLE_HEIGHT).contains("warming up voice 4s"));
         app.on_event(Ev::VoiceLoading(None));
@@ -3199,19 +3199,13 @@ mod tests {
             "status sits in the border:\n{text}"
         );
         for expected in [
-            "│ ask fern anything · / for commands",
+            "│ ask phi anything · / for commands",
             "● gemma-4-E2B-it · Q8_0",
             "━━━━━━━━━━ 10%",
         ] {
             assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
         }
-        for unexpected in [
-            "needle",
-            "toolsets",
-            "memories",
-            "zero-llm",
-            "fern is ready",
-        ] {
+        for unexpected in ["needle", "toolsets", "memories", "zero-llm", "phi is ready"] {
             assert!(
                 !text.contains(unexpected),
                 "found {unexpected:?} in:\n{text}"
@@ -3471,7 +3465,7 @@ mod tests {
         ));
         // Results show inside the editor, not in the transcript.
         app.on_event(Ev::Notice(vec![
-            "model = gemma:Q4_0 (restart fern to apply)".into(),
+            "model = gemma:Q4_0 (restart phi to apply)".into(),
         ]));
         assert!(app.pending.is_empty());
         // Esc clears the filter, then closes.
@@ -3549,7 +3543,7 @@ mod tests {
     #[test]
     fn links_become_osc8_hyperlinks_in_scrollback() {
         let (mut app, mut terminal) = printed(60, 20, 0);
-        app.block(Who::Fern, "docs at https://fern.dev/start now");
+        app.block(Who::Phi, "docs at https://phi.dev/start now");
         // A later message moves it out of the live row into scrollback.
         app.block(Who::User, "thanks");
         app.flush_pending(&mut terminal).unwrap();
@@ -3563,16 +3557,16 @@ mod tests {
             .collect();
         let linked = cells
             .iter()
-            .filter(|s| s.starts_with("\x1b]8;;https://fern.dev/start\x1b\\"))
+            .filter(|s| s.starts_with("\x1b]8;;https://phi.dev/start\x1b\\"))
             .count();
-        assert_eq!(linked, "https://fern.dev/start".len());
+        assert_eq!(linked, "https://phi.dev/start".len());
     }
 
     #[test]
     fn history_persists_and_ctrl_r_searches_it() {
         let (cmds, _rx) = mpsc::unbounded_channel();
         let (cancel, _crx) = mpsc::unbounded_channel();
-        let path = std::env::temp_dir().join(format!("fern-history-{}.jsonl", std::process::id()));
+        let path = std::env::temp_dir().join(format!("phi-history-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&path);
 
         let mut app = sample_app();
@@ -3781,7 +3775,7 @@ mod tests {
     fn the_thinking_line_has_a_gap_above_it() {
         let (cmds, _rx) = mpsc::unbounded_channel();
         let mut app = sample_app();
-        app.block(Who::Fern, "earlier reply");
+        app.block(Who::Phi, "earlier reply");
         app.set_input("hi");
         app.submit(&cmds);
         // Blank line already printed under the message, before any reply.

@@ -1,4 +1,4 @@
-//! Fern: a lightweight, local-first personal intelligence engine.
+//! Phi: a lightweight, local-first personal intelligence engine.
 
 use std::{future::Future, pin::Pin};
 
@@ -19,18 +19,18 @@ pub mod voice;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub use apple::AppleBackend;
-#[cfg(fern_macos)]
+#[cfg(phi_macos)]
 pub use apple::{CalendarTool, NotesTool, RemindersTool, ShortcutsTool};
 pub use cli::{
     SlashCommand, dispatch_http_request, doctor_report, parse_slash_command, probe_endpoint,
     run_http_server, run_repl,
 };
-pub use config::FernConfig;
+pub use config::PhiConfig;
 pub use context::{
     Ambient, ContextProvider, DEFAULT_STALE_DAYS, Dynamic, MemoryEntry, MemoryIndex, MemoryStore,
     MemoryTier, MemoryTool,
 };
-pub use error::FernError;
+pub use error::PhiError;
 pub use model::{
     BackendConfig, BackendHealth, EmojiPolicy, LlmBackend, Message, MessageRef, Model,
     OpenAiCompatBackend, Role, SessionStats, TokenUsage, ToolUse, TurnMetrics,

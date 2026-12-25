@@ -1,28 +1,28 @@
 //! Apple ecosystem integration. Tools and AppleScript
-//! helpers compile only on macOS with the `macos` Cargo feature (`cfg(fern_macos)`).
+//! helpers compile only on macOS with the `macos` Cargo feature (`cfg(phi_macos)`).
 //! Native framework hooks sit behind their own sub-features:
 //!
 //! - [`eventkit`]: Calendar & Reminders via EventKit (`eventkit` feature, `eventkit-rs`)
 //! - [`vision`]: on-device screen OCR via Apple Vision (`vision` feature, `objc2-vision`)
 //!
 //! Tools choose a backend at runtime through [`AppleBackend`], configurable in
-//! `fern.toml` or with `FERN_*_BACKEND` environment variables.
+//! `phi.toml` or with `PHI_*_BACKEND` environment variables.
 
 pub mod eventkit;
-#[cfg(fern_macos)]
+#[cfg(phi_macos)]
 pub mod tools;
 pub mod vision;
 
-#[cfg(fern_macos)]
+#[cfg(phi_macos)]
 pub use tools::{CalendarTool, NotesTool, RemindersTool, ShortcutsTool, applescript_date_block};
 
-#[cfg(fern_macos)]
+#[cfg(phi_macos)]
 /// Escapes `"` and `\` for embedding user text in AppleScript string literals.
 pub fn escape_applescript(input: &str) -> String {
     input.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-#[cfg(fern_macos)]
+#[cfg(phi_macos)]
 /// Runs an AppleScript snippet via `osascript`, returning trimmed stdout.
 pub async fn run_osascript(script: &str) -> Result<String, String> {
     let out = tokio::process::Command::new("osascript")
@@ -66,9 +66,7 @@ impl AppleBackend {
         match self {
             Self::Auto => Ok(native_available),
             Self::Native if native_available => Ok(true),
-            Self::Native => {
-                Err("native backend requested but fern was built without it".to_owned())
-            }
+            Self::Native => Err("native backend requested but phi was built without it".to_owned()),
             Self::AppleScript => Ok(false),
         }
     }

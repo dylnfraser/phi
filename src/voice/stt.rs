@@ -8,7 +8,7 @@ use reqwest::Client;
 use serde::Deserialize;
 use tokio::process::Command;
 
-use crate::{BoxFuture, error::FernError, voice::SttProvider};
+use crate::{BoxFuture, error::PhiError, voice::SttProvider};
 
 /// Local Speech-to-Text provider backed by `whisper-cli` (from `whisper.cpp`)
 /// and `sox`/`rec` (or `ffmpeg` fallback) for 16 kHz mono microphone capture.
@@ -40,12 +40,12 @@ impl WhisperCliStt {
     }
 
     /// Transcribes an existing 16 kHz mono WAV file using `whisper-cli`.
-    pub async fn transcribe_wav(&self, wav_path: &Path) -> Result<String, FernError> {
+    pub async fn transcribe_wav(&self, wav_path: &Path) -> Result<String, PhiError> {
         if !self.model_path.exists() {
-            return Err(FernError::Io(std::io::Error::new(
+            return Err(PhiError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!(
-                    "whisper model not found at '{}' (set FERN_WHISPER_MODEL)",
+                    "whisper model not found at '{}' (set PHI_WHISPER_MODEL)",
                     self.model_path.display()
                 ),
             )));
@@ -63,7 +63,7 @@ impl WhisperCliStt {
             .output()
             .await
             .map_err(|e| {
-                FernError::Io(std::io::Error::new(
+                PhiError::Io(std::io::Error::new(
                     e.kind(),
                     format!(
                         "failed to run '{}' (install whisper-cpp via Homebrew): {e}",
@@ -74,7 +74,7 @@ impl WhisperCliStt {
 
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-            return Err(FernError::Io(std::io::Error::other(format!(
+            return Err(PhiError::Io(std::io::Error::other(format!(
                 "whisper-cli failed: {stderr}"
             ))));
         }
@@ -85,7 +85,7 @@ impl WhisperCliStt {
 }
 
 impl SttProvider for WhisperCliStt {
-    fn listen_once(&self) -> BoxFuture<'_, Result<String, FernError>> {
+    fn listen_once(&self) -> BoxFuture<'_, Result<String, PhiError>> {
         Box::pin(async move {
             let tmp_wav = temp_wav_path();
             if let Err(err) = record_utterance(&tmp_wav, self.max_record_secs).await {
@@ -118,7 +118,7 @@ struct WhisperServerResponse {
 
 impl WhisperServerStt {
     /// Connects to a persistent `whisper-server` endpoint (e.g. `http://127.0.0.1:8178/inference`).
-    pub fn new(endpoint: impl Into<String>) -> Result<Self, FernError> {
+    pub fn new(endpoint: impl Into<String>) -> Result<Self, PhiError> {
         let endpoint = endpoint.into();
         let mut builder = Client::builder()
             .connect_timeout(Duration::from_secs(3))
@@ -140,8 +140,8 @@ impl WhisperServerStt {
 
     /// Uploads raw WAV bytes to `whisper-server` using a lightweight zero-dep
     /// `multipart/form-data` payload and returns the cleaned transcript.
-    pub async fn transcribe_wav_bytes(&self, wav_bytes: &[u8]) -> Result<String, FernError> {
-        let boundary = "----fernWhisperBoundary7MA4YWxkTrZu0gW";
+    pub async fn transcribe_wav_bytes(&self, wav_bytes: &[u8]) -> Result<String, PhiError> {
+        let boundary = "----phiWhisperBoundary7MA4YWxkTrZu0gW";
         let body = build_whisper_multipart_body(boundary, wav_bytes);
 
         let resp = self
@@ -158,7 +158,7 @@ impl WhisperServerStt {
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
-            return Err(FernError::ApiStatus {
+            return Err(PhiError::ApiStatus {
                 status: status.as_u16(),
                 body: text,
             });
@@ -172,7 +172,7 @@ impl WhisperServerStt {
 }
 
 impl SttProvider for WhisperServerStt {
-    fn listen_once(&self) -> BoxFuture<'_, Result<String, FernError>> {
+    fn listen_once(&self) -> BoxFuture<'_, Result<String, PhiError>> {
         Box::pin(async move {
             let tmp_wav = temp_wav_path();
             if let Err(err) = record_utterance(&tmp_wav, self.max_record_secs).await {
@@ -209,10 +209,10 @@ fn temp_wav_path() -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    env::temp_dir().join(format!("fern_stt_{stamp}.wav"))
+    env::temp_dir().join(format!("phi_stt_{stamp}.wav"))
 }
 
-async fn record_utterance(wav_path: &Path, max_record_secs: u32) -> Result<(), FernError> {
+async fn record_utterance(wav_path: &Path, max_record_secs: u32) -> Result<(), PhiError> {
     // Prefer `rec` (from sox) which supports built-in silence detection:
     // stops recording automatically after 1.5s of silence.
     let rec_attempt = Command::new("rec")
@@ -271,7 +271,7 @@ async fn record_utterance(wav_path: &Path, max_record_secs: u32) -> Result<(), F
         .output()
         .await
         .map_err(|e| {
-            FernError::Io(std::io::Error::new(
+            PhiError::Io(std::io::Error::new(
                 e.kind(),
                 format!("audio capture requires `sox` (`rec`) or `ffmpeg`: {e}"),
             ))
@@ -280,7 +280,7 @@ async fn record_utterance(wav_path: &Path, max_record_secs: u32) -> Result<(), F
     if ff.status.success() {
         Ok(())
     } else {
-        Err(FernError::Io(std::io::Error::other(
+        Err(PhiError::Io(std::io::Error::other(
             String::from_utf8_lossy(&ff.stderr).trim().to_owned(),
         )))
     }

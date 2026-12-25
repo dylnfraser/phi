@@ -329,12 +329,12 @@ static UID_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub fn new_uid() -> String {
     let nanos = Utc::now().timestamp_nanos_opt().unwrap_or_default();
     let count = UID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("{nanos:x}-{:x}-{count:x}@fern", std::process::id())
+    format!("{nanos:x}-{:x}-{count:x}@phi", std::process::id())
 }
 
 fn wrap_calendar(body: &str) -> String {
     format!(
-        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Fern//CalDAV//EN\r\n{body}END:VCALENDAR\r\n"
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Phi//CalDAV//EN\r\n{body}END:VCALENDAR\r\n"
     )
 }
 
@@ -1006,7 +1006,7 @@ impl DavClient {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(20))
-            .user_agent("fern-assistant/0.1")
+            .user_agent("phi-assistant/0.1")
             .build()
             .unwrap_or_else(|_| Client::new());
         Self {
@@ -1104,7 +1104,7 @@ impl DavClient {
             "caldav_calendar_url"
         };
         let Some(server) = self.config.server.clone().filter(|s| !s.trim().is_empty()) else {
-            return Err(format!("set {setting} or caldav_server in fern.toml"));
+            return Err(format!("set {setting} or caldav_server in phi.toml"));
         };
         let mut discovered = self.discovered.lock().await;
         if discovered.is_none() {
@@ -1115,7 +1115,7 @@ impl DavClient {
             .map(|c| c.url.clone())
             .ok_or_else(|| {
                 let kind = if tasks { "task lists" } else { "calendars" };
-                format!("no {kind} found on {server}; set {setting} in fern.toml")
+                format!("no {kind} found on {server}; set {setting} in phi.toml")
             })
     }
 

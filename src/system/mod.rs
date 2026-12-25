@@ -1,6 +1,6 @@
 //! Cross-platform OS control behind one [`SystemBackend`] trait.
 //!
-//! Fern ships a backend per OS ([`default_backend`] picks one at runtime):
+//! Phi ships a backend per OS ([`default_backend`] picks one at runtime):
 //!
 //! | capability    | macOS                    | Linux                                   | Windows                         |
 //! |---------------|--------------------------|-----------------------------------------|---------------------------------|
@@ -56,7 +56,7 @@ pub type SysResult<T> = Result<T, String>;
 /// OS integration used by the `system` toolset. Every method has a default that
 /// reports "unsupported", so a backend only implements what its platform can do.
 pub trait SystemBackend: Send + Sync {
-    /// Short backend name shown by `fern --doctor` (e.g. `"linux"`).
+    /// Short backend name shown by `phi --doctor` (e.g. `"linux"`).
     fn name(&self) -> &'static str;
 
     /// Output volume as a percentage (0-100).
@@ -140,7 +140,7 @@ fn unsupported<T: Send + 'static>(what: &str) -> BoxFuture<'static, SysResult<T>
     Box::pin(async move { Err(msg) })
 }
 
-/// Backend for platforms Fern has no OS integration for (file search still works).
+/// Backend for platforms Phi has no OS integration for (file search still works).
 pub struct UnsupportedSystem;
 
 impl SystemBackend for UnsupportedSystem {

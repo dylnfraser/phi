@@ -11,7 +11,7 @@
 
 use tokio::process::Command;
 
-/// The operating system Fern is running on.
+/// The operating system Phi is running on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Os {
     MacOs,

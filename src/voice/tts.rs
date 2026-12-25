@@ -8,13 +8,13 @@ use std::{
 
 use tokio::{process::Child, sync::mpsc};
 
-use crate::error::FernError;
+use crate::error::PhiError;
 
 /// Local Text-to-Speech synthesizer backed by the OS speech command
 /// (`say` on macOS, `espeak-ng`/`spd-say` on Linux, SAPI on Windows).
 ///
 /// Supports both single-shot [`TtsEngine::speak`] and low-latency sentence-pipelined
-/// streaming via [`TtsEngine::enqueue`] + [`SentenceChunker`] so Fern starts speaking
+/// streaming via [`TtsEngine::enqueue`] + [`SentenceChunker`] so Phi starts speaking
 /// sentence 1 while sentence 2 is still generating.
 pub struct TtsEngine {
     voice: Option<String>,
@@ -205,7 +205,7 @@ impl TtsEngine {
     }
 
     /// Cancels any currently playing speech and speaks `raw_text` asynchronously.
-    pub fn speak(&self, raw_text: &str) -> Result<(), FernError> {
+    pub fn speak(&self, raw_text: &str) -> Result<(), PhiError> {
         self.stop();
 
         let cleaned = sanitize_for_speech(raw_text);
@@ -271,7 +271,7 @@ impl TtsEngine {
     }
 
     /// Waits until every queued sentence has finished playing (call before exiting
-    /// so short-lived modes like `fern --listen` don't cut speech off).
+    /// so short-lived modes like `phi --listen` don't cut speech off).
     pub async fn wait_idle(&self) {
         while self.pending.load(Ordering::SeqCst) > 0 {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -295,9 +295,9 @@ impl TtsEngine {
     }
 }
 
-fn spawn_say(voice: Option<&str>, rate_wpm: Option<u32>, text: &str) -> Result<Child, FernError> {
+fn spawn_say(voice: Option<&str>, rate_wpm: Option<u32>, text: &str) -> Result<Child, PhiError> {
     let mut cmd = crate::platform::speech_command(voice, rate_wpm, text).ok_or_else(|| {
-        FernError::Io(std::io::Error::new(
+        PhiError::Io(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "no text-to-speech command available (install espeak-ng or spd-say on Linux)",
         ))

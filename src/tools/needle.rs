@@ -13,7 +13,7 @@ use needle_infer::{
 use tokio::task::JoinSet;
 
 use crate::{
-    error::FernError,
+    error::PhiError,
     tools::{
         fast_router::{FastRoute, instant_execution, try_fast_route},
         semantic::{Embed, ToolIndex},
@@ -201,7 +201,7 @@ const OFFER_SURE_SCORE: f32 = 0.4;
 impl Needle {
     /// Loads Needle 3 weights (or falls back to Needle 2 if given a v2 `.cact` file)
     /// with default low-latency [`NeedleConfig`].
-    pub fn load(path: impl AsRef<Path>) -> Result<Self, FernError> {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, PhiError> {
         Self::load_with_config(path, NeedleConfig::default())
     }
 
@@ -209,14 +209,14 @@ impl Needle {
     pub fn load_with_config(
         path: impl AsRef<Path>,
         config: NeedleConfig,
-    ) -> Result<Self, FernError> {
+    ) -> Result<Self, PhiError> {
         let path_ref = path.as_ref();
         let backend = match V3Engine::load(path_ref) {
             Ok(v3) => NeedleBackend::V3(Box::new(v3)),
             Err(v3_err) => {
                 // If the file doesn't exist or isn't readable, fail fast immediately.
                 if !path_ref.exists() {
-                    return Err(FernError::NeedleLoad {
+                    return Err(PhiError::NeedleLoad {
                         path: path_ref.to_path_buf(),
                         source: std::io::Error::new(
                             std::io::ErrorKind::NotFound,
@@ -234,7 +234,7 @@ impl Needle {
                         }
                     }
                     Err(_) => {
-                        return Err(FernError::NeedleLoad {
+                        return Err(PhiError::NeedleLoad {
                             path: path_ref.to_path_buf(),
                             source: std::io::Error::other(v3_err.to_string()),
                         });
@@ -264,7 +264,7 @@ impl Needle {
     pub fn load_with_tools(
         path: impl AsRef<Path>,
         tools: impl IntoIterator<Item = Arc<dyn Tool>>,
-    ) -> Result<Self, FernError> {
+    ) -> Result<Self, PhiError> {
         let mut needle = Self::load(path)?;
         for tool in tools {
             needle.register_tool_arc(tool);
@@ -653,7 +653,7 @@ impl Needle {
 
     /// Routes `query` through Needle and returns the parsed [`ToolCall`]s without
     /// executing them (useful for routing evaluation benchmarks).
-    pub async fn route_query(&self, query: &str) -> Result<Vec<ToolCall>, FernError> {
+    pub async fn route_query(&self, query: &str) -> Result<Vec<ToolCall>, PhiError> {
         self.route_query_with_context(query, None).await
     }
 
@@ -664,7 +664,7 @@ impl Needle {
         &self,
         query: &str,
         conversation_hint: Option<&str>,
-    ) -> Result<Vec<ToolCall>, FernError> {
+    ) -> Result<Vec<ToolCall>, PhiError> {
         if !self.config.cache_decisions {
             return self.route_uncached(query, conversation_hint).await;
         }
@@ -687,11 +687,7 @@ impl Needle {
 
     /// Routes a self-contained request to do something, offering Needle only
     /// the `top_k` most relevant tools (fewer tools: faster and more accurate).
-    pub async fn route_action(
-        &self,
-        query: &str,
-        top_k: usize,
-    ) -> Result<Vec<ToolCall>, FernError> {
+    pub async fn route_action(&self, query: &str, top_k: usize) -> Result<Vec<ToolCall>, PhiError> {
         self.route_uncached_with(query, None, Some(top_k)).await
     }
 
@@ -699,7 +695,7 @@ impl Needle {
         &self,
         query: &str,
         conversation_hint: Option<&str>,
-    ) -> Result<Vec<ToolCall>, FernError> {
+    ) -> Result<Vec<ToolCall>, PhiError> {
         self.route_uncached_with(query, conversation_hint, None)
             .await
     }
@@ -709,7 +705,7 @@ impl Needle {
         query: &str,
         conversation_hint: Option<&str>,
         top_k: Option<usize>,
-    ) -> Result<Vec<ToolCall>, FernError> {
+    ) -> Result<Vec<ToolCall>, PhiError> {
         if self.config.enable_fast_router
             && let Some(FastRoute::ToolCalls(calls)) = try_fast_route(query)
             && calls.iter().all(|c| self.tools.contains_key(&c.name))
@@ -895,7 +891,7 @@ impl Needle {
 
     /// Evaluates `query` using the deterministic fast router (when enabled) or Needle
     /// on a blocking worker thread, then executes all matched tool calls concurrently.
-    pub async fn evaluate_query(&self, query: &str) -> Result<Vec<ToolExecution>, FernError> {
+    pub async fn evaluate_query(&self, query: &str) -> Result<Vec<ToolExecution>, PhiError> {
         self.evaluate_query_with_context(query, None).await
     }
 
@@ -904,7 +900,7 @@ impl Needle {
         &self,
         query: &str,
         conversation_hint: Option<&str>,
-    ) -> Result<Vec<ToolExecution>, FernError> {
+    ) -> Result<Vec<ToolExecution>, PhiError> {
         if self.config.enable_fast_router {
             match try_fast_route(query) {
                 Some(FastRoute::InstantReply(reply)) => {
@@ -1299,7 +1295,7 @@ impl Needle {
         index.change_probability(&index.embed(text))
     }
 
-    /// One line per tool: what Fern can actually do, from the tool schemas.
+    /// One line per tool: what Phi can actually do, from the tool schemas.
     pub fn capability_summary(&self) -> String {
         self.tools
             .values()
@@ -1328,7 +1324,7 @@ impl Needle {
     pub async fn execute_calls(
         &self,
         calls: Vec<ToolCall>,
-    ) -> Result<Vec<ToolExecution>, FernError> {
+    ) -> Result<Vec<ToolExecution>, PhiError> {
         if calls.is_empty() {
             return Ok(Vec::new());
         }

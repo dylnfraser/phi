@@ -5,14 +5,14 @@ use std::{
 };
 
 use crate::{
-    apple::AppleBackend, error::FernError, model::BackendConfig, system::ocr::OcrBackend,
+    apple::AppleBackend, error::PhiError, model::BackendConfig, system::ocr::OcrBackend,
     tools::NeedleConfig,
 };
 
-/// Top-level runtime configuration for Fern, loadable from `fern.toml` /
-/// `~/.config/fern/config.toml` with environment variable overrides.
+/// Top-level runtime configuration for Phi, loadable from `phi.toml` /
+/// `~/.config/phi/config.toml` with environment variable overrides.
 #[derive(Clone, Debug, PartialEq)]
-pub struct FernConfig {
+pub struct PhiConfig {
     pub endpoint: String,
     pub model: String,
     pub api_key: Option<String>,
@@ -71,7 +71,7 @@ pub struct FernConfig {
     /// CalDAV server to find the collections on, when their URLs aren't set.
     pub caldav_server: Option<String>,
     pub caldav_username: String,
-    /// CalDAV password or app password. Prefer `FERN_CALDAV_PASSWORD` over the config file.
+    /// CalDAV password or app password. Prefer `PHI_CALDAV_PASSWORD` over the config file.
     pub caldav_password: String,
     /// Default media player for `media_control` (e.g. `Spotify`, `Music`, an MPRIS name like `vlc`).
     pub media_player: Option<String>,
@@ -117,7 +117,7 @@ pub struct FernConfig {
     pub memory_autosave: crate::context::facts::Autosave,
 }
 
-impl Default for FernConfig {
+impl Default for PhiConfig {
     fn default() -> Self {
         let base_dir = default_config_dir();
         Self {
@@ -189,7 +189,7 @@ impl Default for FernConfig {
     }
 }
 
-impl FernConfig {
+impl PhiConfig {
     /// Where tool calls are logged (next to the memory file).
     pub fn tool_log_path(&self) -> PathBuf {
         self.memory_path.parent().map_or_else(
@@ -206,10 +206,10 @@ impl FernConfig {
         )
     }
 
-    /// Loads configuration by checking `./fern.toml`, then `~/.config/fern/config.toml`,
-    /// falling back to defaults, and finally applying `FERN_*` environment overrides.
-    pub fn load() -> Result<Self, FernError> {
-        let local_path = PathBuf::from("fern.toml");
+    /// Loads configuration by checking `./phi.toml`, then `~/.config/phi/config.toml`,
+    /// falling back to defaults, and finally applying `PHI_*` environment overrides.
+    pub fn load() -> Result<Self, PhiError> {
+        let local_path = PathBuf::from("phi.toml");
         let user_path = default_config_dir().join("config.toml");
 
         let mut cfg = if local_path.exists() {
@@ -224,10 +224,10 @@ impl FernConfig {
         Ok(cfg)
     }
 
-    /// The file `load` reads and `/config set` writes: `./fern.toml` if it
+    /// The file `load` reads and `/config set` writes: `./phi.toml` if it
     /// exists, otherwise the user config file (created on first save).
     pub fn file_path() -> PathBuf {
-        let local = PathBuf::from("fern.toml");
+        let local = PathBuf::from("phi.toml");
         if local.exists() {
             local
         } else {
@@ -246,15 +246,15 @@ impl FernConfig {
 
     /// Applies `key = value` to this config and saves it to `path`, replacing an
     /// existing line for `key` or appending one. Other lines and comments are kept.
-    pub fn set_and_save(&mut self, path: &Path, key: &str, value: &str) -> Result<(), FernError> {
+    pub fn set_and_save(&mut self, path: &Path, key: &str, value: &str) -> Result<(), PhiError> {
         if let Some(spec) = crate::settings::find(key) {
             crate::settings::validate(spec, value).map_err(|msg| {
-                FernError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
+                PhiError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
             })?;
         }
         let mut probe = self.clone();
         if !probe.apply_pair(key, value) {
-            return Err(FernError::Io(std::io::Error::new(
+            return Err(PhiError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("unknown config key '{key}' (see /config)"),
             )));
@@ -288,7 +288,7 @@ impl FernConfig {
     }
 
     /// Parses a TOML configuration file on disk.
-    pub fn from_toml_file(path: impl AsRef<Path>) -> Result<Self, FernError> {
+    pub fn from_toml_file(path: impl AsRef<Path>) -> Result<Self, PhiError> {
         let content = fs::read_to_string(path)?;
         Ok(Self::from_toml_str(&content))
     }
@@ -544,160 +544,160 @@ impl FernConfig {
         !self.disabled_tools.iter().any(|t| t == id)
     }
 
-    /// Applies `FERN_*` environment variable overrides.
+    /// Applies `PHI_*` environment variable overrides.
     pub fn apply_env(&mut self) {
-        if let Ok(v) = env::var("FERN_ENDPOINT")
+        if let Ok(v) = env::var("PHI_ENDPOINT")
             && !v.trim().is_empty()
         {
             self.endpoint = v;
         }
-        if let Ok(v) = env::var("FERN_MODEL")
+        if let Ok(v) = env::var("PHI_MODEL")
             && !v.trim().is_empty()
         {
             self.model = v;
         }
-        if let Ok(v) = env::var("FERN_API_KEY") {
+        if let Ok(v) = env::var("PHI_API_KEY") {
             self.api_key = (!v.trim().is_empty()).then_some(v);
         }
-        if let Ok(v) = env::var("FERN_TOOL_ENDPOINT") {
+        if let Ok(v) = env::var("PHI_TOOL_ENDPOINT") {
             self.tool_endpoint = (!v.trim().is_empty()).then_some(v);
         }
-        if let Ok(v) = env::var("FERN_TOOL_MODEL") {
+        if let Ok(v) = env::var("PHI_TOOL_MODEL") {
             self.tool_model = (!v.trim().is_empty()).then_some(v);
         }
-        if let Ok(v) = env::var("FERN_TOOL_API_KEY") {
+        if let Ok(v) = env::var("PHI_TOOL_API_KEY") {
             self.tool_api_key = (!v.trim().is_empty()).then_some(v);
         }
-        if let Ok(v) = env::var("FERN_WEIGHTS")
+        if let Ok(v) = env::var("PHI_WEIGHTS")
             && !v.trim().is_empty()
         {
             self.weights_path = PathBuf::from(v);
         }
-        if let Ok(v) = env::var("FERN_SEMANTIC_MODEL")
+        if let Ok(v) = env::var("PHI_SEMANTIC_MODEL")
             && !v.trim().is_empty()
         {
             self.semantic_model = PathBuf::from(v);
         }
-        if let Ok(v) = env::var("FERN_SEMANTIC_ROUTING")
+        if let Ok(v) = env::var("PHI_SEMANTIC_ROUTING")
             && let Ok(on) = v.trim().parse()
         {
             self.semantic_routing = on;
         }
-        if let Ok(v) = env::var("FERN_MEMORY_PATH")
+        if let Ok(v) = env::var("PHI_MEMORY_PATH")
             && !v.trim().is_empty()
         {
             self.memory_path = PathBuf::from(v);
         }
-        if let Ok(v) = env::var("FERN_MAX_TOKENS")
+        if let Ok(v) = env::var("PHI_MAX_TOKENS")
             && let Ok(n) = v.parse::<u32>()
         {
             self.max_tokens = (n > 0).then_some(n);
         }
-        if let Ok(v) = env::var("FERN_TTS")
+        if let Ok(v) = env::var("PHI_TTS")
             && let Ok(b) = v.parse::<bool>()
         {
             self.tts_enabled = b;
         }
-        if let Ok(v) = env::var("FERN_VOICE") {
+        if let Ok(v) = env::var("PHI_VOICE") {
             self.tts_voice = (!v.trim().is_empty()).then_some(v);
         }
-        if let Ok(v) = env::var("FERN_WHISPER_MODEL")
+        if let Ok(v) = env::var("PHI_WHISPER_MODEL")
             && !v.trim().is_empty()
         {
             self.whisper_model_path = PathBuf::from(v);
         }
-        if let Ok(v) = env::var("FERN_WHISPER_URL") {
+        if let Ok(v) = env::var("PHI_WHISPER_URL") {
             self.whisper_server_url = (!v.trim().is_empty()).then_some(v);
         }
-        if let Ok(v) = env::var("FERN_HOTKEY") {
+        if let Ok(v) = env::var("PHI_HOTKEY") {
             self.hotkey = (!v.trim().is_empty()).then_some(v);
         }
-        if let Ok(v) = env::var("FERN_CLIPBOARD_CONTEXT")
+        if let Ok(v) = env::var("PHI_CLIPBOARD_CONTEXT")
             && let Ok(b) = v.parse::<bool>()
         {
             self.clipboard_context = b;
         }
-        if let Ok(v) = env::var("FERN_CALENDAR_BACKEND")
+        if let Ok(v) = env::var("PHI_CALENDAR_BACKEND")
             && let Some(b) = AppleBackend::parse(&v)
         {
             self.calendar_backend = b;
         }
-        if let Ok(v) = env::var("FERN_REMINDERS_BACKEND")
+        if let Ok(v) = env::var("PHI_REMINDERS_BACKEND")
             && let Some(b) = AppleBackend::parse(&v)
         {
             self.reminders_backend = b;
         }
-        if let Ok(v) = env::var("FERN_OCR_BACKEND")
+        if let Ok(v) = env::var("PHI_OCR_BACKEND")
             && let Some(b) = OcrBackend::parse(&v)
         {
             self.ocr_backend = b;
         }
-        if let Ok(v) = env::var("FERN_SEARCH_BACKEND")
+        if let Ok(v) = env::var("PHI_SEARCH_BACKEND")
             && !v.trim().is_empty()
         {
             self.search_backend = v;
         }
-        if let Ok(v) = env::var("FERN_SEARXNG_URL") {
+        if let Ok(v) = env::var("PHI_SEARXNG_URL") {
             self.searxng_url = (!v.trim().is_empty()).then_some(v);
         }
-        if let Ok(v) = env::var("FERN_CALDAV_CALENDAR_URL") {
+        if let Ok(v) = env::var("PHI_CALDAV_CALENDAR_URL") {
             self.caldav_calendar_url = (!v.trim().is_empty()).then_some(v);
         }
-        if let Ok(v) = env::var("FERN_CALDAV_SERVER") {
+        if let Ok(v) = env::var("PHI_CALDAV_SERVER") {
             self.caldav_server = (!v.trim().is_empty()).then_some(v);
         }
-        if let Ok(v) = env::var("FERN_CALDAV_TASKS_URL") {
+        if let Ok(v) = env::var("PHI_CALDAV_TASKS_URL") {
             self.caldav_tasks_url = (!v.trim().is_empty()).then_some(v);
         }
-        if let Ok(v) = env::var("FERN_CALDAV_USERNAME") {
+        if let Ok(v) = env::var("PHI_CALDAV_USERNAME") {
             self.caldav_username = v;
         }
-        if let Ok(v) = env::var("FERN_CALDAV_PASSWORD") {
+        if let Ok(v) = env::var("PHI_CALDAV_PASSWORD") {
             self.caldav_password = v;
         }
-        if let Ok(v) = env::var("FERN_MEDIA_PLAYER") {
+        if let Ok(v) = env::var("PHI_MEDIA_PLAYER") {
             self.media_player = (!v.trim().is_empty()).then_some(v);
         }
-        if let Ok(v) = env::var("FERN_EMOJI")
+        if let Ok(v) = env::var("PHI_EMOJI")
             && let Some(p) = crate::model::EmojiPolicy::parse(&v)
         {
             self.emoji = p;
         }
-        if let Ok(v) = env::var("FERN_CONVERSATIONAL_TOOLS") {
+        if let Ok(v) = env::var("PHI_CONVERSATIONAL_TOOLS") {
             self.conversational_tools = parse_list(&v);
         }
-        if let Ok(v) = env::var("FERN_CONVERSATIONAL_REPLIES")
+        if let Ok(v) = env::var("PHI_CONVERSATIONAL_REPLIES")
             && let Ok(b) = v.parse::<bool>()
         {
             self.conversational_replies = b;
         }
-        if let Ok(v) = env::var("FERN_ACTION_ROUTER")
+        if let Ok(v) = env::var("PHI_ACTION_ROUTER")
             && let Some(r) = crate::model::ActionRouter::parse(&v)
         {
             self.action_router = r;
         }
-        if let Ok(v) = env::var("FERN_LLM_TOOL_CALLS")
+        if let Ok(v) = env::var("PHI_LLM_TOOL_CALLS")
             && let Ok(b) = v.parse::<bool>()
         {
             self.llm_tool_calls = b;
         }
-        if let Ok(v) = env::var("FERN_CHAT_ONLY")
+        if let Ok(v) = env::var("PHI_CHAT_ONLY")
             && let Ok(b) = v.parse::<bool>()
         {
             self.chat_only = b;
         }
-        if let Ok(v) = env::var("FERN_THEME")
+        if let Ok(v) = env::var("PHI_THEME")
             && let Some(t) = crate::cli::theme::ThemeMode::parse(&v)
         {
             self.theme = t;
         }
-        if let Ok(v) = env::var("FERN_CONTEXT_PROVIDERS") {
+        if let Ok(v) = env::var("PHI_CONTEXT_PROVIDERS") {
             self.context_providers = parse_list(&v);
         }
-        if let Ok(v) = env::var("FERN_TOOLSETS") {
+        if let Ok(v) = env::var("PHI_TOOLSETS") {
             self.toolsets = parse_list(&v);
         }
-        if let Ok(v) = env::var("FERN_DISABLED_TOOLS") {
+        if let Ok(v) = env::var("PHI_DISABLED_TOOLS") {
             self.disabled_tools = parse_list(&v);
         }
     }
@@ -772,10 +772,10 @@ fn default_weights_path() -> PathBuf {
     if v3.exists() || !v2.exists() { v3 } else { v2 }
 }
 
-/// Returns Fern's config directory:
-/// - Windows: `%APPDATA%\fern`
-/// - elsewhere: `$XDG_CONFIG_HOME/fern`, else `~/.config/fern`
-/// - `.fern` in the current directory if none of those are set.
+/// Returns Phi's config directory:
+/// - Windows: `%APPDATA%\phi`
+/// - elsewhere: `$XDG_CONFIG_HOME/phi`, else `~/.config/phi`
+/// - `.phi` in the current directory if none of those are set.
 pub fn default_config_dir() -> PathBuf {
     let non_empty = |key: &str| {
         env::var_os(key)
@@ -785,15 +785,15 @@ pub fn default_config_dir() -> PathBuf {
     if cfg!(windows)
         && let Some(appdata) = non_empty("APPDATA")
     {
-        return appdata.join("fern");
+        return appdata.join("phi");
     }
     if let Some(xdg) = non_empty("XDG_CONFIG_HOME") {
-        return xdg.join("fern");
+        return xdg.join("phi");
     }
     non_empty("HOME")
         .or_else(|| non_empty("USERPROFILE"))
-        .map(|h| h.join(".config").join("fern"))
-        .unwrap_or_else(|| PathBuf::from(".fern"))
+        .map(|h| h.join(".config").join("phi"))
+        .unwrap_or_else(|| PathBuf::from(".phi"))
 }
 
 fn strip_toml_comment(line: &str) -> &str {

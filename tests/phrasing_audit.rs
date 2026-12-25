@@ -5,11 +5,11 @@
 //! two things in them must reach both.
 //!
 //! Run: `cargo test --release --test phrasing_audit -- --ignored --nocapture`
-#![cfg(fern_macos)]
+#![cfg(phi_macos)]
 
 use std::sync::{Arc, Mutex};
 
-use fern::{BoxFuture, LlmBackend, Model, Needle, Tool, ToolOutput, ToolSchema};
+use phi::{BoxFuture, LlmBackend, Model, Needle, Tool, ToolOutput, ToolSchema};
 use serde_json::Value;
 
 /// Records every call; answers like the real tool would, briefly.
@@ -196,10 +196,10 @@ const CASES: &[(&str, &[&str])] = &[
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the LLM server"]
 async fn everyday_phrasings_reach_the_right_tools() {
-    let config = fern::FernConfig::load().unwrap();
+    let config = phi::PhiConfig::load().unwrap();
     let memory =
-        fern::MemoryStore::load(std::env::temp_dir().join("fern-phrasing-audit-mem.json")).unwrap();
-    let (real_tools, _) = fern::build_tools(&config, &memory, ".".into());
+        phi::MemoryStore::load(std::env::temp_dir().join("phi-phrasing-audit-mem.json")).unwrap();
+    let (real_tools, _) = phi::build_tools(&config, &memory, ".".into());
     let schemas: Vec<(String, ToolSchema)> = real_tools
         .iter()
         .map(|t| (t.id().to_owned(), t.schema().clone()))
@@ -209,14 +209,14 @@ async fn everyday_phrasings_reach_the_right_tools() {
     let mut multi = (0, 0);
     for (request, expected) in CASES {
         let backend: Arc<dyn LlmBackend> =
-            Arc::new(fern::OpenAiCompatBackend::new(config.to_backend_config()).unwrap());
+            Arc::new(phi::OpenAiCompatBackend::new(config.to_backend_config()).unwrap());
         let mut needle = Needle::without_engine();
         if let Some(embedder) = config.semantic_embedder() {
             needle = needle.with_embedder(embedder.unwrap());
         }
-        // FERN_TOOL_ENDPOINT: another model picks the tools (as in Fern).
+        // PHI_TOOL_ENDPOINT: another model picks the tools (as in Phi).
         let picker: Option<Arc<dyn LlmBackend>> = config.to_tool_backend_config().map(|cfg| {
-            Arc::new(fern::OpenAiCompatBackend::new(cfg).unwrap()) as Arc<dyn LlmBackend>
+            Arc::new(phi::OpenAiCompatBackend::new(cfg).unwrap()) as Arc<dyn LlmBackend>
         });
         let mut model = Model::with_components(backend, "you are a helpful assistant.", needle)
             .with_conversational_replies(false)

@@ -1,8 +1,8 @@
 # Platform Guide
 
-Fern's core (REPL, HTTP server, Needle routing, memory, calculator, timers, web and dev tools) works the same everywhere. OS integrations come from the `system` toolset, which picks a backend for the current OS, and from the macOS-only `apple` toolset.
+Phi's core (REPL, HTTP server, Needle routing, memory, calculator, timers, web and dev tools) works the same everywhere. OS integrations come from the `system` toolset, which picks a backend for the current OS, and from the macOS-only `apple` toolset.
 
-Fern never needs a helper you have to compile. Each OS feature uses whichever command-line tool it finds on `PATH`, tried in the order listed below. Run `fern --doctor` to see which ones it found.
+Phi never needs a helper you have to compile. Each OS feature uses whichever command-line tool it finds on `PATH`, tried in the order listed below. Run `phi --doctor` to see which ones it found.
 
 ---
 
@@ -23,7 +23,7 @@ Everything works with a stock install.
 | Notifications, speech | `osascript`, `say` | |
 | Hotkey daemon | `CGEventTap` | Needs **Accessibility** permission. Supports `option+space` (default) and `cmd+shift+f`. |
 
-Permissions are granted to the app that runs Fern (Terminal, iTerm, your IDE). Fern embeds an `Info.plist` with Calendar and Reminders usage strings so macOS can show its permission prompt.
+Permissions are granted to the app that runs Phi (Terminal, iTerm, your IDE). Phi embeds an `Info.plist` with Calendar and Reminders usage strings so macOS can show its permission prompt.
 
 Optional: `brew install sox ffmpeg whisper-cpp tesseract`.
 
@@ -57,7 +57,7 @@ The `system` backend uses common desktop tools. Install the ones for the feature
 
 **Apps:** `open firefox` tries `gtk-launch firefox` (the `.desktop` id), then runs `firefox` from `PATH`. Multi-word names become dashed ids (`"visual studio code"` → `visual-studio-code`).
 
-**Hotkey daemon:** global hotkeys work on **X11** (default `ctrl+alt+space`). Wayland doesn't let apps grab global keys, so the daemon falls back to "press Enter" in the terminal. Instead, bind **`fern --listen`** (one voice turn, then exit) to a shortcut in your desktop's keyboard settings or compositor config, e.g. sway: `bindsym Ctrl+Alt+space exec fern --listen`.
+**Hotkey daemon:** global hotkeys work on **X11** (default `ctrl+alt+space`). Wayland doesn't let apps grab global keys, so the daemon falls back to "press Enter" in the terminal. Instead, bind **`phi --listen`** (one voice turn, then exit) to a shortcut in your desktop's keyboard settings or compositor config, e.g. sway: `bindsym Ctrl+Alt+space exec phi --listen`.
 
 **Dark mode** switches KDE Plasma between Breeze Dark and Breeze Light, and on GNOME/GTK desktops sets `color-scheme` (and `gtk-theme`). Other desktops aren't supported yet.
 
@@ -86,7 +86,7 @@ The backend uses PowerShell and inline C# that ships with Windows, so nothing ex
 | Hotkey daemon | `RegisterHotKey` via `global-hotkey` (default `ctrl+alt+space`) |
 | Microphone | `rec` (sox) or `ffmpeg` (DirectShow default device) |
 
-The config file lives at `%APPDATA%\fern\config.toml`.
+The config file lives at `%APPDATA%\phi\config.toml`.
 
 ---
 

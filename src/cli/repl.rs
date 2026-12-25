@@ -1,7 +1,7 @@
 use std::io::{self, BufRead, Write};
 
 use crate::{
-    Ambient, DEFAULT_STALE_DAYS, FernConfig, FernError, MemoryTier, Model,
+    Ambient, DEFAULT_STALE_DAYS, MemoryTier, Model, PhiConfig, PhiError,
     cli::{
         history,
         theme::{self, accent, accent_alt, muted},
@@ -168,7 +168,7 @@ pub const COMMANDS: &[CommandSpec] = &[
             sub("list", "", "list saved memories"),
             sub("set", "<key> <value>", "add or edit a memory"),
             sub("delete", "<key>", "delete a memory"),
-            sub("review", "", "show what fern saved without being asked"),
+            sub("review", "", "show what phi saved without being asked"),
             sub("stale", "", "show memories unused for 90 days"),
             sub("prune", "", "delete expired and stale memories"),
         ],
@@ -231,7 +231,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         "show commands and keys",
         &[],
     ),
-    cmd("/exit", "", "session", Some("/quit"), "quit fern", &[]),
+    cmd("/exit", "", "session", Some("/quit"), "quit phi", &[]),
 ];
 
 /// `/help` output: one line per command and subcommand.
@@ -313,9 +313,9 @@ pub fn activity_label(call: &crate::tools::ToolCall) -> String {
 pub fn apply_command(
     model: &mut Model,
     memory: &MemoryStore,
-    config: &mut FernConfig,
+    config: &mut PhiConfig,
     cmd: &SlashCommand,
-) -> Option<Result<Vec<String>, FernError>> {
+) -> Option<Result<Vec<String>, PhiError>> {
     let lines = match cmd {
         SlashCommand::Reset => {
             model.clear_history();
@@ -399,7 +399,7 @@ pub fn apply_command(
                 .map(|s| s.key.len())
                 .max()
                 .unwrap_or(0);
-            let mut lines = vec![format!("saving to {}", FernConfig::file_path().display())];
+            let mut lines = vec![format!("saving to {}", PhiConfig::file_path().display())];
             let mut category = "";
             for spec in crate::settings::SETTINGS {
                 if spec.category != category {
@@ -416,7 +416,7 @@ pub fn apply_command(
             lines
         }
         SlashCommand::ConfigSet { key, value } => {
-            let path = FernConfig::file_path();
+            let path = PhiConfig::file_path();
             if let Err(err) = config.set_and_save(&path, key, value) {
                 return Some(Err(err));
             }
@@ -438,7 +438,7 @@ pub fn apply_command(
             let when = if live {
                 "applied now"
             } else {
-                "restart fern to apply"
+                "restart phi to apply"
             };
             vec![format!("{key} = {shown} ({when})")]
         }
@@ -521,7 +521,7 @@ enum LineReader {
 }
 
 impl LineReader {
-    fn new(config: &FernConfig) -> Self {
+    fn new(config: &PhiConfig) -> Self {
         use std::io::IsTerminal;
         if io::stdin().is_terminal()
             && io::stdout().is_terminal()
@@ -575,23 +575,23 @@ impl LineReader {
     }
 }
 
-/// Runs the interactive Fern terminal REPL with streaming output, slash commands,
+/// Runs the interactive Phi terminal REPL with streaming output, slash commands,
 /// persistent memory controls, optional voice input (`/listen`), and TTS playback.
 /// Used when stdin isn't a terminal, with `--plain`, or without the `tui` feature.
 pub async fn run_repl(
     model: &mut Model,
     memory: &MemoryStore,
-    config: &mut FernConfig,
+    config: &mut PhiConfig,
     tts: &TtsEngine,
     stt: Option<&dyn SttProvider>,
     mut speak_enabled: bool,
-) -> Result<(), FernError> {
+) -> Result<(), PhiError> {
     if speak_enabled {
         tts.prepare();
     }
     println!(
         "{}{}",
-        theme::paint_bold("✦ fern", accent()),
+        theme::paint_bold("✦ phi", accent()),
         theme::paint("  ·  /help for commands  ·  /exit to quit", muted())
     );
 

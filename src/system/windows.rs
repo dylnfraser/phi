@@ -20,7 +20,7 @@ use crate::{
 
 pub struct WindowsSystem;
 
-/// Core Audio interop: `[FernAudio]::Volume` (0.0-1.0) and `[FernAudio]::Mute`.
+/// Core Audio interop: `[PhiAudio]::Volume` (0.0-1.0) and `[PhiAudio]::Mute`.
 const AUDIO_TYPE: &str = r#"
 Add-Type -TypeDefinition @'
 using System.Runtime.InteropServices;
@@ -39,7 +39,7 @@ interface IMMDevice { int Activate(ref System.Guid id, int clsCtx, int activatio
 [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 interface IMMDeviceEnumerator { int f(); int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice endpoint); }
 [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumeratorComObject { }
-public class FernAudio {
+public class PhiAudio {
   static IAudioEndpointVolume Vol() {
     var enumerator = new MMDeviceEnumeratorComObject() as IMMDeviceEnumerator;
     IMMDevice dev = null;
@@ -61,12 +61,12 @@ public class FernAudio {
 '@
 "#;
 
-/// user32 interop: `[FernUser32]::Key(vk)` taps a virtual key; `Monitor(state)` powers displays.
+/// user32 interop: `[PhiUser32]::Key(vk)` taps a virtual key; `Monitor(state)` powers displays.
 const USER32_TYPE: &str = r#"
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
-public class FernUser32 {
+public class PhiUser32 {
   [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
   [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
   public static void Key(byte vk) { keybd_event(vk, 0, 1, UIntPtr.Zero); keybd_event(vk, 0, 3, UIntPtr.Zero); }
@@ -76,15 +76,15 @@ public class FernUser32 {
 "#;
 
 /// WinRT bridge for Windows PowerShell 5.1: `Await $op ([ResultType])` blocks on
-/// an `IAsyncOperation<T>`. (PowerShell 7 dropped WinRT projection, so Fern always
+/// an `IAsyncOperation<T>`. (PowerShell 7 dropped WinRT projection, so Phi always
 /// launches `powershell.exe`.)
 const WINRT_AWAIT: &str = r#"
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$fernAsTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+$phiAsTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
   $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
   $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
 function Await($op, [Type]$type) {
-  $task = $fernAsTask.MakeGenericMethod($type).Invoke($null, @($op))
+  $task = $phiAsTask.MakeGenericMethod($type).Invoke($null, @($op))
   $task.Wait(-1) | Out-Null
   $task.Result
 }
@@ -151,7 +151,7 @@ impl SystemBackend for WindowsSystem {
     fn get_volume(&self) -> BoxFuture<'_, SysResult<u8>> {
         Box::pin(async {
             let out = ps(&format!(
-                "{AUDIO_TYPE}[math]::Round([FernAudio]::Volume * 100)"
+                "{AUDIO_TYPE}[math]::Round([PhiAudio]::Volume * 100)"
             ))
             .await?;
             out.trim()
@@ -163,14 +163,14 @@ impl SystemBackend for WindowsSystem {
     fn set_volume(&self, level: u8) -> BoxFuture<'_, SysResult<()>> {
         Box::pin(async move {
             let scalar = f32::from(level.min(100)) / 100.0;
-            ps(&format!("{AUDIO_TYPE}[FernAudio]::Volume = {scalar}")).await?;
+            ps(&format!("{AUDIO_TYPE}[PhiAudio]::Volume = {scalar}")).await?;
             Ok(())
         })
     }
 
     fn get_muted(&self) -> BoxFuture<'_, SysResult<bool>> {
         Box::pin(async {
-            let out = ps(&format!("{AUDIO_TYPE}[FernAudio]::Mute")).await?;
+            let out = ps(&format!("{AUDIO_TYPE}[PhiAudio]::Mute")).await?;
             Ok(out.trim().eq_ignore_ascii_case("true"))
         })
     }
@@ -178,7 +178,7 @@ impl SystemBackend for WindowsSystem {
     fn set_muted(&self, muted: bool) -> BoxFuture<'_, SysResult<()>> {
         Box::pin(async move {
             let value = if muted { "$true" } else { "$false" };
-            ps(&format!("{AUDIO_TYPE}[FernAudio]::Mute = {value}")).await?;
+            ps(&format!("{AUDIO_TYPE}[PhiAudio]::Mute = {value}")).await?;
             Ok(())
         })
     }
@@ -217,7 +217,7 @@ if ($s) {{
                     });
                 }
             };
-            ps(&format!("{USER32_TYPE}[FernUser32]::Key({vk})")).await?;
+            ps(&format!("{USER32_TYPE}[PhiUser32]::Key({vk})")).await?;
             Ok(msg.to_owned())
         })
     }
@@ -230,7 +230,7 @@ if ($s) {{
                         .await?;
                 }
                 PowerAction::SleepDisplay => {
-                    ps(&format!("{USER32_TYPE}[FernUser32]::Monitor(2)")).await?;
+                    ps(&format!("{USER32_TYPE}[PhiUser32]::Monitor(2)")).await?;
                 }
             }
             Ok(())

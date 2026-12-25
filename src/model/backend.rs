@@ -4,7 +4,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::{BoxFuture, error::FernError};
+use crate::{BoxFuture, error::PhiError};
 
 /// Conversation participant role compatible with OpenAI chat completions APIs.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,7 +125,7 @@ pub trait LlmBackend: Send + Sync {
     fn complete<'a>(
         &'a self,
         messages: &'a [MessageRef<'a>],
-    ) -> BoxFuture<'a, Result<String, FernError>>;
+    ) -> BoxFuture<'a, Result<String, PhiError>>;
 
     /// Streams token deltas via `on_delta` as they arrive and returns the full reply.
     ///
@@ -135,7 +135,7 @@ pub trait LlmBackend: Send + Sync {
         &'a self,
         messages: &'a [MessageRef<'a>],
         on_delta: &'a mut (dyn FnMut(&str) + Send),
-    ) -> BoxFuture<'a, Result<String, FernError>> {
+    ) -> BoxFuture<'a, Result<String, PhiError>> {
         Box::pin(async move {
             let full = self.complete(messages).await?;
             if !full.is_empty() {
@@ -148,10 +148,7 @@ pub trait LlmBackend: Send + Sync {
     /// Pre-warms the backend's KV cache with the static system prompt prefix.
     ///
     /// Default implementation is a no-op for backends that do not support prefix caching.
-    fn warmup_prefix<'a>(
-        &'a self,
-        _system_prompt: &'a str,
-    ) -> BoxFuture<'a, Result<(), FernError>> {
+    fn warmup_prefix<'a>(&'a self, _system_prompt: &'a str) -> BoxFuture<'a, Result<(), PhiError>> {
         Box::pin(async { Ok(()) })
     }
 
@@ -161,7 +158,7 @@ pub trait LlmBackend: Send + Sync {
     fn prefill<'a>(
         &'a self,
         _messages: &'a [MessageRef<'a>],
-    ) -> BoxFuture<'a, Result<(), FernError>> {
+    ) -> BoxFuture<'a, Result<(), PhiError>> {
         Box::pin(async { Ok(()) })
     }
 
@@ -172,7 +169,7 @@ pub trait LlmBackend: Send + Sync {
         &'a self,
         _messages: &'a [MessageRef<'a>],
         _tools: &'a Value,
-    ) -> BoxFuture<'a, Result<Option<ToolTurn>, FernError>> {
+    ) -> BoxFuture<'a, Result<Option<ToolTurn>, PhiError>> {
         Box::pin(async { Ok(None) })
     }
 
@@ -184,7 +181,7 @@ pub trait LlmBackend: Send + Sync {
         &'a self,
         messages: &'a [MessageRef<'a>],
         tools: &'a Value,
-    ) -> BoxFuture<'a, Result<Option<ToolTurn>, FernError>> {
+    ) -> BoxFuture<'a, Result<Option<ToolTurn>, PhiError>> {
         self.complete_with_tools(messages, tools)
     }
 
@@ -468,7 +465,7 @@ pub fn parse_sse_data_line(line: &str) -> Option<SseEvent> {
 
 impl OpenAiCompatBackend {
     /// Builds a new backend from `config`.
-    pub fn new(config: BackendConfig) -> Result<Self, FernError> {
+    pub fn new(config: BackendConfig) -> Result<Self, PhiError> {
         let mut builder = Client::builder()
             .connect_timeout(config.connect_timeout)
             .timeout(config.request_timeout);
@@ -514,18 +511,18 @@ impl OpenAiCompatBackend {
 
     /// Sends `payload`, retrying `503 Service Unavailable` (model still loading)
     /// for up to `loading_wait` when `wait_for_load` is set. Non-success statuses
-    /// become [`FernError::ApiStatus`].
+    /// become [`PhiError::ApiStatus`].
     async fn send<T: Serialize>(
         &self,
         payload: &T,
         wait_for_load: bool,
-    ) -> Result<reqwest::Response, FernError> {
+    ) -> Result<reqwest::Response, PhiError> {
         let deadline = tokio::time::Instant::now() + self.config.loading_wait;
         loop {
             let response = match self.post_request(payload).send().await {
                 Ok(response) => response,
                 Err(err) if err.is_connect() => {
-                    return Err(FernError::BackendUnreachable(self.config.endpoint.clone()));
+                    return Err(PhiError::BackendUnreachable(self.config.endpoint.clone()));
                 }
                 Err(err) => return Err(err.into()),
             };
@@ -541,7 +538,7 @@ impl OpenAiCompatBackend {
                 continue;
             }
             let body = response.text().await.unwrap_or_default();
-            return Err(FernError::ApiStatus {
+            return Err(PhiError::ApiStatus {
                 status: status.as_u16(),
                 body,
             });
@@ -549,7 +546,7 @@ impl OpenAiCompatBackend {
     }
 
     /// Streams one completion, returning the full text. Errors after the first
-    /// delta are reported as [`FernError::StreamInterrupted`].
+    /// delta are reported as [`PhiError::StreamInterrupted`].
     async fn stream_once(
         &self,
         payload: &ChatRequest<'_>,
@@ -570,7 +567,7 @@ impl OpenAiCompatBackend {
                 Ok(None) => break,
                 Err(err) if full.is_empty() => return Err(StreamFailure::BeforeOutput(err)),
                 Err(err) => {
-                    return Err(StreamFailure::Fatal(FernError::StreamInterrupted(
+                    return Err(StreamFailure::Fatal(PhiError::StreamInterrupted(
                         err.to_string(),
                     )));
                 }
@@ -614,14 +611,14 @@ const LOADING_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 enum StreamFailure {
     /// The stream broke before any text arrived, so the request can be retried.
     BeforeOutput(reqwest::Error),
-    Fatal(FernError),
+    Fatal(PhiError),
 }
 
 impl LlmBackend for OpenAiCompatBackend {
     fn complete<'a>(
         &'a self,
         messages: &'a [MessageRef<'a>],
-    ) -> BoxFuture<'a, Result<String, FernError>> {
+    ) -> BoxFuture<'a, Result<String, PhiError>> {
         Box::pin(async move {
             let payload = ChatRequest {
                 model: &self.config.model,
@@ -641,7 +638,7 @@ impl LlmBackend for OpenAiCompatBackend {
                 .into_iter()
                 .next()
                 .and_then(|choice| choice.message.content)
-                .ok_or(FernError::EmptyResponse)
+                .ok_or(PhiError::EmptyResponse)
         })
     }
 
@@ -649,7 +646,7 @@ impl LlmBackend for OpenAiCompatBackend {
         &'a self,
         messages: &'a [MessageRef<'a>],
         on_delta: &'a mut (dyn FnMut(&str) + Send),
-    ) -> BoxFuture<'a, Result<String, FernError>> {
+    ) -> BoxFuture<'a, Result<String, PhiError>> {
         Box::pin(async move {
             let payload = ChatRequest {
                 model: &self.config.model,
@@ -670,7 +667,7 @@ impl LlmBackend for OpenAiCompatBackend {
                     match self.stream_once(&payload, on_delta).await {
                         Ok(full) => Ok(full),
                         Err(StreamFailure::BeforeOutput(err)) => {
-                            Err(FernError::StreamInterrupted(err.to_string()))
+                            Err(PhiError::StreamInterrupted(err.to_string()))
                         }
                         Err(StreamFailure::Fatal(err)) => Err(err),
                     }
@@ -684,7 +681,7 @@ impl LlmBackend for OpenAiCompatBackend {
         &'a self,
         messages: &'a [MessageRef<'a>],
         tools: &'a Value,
-    ) -> BoxFuture<'a, Result<Option<ToolTurn>, FernError>> {
+    ) -> BoxFuture<'a, Result<Option<ToolTurn>, PhiError>> {
         Box::pin(self.tool_turn(messages, tools, "auto"))
     }
 
@@ -692,7 +689,7 @@ impl LlmBackend for OpenAiCompatBackend {
         &'a self,
         messages: &'a [MessageRef<'a>],
         tools: &'a Value,
-    ) -> BoxFuture<'a, Result<Option<ToolTurn>, FernError>> {
+    ) -> BoxFuture<'a, Result<Option<ToolTurn>, PhiError>> {
         Box::pin(async move {
             // Forcing a call sometimes makes the model reason first (seconds,
             // and it can run out of tokens before calling). The stream is cut
@@ -704,7 +701,7 @@ impl LlmBackend for OpenAiCompatBackend {
         })
     }
 
-    fn warmup_prefix<'a>(&'a self, system_prompt: &'a str) -> BoxFuture<'a, Result<(), FernError>> {
+    fn warmup_prefix<'a>(&'a self, system_prompt: &'a str) -> BoxFuture<'a, Result<(), PhiError>> {
         Box::pin(async move {
             let messages = [
                 MessageRef {
@@ -743,7 +740,7 @@ impl LlmBackend for OpenAiCompatBackend {
     fn prefill<'a>(
         &'a self,
         messages: &'a [MessageRef<'a>],
-    ) -> BoxFuture<'a, Result<(), FernError>> {
+    ) -> BoxFuture<'a, Result<(), PhiError>> {
         Box::pin(async move {
             let payload = ChatRequest {
                 model: &self.config.model,
@@ -808,9 +805,9 @@ impl OpenAiCompatBackend {
         messages: &[MessageRef<'_>],
         tools: &Value,
         tool_choice: &'static str,
-    ) -> Result<Option<ToolTurn>, FernError> {
+    ) -> Result<Option<ToolTurn>, PhiError> {
         // Streamed, so a plain-text answer can be cut off at its first
-        // word: Fern only wants the call, and a text reply here would be
+        // word: Phi only wants the call, and a text reply here would be
         // thrown away (it can take seconds to generate).
         let payload = ToolChatRequest {
             base: ChatRequest {
@@ -832,7 +829,7 @@ impl OpenAiCompatBackend {
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|e| FernError::StreamInterrupted(e.to_string()))?
+            .map_err(|e| PhiError::StreamInterrupted(e.to_string()))?
         {
             buffer.push_str(&String::from_utf8_lossy(&chunk));
             while let Some(pos) = buffer.find('\n') {

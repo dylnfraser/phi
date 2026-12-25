@@ -38,7 +38,7 @@ type Timers = Arc<Mutex<BTreeMap<u64, ActiveTimer>>>;
 
 /// Async countdown timers that fire desktop notifications on completion.
 /// With [`TimerTool::with_persistence`], running timers are saved and re-armed
-/// when Fern starts again.
+/// when Phi starts again.
 pub struct TimerTool {
     schema: ToolSchema,
     next_id: Arc<AtomicU64>,
@@ -141,7 +141,7 @@ impl TimerTool {
             timers.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
             persist(&timers, store.as_deref());
             if notify_os {
-                crate::platform::notify("Fern Timer", &format!("{fired_label} finished")).await;
+                crate::platform::notify("Phi Timer", &format!("{fired_label} finished")).await;
             }
         });
         self.timers

@@ -1,10 +1,10 @@
-//! Typed descriptions of every Fern setting. One registry drives the `/config`
-//! editor, `/config set` validation and completion, `fern --config-schema`
+//! Typed descriptions of every Phi setting. One registry drives the `/config`
+//! editor, `/config set` validation and completion, `phi --config-schema`
 //! (JSON Schema for editor autocomplete), and the docs.
 
 use serde_json::{Map, Value, json};
 
-use crate::FernConfig;
+use crate::PhiConfig;
 
 /// How a setting's value is edited and validated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -333,7 +333,7 @@ pub const SETTINGS: &[SettingSpec] = &[
         "Tools",
         Secret,
         false,
-        "CalDAV password or app password (FERN_CALDAV_PASSWORD keeps it out of the file).",
+        "CalDAV password or app password (PHI_CALDAV_PASSWORD keeps it out of the file).",
     ),
     // Voice
     spec("tts_enabled", "Voice", Bool, false, "Speak replies aloud."),
@@ -429,7 +429,7 @@ pub fn find(key: &str) -> Option<&'static SettingSpec> {
     SETTINGS.iter().find(|s| s.key == key)
 }
 
-impl FernConfig {
+impl PhiConfig {
     /// The value of `key` as you would type it into `/config set` (secrets empty).
     pub fn raw_value(&self, key: &str) -> Option<String> {
         let opt = |v: &Option<String>| v.clone().unwrap_or_default();
@@ -569,7 +569,7 @@ pub fn json_schema() -> Value {
     }
     json!({
         "$schema": "http://json-schema.org/draft-07/schema#",
-        "title": "Fern configuration",
+        "title": "Phi configuration",
         "type": "object",
         "additionalProperties": true,
         "properties": properties,

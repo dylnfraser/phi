@@ -1,5 +1,5 @@
 //! Cross-platform live context providers (time, battery, network, clipboard,
-//! active window), selected with `context_providers` in `fern.toml`.
+//! active window), selected with `context_providers` in `phi.toml`.
 //!
 //! | provider     | macOS                   | Linux                                  | Windows                      |
 //! |--------------|-------------------------|----------------------------------------|------------------------------|
@@ -203,13 +203,13 @@ pub fn active_app_provider() -> Dynamic {
                 quiet_ps(
                     r#"Add-Type -TypeDefinition @'
 using System; using System.Runtime.InteropServices; using System.Text;
-public class FernFg {
+public class PhiFg {
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
   public static string Title() { var sb = new StringBuilder(512); GetWindowText(GetForegroundWindow(), sb, 512); return sb.ToString(); }
 }
 '@
-[FernFg]::Title()"#,
+[PhiFg]::Title()"#,
                 )
                 .await
             }

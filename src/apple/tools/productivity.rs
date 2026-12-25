@@ -1,6 +1,6 @@
 //! Apple Reminders, Calendar, and Notes tools (EventKit with AppleScript fallback).
 //!
-//! Every change is read back from the store before Fern reports it, so a reply
+//! Every change is read back from the store before Phi reports it, so a reply
 //! like "added 'piano practice' on Work, Mon Dec 14, 6:00-7:00 PM" means the
 //! event exists. Changes made through EventKit record how to undo them.
 

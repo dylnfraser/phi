@@ -11,7 +11,7 @@ cargo test --release --test routing_bench -- --ignored --nocapture # the report 
 
 ## Results (held-out split, December 15, 2026, 21 tools)
 
-Keyword ranking is `rank_tools_lexical`, which Fern used before; semantic is the [tool index](../src/tools/semantic.rs) with `potion-base-8M`, spelling fixes included.
+Keyword ranking is `rank_tools_lexical`, which Phi used before; semantic is the [tool index](../src/tools/semantic.rs) with `potion-base-8M`, spelling fixes included.
 
 | Decision | Keywords (before) | Now |
 |---|---|---|
@@ -27,7 +27,7 @@ Keyword ranking is `rank_tools_lexical`, which Fern used before; semantic is the
 
 "Needs a tool" is what `Needle::has_relevant_tools` decides: the request is closer to a tool's examples than to small talk (`src/tools/intents.json`), or it shares words with a tool and isn't clearly small talk. The three small-talk messages it sends to the tool picker are "im bored", "any tips for a free afternoon", and "what did i say 4 messages ago" (which looks like the research tool's "what do experts say about ...").
 
-Building the index (embedding the tool examples and about 110 small-talk examples, training the read/change classifier) takes about 150 ms in a release build. Fern does it on a background thread at startup.
+Building the index (embedding the tool examples and about 110 small-talk examples, training the read/change classifier) takes about 150 ms in a release build. Phi does it on a background thread at startup.
 
 The training split is no longer a fair measure: some tool examples were written to cover phrasings from it. Use the held-out numbers.
 
@@ -47,7 +47,7 @@ The training split is no longer a fair measure: some tool examples were written 
 
 ### Generated examples
 
-531 more examples, written by Gemma 4 E2B (8–15 new phrasings per tool and action, from the manifest's own; copies of held-out requests removed), loaded with `FERN_EXTRA_EXAMPLES=<file>`. Held out, December 15:
+531 more examples, written by Gemma 4 E2B (8–15 new phrasings per tool and action, from the manifest's own; copies of held-out requests removed), loaded with `PHI_EXTRA_EXAMPLES=<file>`. Held out, December 15:
 
 | | Hand-written only | Plus generated |
 |---|---|---|
@@ -64,14 +64,14 @@ A route can go once the generic fast path (`confident_call`, any tool) makes the
 
 ## Small models as the tool picker
 
-The phrasing audit with another model picking tools (`FERN_ENDPOINT` pointed at a second llama-server), December 15, 2026, M-series MacBook:
+The phrasing audit with another model picking tools (`PHI_ENDPOINT` pointed at a second llama-server), December 15, 2026, M-series MacBook:
 
 | Model | Right tools | Average per request |
 |---|---|---|
 | Gemma 4 E2B Q8_0 (default) | 69 of 69 | 256 ms |
 | Qwen3-1.7B Q8_0 | 65 of 69 (both runs) | 339–443 ms |
 
-Then with Gemma 4 E2B still writing replies and another model as the tool picker (`FERN_TOOL_ENDPOINT`, a second llama-server with `--jinja`), all Q8_0, December 15 (74 requests):
+Then with Gemma 4 E2B still writing replies and another model as the tool picker (`PHI_TOOL_ENDPOINT`, a second llama-server with `--jinja`), all Q8_0, December 15 (74 requests):
 
 | Tool picker | Right tools | Average per request the picker handled |
 |---|---|---|

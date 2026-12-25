@@ -1,6 +1,6 @@
-# Fern example configuration. Copy to ./fern.toml or your user config file:
-#   macOS/Linux: ~/.config/fern/config.toml   Windows: %APPDATA%\fern\config.toml
-# Every key is optional. FERN_* environment variables override these values.
+# Phi example configuration. Copy to ./phi.toml or your user config file:
+#   macOS/Linux: ~/.config/phi/config.toml   Windows: %APPDATA%\phi\config.toml
+# Every key is optional. PHI_* environment variables override these values.
 # Full reference: docs/configuration.md
 
 # --- LLM backend -------------------------------------------------------------
@@ -73,7 +73,7 @@ ocr_backend = "auto"
 search_backend = "duckduckgo"
 # searxng_url = "http://localhost:8888"
 
-# CalDAV (Fastmail, Nextcloud, iCloud, ...). Set the password via FERN_CALDAV_PASSWORD.
+# CalDAV (Fastmail, Nextcloud, iCloud, ...). Set the password via PHI_CALDAV_PASSWORD.
 # Just the server: your calendar and task list are found on it.
 # caldav_server = "caldav.fastmail.com"
 # Or the collection URLs themselves:

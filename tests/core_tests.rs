@@ -6,10 +6,10 @@ use std::{
     time::Duration,
 };
 
-use fern::{
+use phi::{
     Ambient, AppLauncherTool, BackendConfig, BoxFuture, CalculatorTool, ContextProvider, Dynamic,
-    FastRoute, FernConfig, FernError, FnTool, HotkeyCombo, LlmBackend, MemoryEntry, MemoryStore,
-    MemoryTier, MemoryTool, Message, MessageRef, Model, ModifierFlags, Needle, NeedleConfig, Role,
+    FastRoute, FnTool, HotkeyCombo, LlmBackend, MemoryEntry, MemoryStore, MemoryTier, MemoryTool,
+    Message, MessageRef, Model, ModifierFlags, Needle, NeedleConfig, PhiConfig, PhiError, Role,
     SentenceChunker, ShellTool, SlashCommand, TimerTool, Tool, ToolCall, ToolOutput, ToolSchema,
     VadConfig, VadDetector, VadEvent, VolumeTool, WakeWordDetector, build_whisper_multipart_body,
     clean_whisper_transcript, dispatch_http_request, fuzzy_match_title,
@@ -75,7 +75,7 @@ impl LlmBackend for MockBackend {
     fn complete<'a>(
         &'a self,
         messages: &'a [MessageRef<'a>],
-    ) -> BoxFuture<'a, Result<String, FernError>> {
+    ) -> BoxFuture<'a, Result<String, PhiError>> {
         let snapshot: Vec<Message> = messages
             .iter()
             .map(|m| Message {
@@ -95,7 +95,7 @@ impl LlmBackend for MockBackend {
         let reply = self.reply.clone();
         Box::pin(async move {
             if should_fail {
-                Err(FernError::ApiStatus {
+                Err(PhiError::ApiStatus {
                     status: 503,
                     body: "server unavailable".to_owned(),
                 })
@@ -108,7 +108,7 @@ impl LlmBackend for MockBackend {
     fn prefill<'a>(
         &'a self,
         messages: &'a [MessageRef<'a>],
-    ) -> BoxFuture<'a, Result<(), FernError>> {
+    ) -> BoxFuture<'a, Result<(), PhiError>> {
         let owned: Vec<Message> = messages
             .iter()
             .map(|m| Message {
@@ -120,7 +120,7 @@ impl LlmBackend for MockBackend {
         Box::pin(async { Ok(()) })
     }
 
-    fn warmup_prefix<'a>(&'a self, system_prompt: &'a str) -> BoxFuture<'a, Result<(), FernError>> {
+    fn warmup_prefix<'a>(&'a self, system_prompt: &'a str) -> BoxFuture<'a, Result<(), PhiError>> {
         self.warmups.lock().unwrap().push(system_prompt.to_owned());
         Box::pin(async { Ok(()) })
     }
@@ -129,7 +129,7 @@ impl LlmBackend for MockBackend {
         &'a self,
         messages: &'a [MessageRef<'a>],
         tools: &'a Value,
-    ) -> BoxFuture<'a, Result<Option<fern::model::ToolTurn>, FernError>> {
+    ) -> BoxFuture<'a, Result<Option<phi::model::ToolTurn>, PhiError>> {
         self.tool_message_counts
             .lock()
             .unwrap()
@@ -150,7 +150,7 @@ impl LlmBackend for MockBackend {
         self.tool_offers.lock().unwrap().push(names);
         let calls = std::mem::take(&mut *self.tool_calls.lock().unwrap());
         Box::pin(async move {
-            Ok(Some(fern::model::ToolTurn {
+            Ok(Some(phi::model::ToolTurn {
                 content: String::new(),
                 calls,
             }))
@@ -282,7 +282,7 @@ fn needle_load_fails_fast_on_missing_weights() {
     let err = Needle::load("weights/does_not_exist.cact")
         .err()
         .expect("missing weights should return an error");
-    assert!(matches!(err, FernError::NeedleLoad { .. }));
+    assert!(matches!(err, PhiError::NeedleLoad { .. }));
 }
 
 #[tokio::test]
@@ -290,7 +290,7 @@ async fn model_builds_kv_cache_friendly_messages_and_avoids_noise() {
     let backend = Arc::new(MockBackend::new("hey there"));
     let mut model = Model::with_components(
         Arc::clone(&backend) as Arc<dyn LlmBackend>,
-        "you are fern",
+        "you are phi",
         Needle::without_engine(),
     );
 
@@ -311,7 +311,7 @@ async fn model_builds_kv_cache_friendly_messages_and_avoids_noise() {
     assert_eq!(msgs[0].role, Role::System);
     assert_eq!(
         msgs[0].content,
-        "you are fern\n\n[ambient context]\nlocation: toronto\nname: alex"
+        "you are phi\n\n[ambient context]\nlocation: toronto\nname: alex"
     );
     assert_eq!(msgs[1].role, Role::User);
     assert_eq!(
@@ -338,7 +338,7 @@ async fn model_history_is_transactional_and_trimmed_by_sliding_window() {
     // Turn 2 fails — history must remain clean with no orphaned User message.
     backend.set_fail_next(true);
     let err = model.prompt("turn 2 failed").await;
-    assert!(matches!(err, Err(FernError::ApiStatus { status: 503, .. })));
+    assert!(matches!(err, Err(PhiError::ApiStatus { status: 503, .. })));
     assert_eq!(model.history().len(), 2);
     assert_eq!(model.history()[0].content, "turn 1");
 
@@ -416,7 +416,7 @@ async fn model_streaming_warmup_and_token_budget() {
 #[test]
 fn config_parses_toml_and_builds_backend_and_needle_configs() {
     let raw = r#"
-        # Fern config
+        # Phi config
         [backend]
         endpoint = "http://127.0.0.1:8080/v1/chat/completions" # inline comment
         model = 'local-gemma-q4'
@@ -431,7 +431,7 @@ fn config_parses_toml_and_builds_backend_and_needle_configs() {
         tts_voice = "Samantha"
     "#;
 
-    let cfg = FernConfig::from_toml_str(raw);
+    let cfg = PhiConfig::from_toml_str(raw);
     assert_eq!(cfg.endpoint, "http://127.0.0.1:8080/v1/chat/completions");
     assert_eq!(cfg.model, "local-gemma-q4");
     assert_eq!(cfg.api_key.as_deref(), Some("secret-token"));
@@ -451,7 +451,7 @@ fn config_parses_toml_and_builds_backend_and_needle_configs() {
 #[tokio::test]
 async fn memory_store_persists_atomically_and_memory_tool_works() {
     let tmp_path =
-        std::env::temp_dir().join(format!("fern_test_memory_{}.json", std::process::id()));
+        std::env::temp_dir().join(format!("phi_test_memory_{}.json", std::process::id()));
     let _ = std::fs::remove_file(&tmp_path);
 
     let store = MemoryStore::load(&tmp_path).unwrap();
@@ -568,10 +568,10 @@ async fn shell_tool_blocks_dangerous_and_honors_confirmation() {
 
     let allow_shell = ShellTool::with_confirm(Arc::new(|_| true));
     let ok = allow_shell
-        .execute(json!({ "command": "echo fern-ok" }))
+        .execute(json!({ "command": "echo phi-ok" }))
         .await
         .unwrap();
-    assert_eq!(ok, ToolOutput::Context("fern-ok".to_owned()));
+    assert_eq!(ok, ToolOutput::Context("phi-ok".to_owned()));
 }
 
 #[test]
@@ -610,7 +610,7 @@ fn vad_segments_speech_and_writes_valid_wav() {
     };
     assert_eq!(samples.len(), 160 * 4);
 
-    let wav_path = std::env::temp_dir().join(format!("fern_vad_test_{}.wav", std::process::id()));
+    let wav_path = std::env::temp_dir().join(format!("phi_vad_test_{}.wav", std::process::id()));
     write_wav_i16(&wav_path, &samples, 16_000).unwrap();
     let bytes = std::fs::read(&wav_path).unwrap();
     assert_eq!(&bytes[0..4], b"RIFF");
@@ -621,18 +621,21 @@ fn vad_segments_speech_and_writes_valid_wav() {
 
 #[test]
 fn wake_word_detector_and_whisper_transcript_cleanup() {
-    let wake = WakeWordDetector::default_fern();
+    let wake = WakeWordDetector::default_phi();
     assert_eq!(
-        wake.strip_wake_word("Hey Fern, what time is it?")
-            .as_deref(),
+        wake.strip_wake_word("Hey Phi, what time is it?").as_deref(),
         Some("what time is it?")
     );
     assert_eq!(
-        wake.strip_wake_word("fern: set a timer for 5 min")
+        wake.strip_wake_word("phi: set a timer for 5 min")
             .as_deref(),
         Some("set a timer for 5 min")
     );
-    assert_eq!(wake.strip_wake_word("ferns are green"), None);
+    assert_eq!(wake.strip_wake_word("philosophy is hard"), None);
+    assert_eq!(
+        wake.strip_wake_word("Hey Fi, what time is it?").as_deref(),
+        Some("what time is it?")
+    );
     assert_eq!(wake.strip_wake_word("what is 2 + 2"), None);
 
     let cleaned =
@@ -788,7 +791,7 @@ async fn zero_llm_fast_router_and_chained_tools_never_wake_llm() {
 #[tokio::test]
 async fn memory_tiers_ttl_expiry_staleness_and_retrieval() {
     let tmp_path =
-        std::env::temp_dir().join(format!("fern_test_tiered_mem_{}.json", std::process::id()));
+        std::env::temp_dir().join(format!("phi_test_tiered_mem_{}.json", std::process::id()));
     let _ = std::fs::remove_file(&tmp_path);
 
     // 1. Verify backward-compatible loading of legacy flat JSON ("key": "value").
@@ -802,7 +805,7 @@ async fn memory_tiers_ttl_expiry_staleness_and_retrieval() {
     store
         .set_with_options(
             "wifi_guest",
-            "password is fern-guest-42",
+            "password is phi-guest-42",
             MemoryTier::Normal,
             None,
         )
@@ -825,7 +828,7 @@ async fn memory_tiers_ttl_expiry_staleness_and_retrieval() {
     let backend = Arc::new(MockBackend::new("got it"));
     let mut model = Model::with_components(
         Arc::clone(&backend) as Arc<dyn LlmBackend>,
-        "you are fern",
+        "you are phi",
         Needle::without_engine(),
     )
     .with_memory_store(reloaded.clone());
@@ -837,9 +840,9 @@ async fn memory_tiers_ttl_expiry_staleness_and_retrieval() {
     let calls = backend.captured_calls();
     assert_eq!(calls[0][0].role, Role::System);
     assert!(calls[0][0].content.contains("user_name: alex"));
-    assert!(!calls[0][0].content.contains("fern-guest-42"));
+    assert!(!calls[0][0].content.contains("phi-guest-42"));
     assert!(calls[0][1].content.contains("[relevant memory]"));
-    assert!(calls[0][1].content.contains("fern-guest-42"));
+    assert!(calls[0][1].content.contains("phi-guest-42"));
 
     // 4. Stale pruning deletes old Normal entries while preserving Core entries.
     let mut entries = reloaded.entries_snapshot();
@@ -929,9 +932,9 @@ async fn macos_extras_fast_routes_telemetry_and_local_http_server() {
 
 #[test]
 fn config_selects_toolsets_and_backends() {
-    use fern::{AppleBackend, Toolset};
+    use phi::{AppleBackend, Toolset};
 
-    let cfg = FernConfig::from_toml_str(
+    let cfg = PhiConfig::from_toml_str(
         r#"
         toolsets = ["core", "web"]
         disabled_tools = "weather, wikipedia"
@@ -949,9 +952,9 @@ fn config_selects_toolsets_and_backends() {
     assert_eq!(Toolset::parse("MacOS"), Some(Toolset::Apple));
     assert_eq!(Toolset::parse("system"), Some(Toolset::System));
     assert_eq!(Toolset::parse("nope"), None);
-    assert_eq!(Toolset::Apple.available(), cfg!(fern_macos));
+    assert_eq!(Toolset::Apple.available(), cfg!(phi_macos));
     assert!(Toolset::System.available());
-    assert!(FernConfig::default().toolsets.contains(&"core".to_owned()));
+    assert!(PhiConfig::default().toolsets.contains(&"core".to_owned()));
 
     assert_eq!(AppleBackend::Auto.use_native(false), Ok(false));
     assert_eq!(AppleBackend::Auto.use_native(true), Ok(true));
@@ -961,15 +964,15 @@ fn config_selects_toolsets_and_backends() {
 
 #[test]
 fn build_tools_honors_toolsets_and_disabled_tools() {
-    let tmp = std::env::temp_dir().join("fern_toolsets_test_mem.json");
+    let tmp = std::env::temp_dir().join("phi_toolsets_test_mem.json");
     let memory = MemoryStore::load(&tmp).unwrap();
-    let cfg = FernConfig::from_toml_str(
+    let cfg = PhiConfig::from_toml_str(
         r#"
         toolsets = ["core", "web", "bogus", "macos", "system"]
         disabled_tools = ["web_search", "screen_ocr"]
         "#,
     );
-    let (tools, skipped) = fern::build_tools(&cfg, &memory, ".".into());
+    let (tools, skipped) = phi::build_tools(&cfg, &memory, ".".into());
     let ids: Vec<&str> = tools.iter().map(|t| t.id()).collect();
 
     assert!(ids.contains(&"calculator"));
@@ -977,13 +980,13 @@ fn build_tools_honors_toolsets_and_disabled_tools() {
     assert!(ids.contains(&"weather"));
     assert!(!ids.contains(&"web_search"));
     assert!(!ids.contains(&"shell"));
-    assert_eq!(ids.contains(&"calendar"), cfg!(fern_macos));
+    assert_eq!(ids.contains(&"calendar"), cfg!(phi_macos));
     assert!(ids.contains(&"volume"));
     assert!(ids.contains(&"file_search"));
     assert!(!ids.contains(&"screen_ocr"));
 
     let mut expected_skipped = vec!["bogus".to_owned()];
-    if !cfg!(fern_macos) {
+    if !cfg!(phi_macos) {
         expected_skipped.push("macos".to_owned());
     }
     assert_eq!(skipped, expected_skipped);
@@ -992,7 +995,7 @@ fn build_tools_honors_toolsets_and_disabled_tools() {
 
 #[test]
 fn system_output_parsers_and_helpers() {
-    use fern::{
+    use phi::{
         platform::base64,
         system::{parse_percent, parse_wpctl_volume, search::walk},
     };
@@ -1016,7 +1019,7 @@ fn system_output_parsers_and_helpers() {
     assert_eq!(base64(b"foo"), "Zm9v");
     assert_eq!(base64(b"hello world"), "aGVsbG8gd29ybGQ=");
 
-    let root = std::env::temp_dir().join(format!("fern_walk_test_{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("phi_walk_test_{}", std::process::id()));
     let nested = root.join("docs").join("taxes");
     std::fs::create_dir_all(&nested).unwrap();
     std::fs::create_dir_all(root.join(".hidden")).unwrap();
@@ -1031,7 +1034,7 @@ fn system_output_parsers_and_helpers() {
 
 #[test]
 fn ocr_backend_and_fast_routes_are_platform_neutral() {
-    use fern::OcrBackend;
+    use phi::OcrBackend;
 
     assert_eq!(OcrBackend::parse("tesseract"), Some(OcrBackend::Tesseract));
     assert_eq!(OcrBackend::parse("vision"), Some(OcrBackend::Vision));
@@ -1040,7 +1043,7 @@ fn ocr_backend_and_fast_routes_are_platform_neutral() {
     let auto = OcrBackend::Auto.resolve();
     assert_ne!(auto, OcrBackend::Auto);
 
-    let cfg = FernConfig::from_toml_str("ocr_backend = \"tesseract\"\nmedia_player = \"vlc\"");
+    let cfg = PhiConfig::from_toml_str("ocr_backend = \"tesseract\"\nmedia_player = \"vlc\"");
     assert_eq!(cfg.ocr_backend, OcrBackend::Tesseract);
     assert_eq!(cfg.media_player.as_deref(), Some("vlc"));
 
@@ -1057,9 +1060,9 @@ fn ocr_backend_and_fast_routes_are_platform_neutral() {
 
 #[test]
 fn doctor_report_lists_toolsets_and_platform() {
-    let cfg = FernConfig::from_toml_str("toolsets = [\"core\"]\ndisabled_tools = [\"timer\"]");
-    let report = fern::doctor_report(&cfg, Some(false));
-    assert!(report.contains(fern::Os::current().name()));
+    let cfg = PhiConfig::from_toml_str("toolsets = [\"core\"]\ndisabled_tools = [\"timer\"]");
+    let report = phi::doctor_report(&cfg, Some(false));
+    assert!(report.contains(phi::Os::current().name()));
     assert!(report.contains("core    enabled"));
     assert!(report.contains("web     available, not enabled"));
     assert!(report.contains("disabled tools: timer"));
@@ -1068,14 +1071,14 @@ fn doctor_report_lists_toolsets_and_platform() {
 
 #[tokio::test]
 async fn enter_trigger_selected_explicitly() {
-    let (_trigger, how) = fern::start_trigger(Some("enter"));
+    let (_trigger, how) = phi::start_trigger(Some("enter"));
     assert_eq!(how, "press Enter");
 }
 
 #[test]
 fn example_config_parses_to_documented_defaults() {
-    let cfg = FernConfig::from_toml_str(include_str!("../fern.example.toml"));
-    let defaults = FernConfig::default();
+    let cfg = PhiConfig::from_toml_str(include_str!("../phi.example.toml"));
+    let defaults = PhiConfig::default();
     assert_eq!(
         cfg.toolsets,
         vec!["core", "web", "dev", "system", "apple", "caldav"]
@@ -1142,7 +1145,7 @@ async fn serve_canned(responses: Vec<(u16, &'static str)>) -> String {
 
 #[tokio::test]
 async fn backend_waits_while_model_loads() {
-    use fern::{MessageRef, OpenAiCompatBackend, Role};
+    use phi::{MessageRef, OpenAiCompatBackend, Role};
     use std::borrow::Cow;
 
     let loading = r#"{"error":{"message":"Loading model","code":503}}"#;
@@ -1170,13 +1173,13 @@ async fn backend_waits_while_model_loads() {
     .unwrap();
     assert!(matches!(
         backend.complete(&msgs).await,
-        Err(FernError::ApiStatus { status: 503, .. })
+        Err(PhiError::ApiStatus { status: 503, .. })
     ));
 }
 
 #[test]
 fn ddg_html_parser_skips_ads_and_decodes_links() {
-    use fern::tools::web::{
+    use phi::tools::web::{
         SearchBackend, decode_html_entities, format_search_results, parse_ddg_html,
     };
 
@@ -1218,13 +1221,13 @@ fn ddg_html_parser_skips_ads_and_decodes_links() {
         })
     );
     assert_eq!(SearchBackend::parse("searxng", None), None);
-    let cfg = FernConfig::from_toml_str("search_backend = \"searxng\"");
+    let cfg = PhiConfig::from_toml_str("search_backend = \"searxng\"");
     assert_eq!(cfg.search_backend(), SearchBackend::DuckDuckGo);
 }
 
 #[test]
 fn v2_intent_gate_blocks_unrelated_side_effects() {
-    use fern::tools::needle::v2_intent_plausible;
+    use phi::tools::needle::v2_intent_plausible;
 
     assert!(!v2_intent_plausible(
         "reminders",
@@ -1289,21 +1292,21 @@ fn lookup_and_relative_volume_fast_routes() {
 
 #[test]
 fn caldav_toolset_loads_when_configured_and_overrides_apple() {
-    let tmp = std::env::temp_dir().join("fern_caldav_toolset_mem.json");
+    let tmp = std::env::temp_dir().join("phi_caldav_toolset_mem.json");
     let memory = MemoryStore::load(&tmp).unwrap();
 
-    let unconfigured = FernConfig::from_toml_str("toolsets = [\"caldav\"]");
-    let (tools, skipped) = fern::build_tools(&unconfigured, &memory, ".".into());
+    let unconfigured = PhiConfig::from_toml_str("toolsets = [\"caldav\"]");
+    let (tools, skipped) = phi::build_tools(&unconfigured, &memory, ".".into());
     assert!(tools.is_empty() && skipped.is_empty());
 
-    let cfg = FernConfig::from_toml_str(
+    let cfg = PhiConfig::from_toml_str(
         r#"
         toolsets = ["apple", "caldav"]
         caldav_calendar_url = "https://dav.example.com/cal/personal/"
         caldav_username = "me"
         "#,
     );
-    let (tools, _) = fern::build_tools(&cfg, &memory, ".".into());
+    let (tools, _) = phi::build_tools(&cfg, &memory, ".".into());
     let calendars: Vec<_> = tools.iter().filter(|t| t.id() == "calendar").collect();
     assert_eq!(
         calendars.len(),
@@ -1324,14 +1327,14 @@ fn caldav_toolset_loads_when_configured_and_overrides_apple() {
     // No tasks URL: the Apple reminders tool (macOS) is kept, no CalDAV one added.
     assert_eq!(
         tools.iter().filter(|t| t.id() == "reminders").count(),
-        usize::from(cfg!(fern_macos))
+        usize::from(cfg!(phi_macos))
     );
     let _ = std::fs::remove_file(&tmp);
 }
 
 #[test]
 fn context_provider_parsers_and_selection() {
-    use fern::context::system::{
+    use phi::context::system::{
         build_providers, linux_battery, parse_netsh_ssid, parse_nmcli_ssid, parse_windows_battery,
     };
 
@@ -1346,7 +1349,7 @@ fn context_provider_parsers_and_selection() {
     assert_eq!(parse_windows_battery("100 2"), "100%, on ac power");
     assert_eq!(parse_windows_battery(""), "no battery (ac power)");
 
-    let root = std::env::temp_dir().join(format!("fern_psu_{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("phi_psu_{}", std::process::id()));
     std::fs::create_dir_all(root.join("AC")).unwrap();
     assert_eq!(linux_battery(&root), "no battery (ac power)");
     std::fs::create_dir_all(root.join("BAT0")).unwrap();
@@ -1359,10 +1362,10 @@ fn context_provider_parsers_and_selection() {
     assert_eq!(providers.len(), 2);
     assert_eq!(unknown, vec!["bogus".to_owned()]);
 
-    let cfg = FernConfig::from_toml_str("context_providers = [\"time\"]\nclipboard_context = true");
+    let cfg = PhiConfig::from_toml_str("context_providers = [\"time\"]\nclipboard_context = true");
     assert_eq!(cfg.effective_context_providers(), vec!["time", "clipboard"]);
     assert_eq!(
-        FernConfig::default().effective_context_providers(),
+        PhiConfig::default().effective_context_providers(),
         vec!["time", "battery", "network"]
     );
 }
@@ -1385,12 +1388,12 @@ fn timer_routes_understand_number_words() {
 
 #[test]
 fn v3_lexical_tool_ranking() {
-    use fern::tools::needle::rank_tools_lexical;
+    use phi::tools::needle::rank_tools_lexical;
     use std::sync::Arc;
 
-    let tmp = std::env::temp_dir().join("fern_rank_mem.json");
+    let tmp = std::env::temp_dir().join("phi_rank_mem.json");
     let memory = MemoryStore::load(&tmp).unwrap();
-    let (tools, _) = fern::build_tools(&FernConfig::default(), &memory, ".".into());
+    let (tools, _) = phi::build_tools(&PhiConfig::default(), &memory, ".".into());
     let tools: Vec<Arc<dyn Tool>> = tools;
     let top = |q: &str| {
         rank_tools_lexical(q, tools.iter())
@@ -1406,7 +1409,7 @@ fn v3_lexical_tool_ranking() {
 
 #[test]
 fn calendar_notes_weather_and_smalltalk_routes() {
-    use fern::tools::needle::is_trivial_query;
+    use phi::tools::needle::is_trivial_query;
     let route = |q: &str| match try_fast_route(q) {
         Some(FastRoute::ToolCalls(c)) => Some((c[0].name.clone(), c[0].arguments.clone())),
         _ => None,
@@ -1499,7 +1502,7 @@ fn create_routes_parse_dates_before_routing() {
 
 #[test]
 fn unit_and_conversion_math_routes_to_calculator() {
-    use fern::tools::calculator::tidy_number;
+    use phi::tools::calculator::tidy_number;
     let expr = |q: &str| match try_fast_route(q) {
         Some(FastRoute::ToolCalls(c)) if c[0].name == "calculator" => {
             c[0].arguments["expression"].as_str().map(str::to_owned)
@@ -1533,7 +1536,7 @@ fn unit_and_conversion_math_routes_to_calculator() {
 
 #[tokio::test]
 async fn unreachable_backend_has_actionable_error() {
-    use fern::{MessageRef, OpenAiCompatBackend, Role};
+    use phi::{MessageRef, OpenAiCompatBackend, Role};
     use std::borrow::Cow;
 
     // Bind then drop a listener so the port is (almost certainly) closed.
@@ -1549,13 +1552,13 @@ async fn unreachable_backend_has_actionable_error() {
         content: Cow::Borrowed("hi"),
     }];
     let err = backend.complete(&msgs).await.unwrap_err();
-    assert!(matches!(err, FernError::BackendUnreachable(_)), "{err:?}");
+    assert!(matches!(err, PhiError::BackendUnreachable(_)), "{err:?}");
     assert!(err.to_string().contains("is llama-server running"));
 }
 
 #[test]
 fn read_only_calls_skip_confidence_but_side_effects_do_not() {
-    use fern::tools::needle::is_read_only_call;
+    use phi::tools::needle::is_read_only_call;
     let call = |name: &str, args: serde_json::Value| ToolCall {
         name: name.to_owned(),
         arguments: args,
@@ -1629,21 +1632,21 @@ async fn conversational_replies_phrase_instant_answers_with_fallback() {
     let mut model = make(false, &backend);
     assert_eq!(model.prompt("12cm+34m").await.unwrap(), "3412 cm");
     assert!(backend.captured_calls().is_empty());
-    assert!(FernConfig::default().conversational_replies);
+    assert!(PhiConfig::default().conversational_replies);
 }
 
 #[test]
 fn config_set_saves_and_preserves_other_lines() {
-    let dir = std::env::temp_dir().join(format!("fern_cfg_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("phi_cfg_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("fern.toml");
+    let path = dir.join("phi.toml");
     std::fs::write(
         &path,
         "# my settings\nmodel = \"old\"\ntts_enabled = true\n",
     )
     .unwrap();
 
-    let mut cfg = FernConfig::from_toml_str(&std::fs::read_to_string(&path).unwrap());
+    let mut cfg = PhiConfig::from_toml_str(&std::fs::read_to_string(&path).unwrap());
     cfg.set_and_save(&path, "model", "ggml-org/gemma-4-E2B-it-GGUF:Q4_0")
         .unwrap();
     cfg.set_and_save(&path, "conversational_replies", "false")
@@ -1657,7 +1660,7 @@ fn config_set_saves_and_preserves_other_lines() {
         saved,
         "# my settings\nmodel = \"ggml-org/gemma-4-E2B-it-GGUF:Q4_0\"\ntts_enabled = true\nconversational_replies = false\ntoolsets = [\"core\", \"web\"]\n"
     );
-    let reloaded = FernConfig::from_toml_str(&saved);
+    let reloaded = PhiConfig::from_toml_str(&saved);
     assert_eq!(reloaded.model, "ggml-org/gemma-4-E2B-it-GGUF:Q4_0");
     assert!(!reloaded.conversational_replies && !cfg.conversational_replies);
     assert_eq!(reloaded.toolsets, vec!["core", "web"]);
@@ -1668,7 +1671,7 @@ fn config_set_saves_and_preserves_other_lines() {
 
 #[test]
 fn memory_and_config_commands_parse_and_apply() {
-    use fern::cli::apply_command;
+    use phi::cli::apply_command;
 
     assert_eq!(
         parse_slash_command("/memory"),
@@ -1698,7 +1701,7 @@ fn memory_and_config_commands_parse_and_apply() {
         Some(SlashCommand::Unknown(_))
     ));
 
-    let tmp = std::env::temp_dir().join(format!("fern_memcmd_{}.json", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("phi_memcmd_{}.json", std::process::id()));
     let memory = MemoryStore::load(&tmp).unwrap();
     let backend = Arc::new(MockBackend::new("ok"));
     let mut model = Model::with_components(
@@ -1706,7 +1709,7 @@ fn memory_and_config_commands_parse_and_apply() {
         "sys",
         Needle::without_engine(),
     );
-    let mut config = FernConfig::default();
+    let mut config = PhiConfig::default();
     let mut run = |cmd: SlashCommand| {
         apply_command(&mut model, &memory, &mut config, &cmd)
             .unwrap()
@@ -1736,7 +1739,7 @@ fn memory_and_config_commands_parse_and_apply() {
 
 #[test]
 fn schedule_questions_and_follow_ups_route_to_the_calendar() {
-    use fern::tools::follow_up_route;
+    use phi::tools::follow_up_route;
     let route = |q: &str| match try_fast_route(q) {
         Some(FastRoute::ToolCalls(c)) => Some((c[0].name.clone(), c[0].arguments.clone())),
         _ => None,
@@ -1865,7 +1868,7 @@ async fn context_is_only_sent_when_relevant() {
 
 #[test]
 fn emoji_policy_and_stripping() {
-    use fern::{
+    use phi::{
         EmojiPolicy,
         model::style::{EmojiStripper, strip_emoji},
     };
@@ -1888,7 +1891,7 @@ fn emoji_policy_and_stripping() {
     assert!(EmojiPolicy::Never.strips_for("hey 😄"));
     assert!(!EmojiPolicy::Allow.strips_for("hey"));
     assert_eq!(EmojiPolicy::parse("never"), Some(EmojiPolicy::Never));
-    assert_eq!(FernConfig::default().emoji, EmojiPolicy::Mirror);
+    assert_eq!(PhiConfig::default().emoji, EmojiPolicy::Mirror);
 }
 
 #[tokio::test]
@@ -1920,9 +1923,9 @@ async fn replies_lose_emoji_unless_the_user_used_one() {
 
 #[test]
 fn settings_registry_matches_the_config() {
-    use fern::settings::{SETTINGS, SettingKind, find, validate};
+    use phi::settings::{SETTINGS, SettingKind, find, validate};
 
-    let cfg = FernConfig::default();
+    let cfg = PhiConfig::default();
     for spec in SETTINGS {
         // Every registered key loads from TOML and reads back.
         let mut probe = cfg.clone();
@@ -1960,12 +1963,12 @@ fn settings_registry_matches_the_config() {
     assert!(validate(emoji, "maybe").is_err());
     assert!(validate(find("tts_enabled").unwrap(), "yes").is_err());
     assert!(validate(find("max_tokens").unwrap(), "lots").is_err());
-    let path = std::env::temp_dir().join(format!("fern_cfg_validate_{}.toml", std::process::id()));
+    let path = std::env::temp_dir().join(format!("phi_cfg_validate_{}.toml", std::process::id()));
     let mut cfg2 = cfg.clone();
     assert!(cfg2.set_and_save(&path, "emoji", "maybe").is_err());
     assert!(!path.exists(), "nothing is written for invalid values");
 
-    let schema = fern::settings::json_schema();
+    let schema = phi::settings::json_schema();
     assert_eq!(
         schema["properties"].as_object().unwrap().len(),
         SETTINGS.len()
@@ -1986,24 +1989,24 @@ async fn exact_results_stay_verbatim_by_default() {
     assert_eq!(model.prompt("12cm+34m").await.unwrap(), "3412 cm");
     assert!(backend.captured_calls().is_empty());
     assert!(
-        !FernConfig::default()
+        !PhiConfig::default()
             .conversational_tools
             .contains(&"calculator".to_owned())
     );
     assert!(
-        FernConfig::default()
+        PhiConfig::default()
             .conversational_tools
             .contains(&"calendar".to_owned())
     );
-    let cfg = FernConfig::from_toml_str("conversational_tools = [\"calculator\", \"timer\"]");
+    let cfg = PhiConfig::from_toml_str("conversational_tools = [\"calculator\", \"timer\"]");
     assert_eq!(cfg.conversational_tools, vec!["calculator", "timer"]);
 }
 
 #[test]
 fn politeness_and_media_phrasings_route_instantly() {
-    use fern::tools::fast_router::strip_politeness;
+    use phi::tools::fast_router::strip_politeness;
     assert_eq!(
-        strip_politeness("hey fern, can you skip this song please?"),
+        strip_politeness("hey phi, can you skip this song please?"),
         "skip this song"
     );
     assert_eq!(
@@ -2027,7 +2030,7 @@ fn politeness_and_media_phrasings_route_instantly() {
         ("what song is this?", "media_control", "current"),
         ("turn it down a bit", "volume", "down"),
         ("it's too loud", "volume", "down"),
-        ("fern, set a timer for ten minutes", "timer", "set"),
+        ("phi, set a timer for ten minutes", "timer", "set"),
     ] {
         assert_eq!(route(q), Some((tool.to_owned(), json!(action))), "{q}");
     }
@@ -2139,7 +2142,7 @@ async fn timer_cancel_without_id_and_fuzzy_forget() {
     assert!(out.as_str().contains("pasta"), "{}", out.as_str());
     assert_eq!(timer.active_count(), 0);
 
-    let tmp = std::env::temp_dir().join(format!("fern_forget_{}.json", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("phi_forget_{}.json", std::process::id()));
     let store = MemoryStore::load(&tmp).unwrap();
     store.set("favorite_color", "green").unwrap();
     let tool = MemoryTool::new(store.clone());
@@ -2236,12 +2239,12 @@ async fn read_only_tool_results_are_cached_and_invalidated() {
         .unwrap();
     assert_eq!(cal_runs.load(Ordering::SeqCst), before + 2);
 
-    assert!(FernConfig::default().tool_result_cache);
+    assert!(PhiConfig::default().tool_result_cache);
 }
 
 #[test]
 fn needle_calls_are_validated_by_their_arguments() {
-    use fern::tools::needle::validate_call;
+    use phi::tools::needle::validate_call;
     let call = |name: &str, args: serde_json::Value| ToolCall {
         name: name.to_owned(),
         arguments: args,
@@ -2389,8 +2392,7 @@ fn calendar_adds_route_with_a_named_calendar_in_any_order() {
         assert_eq!(args["title"], "piano practice", "{q}");
         assert_eq!(args["calendar"], "work", "{q}");
         assert!(
-            fern::tools::productivity::parse_datetime_input(args["start"].as_str().unwrap())
-                .is_ok(),
+            phi::tools::productivity::parse_datetime_input(args["start"].as_str().unwrap()).is_ok(),
             "{q}: {args}"
         );
     }
@@ -2400,7 +2402,7 @@ fn calendar_adds_route_with_a_named_calendar_in_any_order() {
 
 #[tokio::test]
 async fn retries_reroute_the_last_request_and_unrun_actions_are_flagged() {
-    use fern::model::engine::is_retry_request;
+    use phi::model::engine::is_retry_request;
     for q in [
         "try again",
         "it isn't added",
@@ -2543,7 +2545,7 @@ async fn invented_calls_are_rejected_and_false_claims_are_corrected() {
         "{reply}"
     );
 
-    use fern::model::engine::{claims_change, is_undo_request};
+    use phi::model::engine::{claims_change, is_undo_request};
     assert!(claims_change("Added piano practice for tomorrow at 6 pm."));
     assert!(claims_change("it is added now. check your calendar."));
     assert!(!claims_change("what time should i add it?"));
@@ -2571,7 +2573,7 @@ async fn undo_reverses_the_latest_changes() {
         "sys",
         Needle::without_engine(),
     );
-    let path = std::env::temp_dir().join(format!("fern_undo_{}.json", std::process::id()));
+    let path = std::env::temp_dir().join(format!("phi_undo_{}.json", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let store = MemoryStore::load(&path).unwrap();
     model.register_tool(MemoryTool::new(store.clone()));
@@ -2614,7 +2616,7 @@ async fn undo_reverses_the_latest_changes() {
 
 #[tokio::test]
 async fn timers_survive_a_restart() {
-    let path = std::env::temp_dir().join(format!("fern_timers_{}.json", std::process::id()));
+    let path = std::env::temp_dir().join(format!("phi_timers_{}.json", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let first = TimerTool::new()
         .with_os_notifications(false)
@@ -2685,7 +2687,7 @@ fn days_moves_and_cancellations_route_instantly() {
     assert_eq!(at("jan 3"), "2027-01-03 09:00:00");
     assert_eq!(at("on friday"), "2026-12-18 09:00:00");
 
-    use fern::tools::needle::validate_call;
+    use phi::tools::needle::validate_call;
     let call = |args: Value| ToolCall {
         name: "calendar".to_owned(),
         arguments: args,
@@ -2732,7 +2734,7 @@ async fn unfinished_requests_stay_open_and_every_false_claim_is_corrected() {
         .await
         .unwrap();
     let offers_before = backend.tool_offers.lock().unwrap().len();
-    // Fern's last reply ended in "." not "?", but the request is still open.
+    // Phi's last reply ended in "." not "?", but the request is still open.
     *backend.tool_calls.lock().unwrap() = vec![ToolCall {
         name: "calendar".to_owned(),
         arguments: json!({ "action": "create", "title": "piano", "start": "6:00 pm tomorrow" }),
@@ -2755,7 +2757,7 @@ async fn unfinished_requests_stay_open_and_every_false_claim_is_corrected() {
         "{reply}"
     );
 
-    use fern::model::engine::claims_change;
+    use phi::model::engine::claims_change;
     assert!(claims_change("added piano at 6pm tomorrow."));
     assert!(claims_change("ok, it's on your calendar now"));
     assert!(claims_change("you're all set!"));
@@ -2782,7 +2784,7 @@ struct FakeSystem {
     ignore_commands: bool,
 }
 
-impl fern::SystemBackend for FakeSystem {
+impl phi::SystemBackend for FakeSystem {
     fn name(&self) -> &'static str {
         "fake"
     }
@@ -2849,10 +2851,10 @@ async fn system_changes_are_confirmed_and_change_it_back_restores_them() {
         Needle::without_engine(),
     );
     model.register_tool(
-        VolumeTool::new().with_backend(Arc::clone(&os) as Arc<dyn fern::SystemBackend>),
+        VolumeTool::new().with_backend(Arc::clone(&os) as Arc<dyn phi::SystemBackend>),
     );
     model.register_tool(
-        AppLauncherTool::new().with_backend(Arc::clone(&os) as Arc<dyn fern::SystemBackend>),
+        AppLauncherTool::new().with_backend(Arc::clone(&os) as Arc<dyn phi::SystemBackend>),
     );
 
     // The reported case: 0 (which mutes), then "change it back".
@@ -2885,7 +2887,7 @@ async fn system_changes_are_confirmed_and_change_it_back_restores_them() {
     assert_eq!(*os.level.lock().unwrap(), 65);
 
     // A dark mode switch reports the state read back.
-    let tool = AppLauncherTool::new().with_backend(Arc::clone(&os) as Arc<dyn fern::SystemBackend>);
+    let tool = AppLauncherTool::new().with_backend(Arc::clone(&os) as Arc<dyn phi::SystemBackend>);
     let out = tool
         .execute(json!({ "action": "dark_mode", "mode": "on" }))
         .await
@@ -2900,7 +2902,7 @@ async fn system_changes_that_dont_happen_are_reported_as_failures() {
         ..FakeSystem::default()
     });
     *os.level.lock().unwrap() = 20;
-    let sys = Arc::clone(&os) as Arc<dyn fern::SystemBackend>;
+    let sys = Arc::clone(&os) as Arc<dyn phi::SystemBackend>;
     let volume = VolumeTool::new().with_backend(Arc::clone(&sys));
     let err = volume
         .execute(json!({ "action": "set", "level": 50 }))
@@ -2920,7 +2922,7 @@ async fn system_changes_that_dont_happen_are_reported_as_failures() {
     assert!(err.contains("didn't change"), "{err}");
 
     // Levels and amounts from the LLM or Needle must come from the user's words.
-    use fern::tools::needle::validate_call;
+    use phi::tools::needle::validate_call;
     let vol = |level: u64| ToolCall {
         name: "volume".to_owned(),
         arguments: json!({ "action": "set", "level": level }),
@@ -2950,7 +2952,7 @@ struct ItemCalendar {
     schema: ToolSchema,
     events: Mutex<Vec<(String, String, String)>>, // (id, title, start)
     calls: Mutex<Vec<Value>>,
-    undo: fern::tools::UndoSlot,
+    undo: phi::tools::UndoSlot,
 }
 
 impl ItemCalendar {
@@ -2963,7 +2965,7 @@ impl ItemCalendar {
             ),
             events: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
-            undo: fern::tools::UndoSlot::default(),
+            undo: phi::tools::UndoSlot::default(),
         }
     }
 }
@@ -2975,7 +2977,7 @@ impl Tool for ItemCalendar {
     fn schema(&self) -> &ToolSchema {
         &self.schema
     }
-    fn take_undo(&self) -> Option<fern::tools::Undo> {
+    fn take_undo(&self) -> Option<phi::tools::Undo> {
         self.undo.take()
     }
     fn execute(&self, args: Value) -> BoxFuture<'_, Result<ToolOutput, String>> {
@@ -3076,7 +3078,7 @@ async fn it_refers_to_the_item_just_changed_and_changes_are_shown_verbatim() {
     let backend = Arc::new(MockBackend::new(
         "updated the piano practice time to 7 pm tomorrow.",
     ));
-    let log = std::env::temp_dir().join(format!("fern_tool_log_{}.jsonl", std::process::id()));
+    let log = std::env::temp_dir().join(format!("phi_tool_log_{}.jsonl", std::process::id()));
     let _ = std::fs::remove_file(&log);
     let mut model = Model::with_components(
         Arc::clone(&backend) as Arc<dyn LlmBackend>,
@@ -3127,7 +3129,7 @@ async fn it_refers_to_the_item_just_changed_and_changes_are_shown_verbatim() {
     let _ = std::fs::remove_file(&log);
 
     // Bare times keep the item's day and pick the nearer AM/PM.
-    use fern::tools::productivity::resolve_time_near;
+    use phi::tools::productivity::resolve_time_near;
     let six_pm = chrono::NaiveDate::from_ymd_opt(2026, 12, 14)
         .unwrap()
         .and_hms_opt(18, 0, 0)
@@ -3142,7 +3144,7 @@ async fn it_refers_to_the_item_just_changed_and_changes_are_shown_verbatim() {
 
 #[tokio::test]
 async fn the_action_router_setting_picks_who_chooses_tools() {
-    let log = std::env::temp_dir().join(format!("fern_router_log_{}.jsonl", std::process::id()));
+    let log = std::env::temp_dir().join(format!("phi_router_log_{}.jsonl", std::process::id()));
     let _ = std::fs::remove_file(&log);
     let call = || ToolCall {
         name: "calendar".to_owned(),
@@ -3175,7 +3177,7 @@ async fn the_action_router_setting_picks_who_chooses_tools() {
         "sys",
         Needle::without_engine(),
     )
-    .with_action_router(fern::model::ActionRouter::Needle);
+    .with_action_router(phi::model::ActionRouter::Needle);
     model.register_tool(recording_calendar(Arc::new(Mutex::new(Vec::new()))));
     *backend.tool_calls.lock().unwrap() = vec![call()];
     model
@@ -3184,11 +3186,11 @@ async fn the_action_router_setting_picks_who_chooses_tools() {
         .unwrap();
     assert!(backend.tool_offers.lock().unwrap().is_empty());
 
-    use fern::model::ActionRouter;
+    use phi::model::ActionRouter;
     assert_eq!(ActionRouter::parse("LLM"), Some(ActionRouter::Llm));
     assert_eq!(ActionRouter::parse("auto"), Some(ActionRouter::Auto));
     assert_eq!(ActionRouter::parse("both"), None);
-    let cfg = FernConfig::from_toml_str("action_router = \"needle\"");
+    let cfg = PhiConfig::from_toml_str("action_router = \"needle\"");
     assert_eq!(cfg.action_router, ActionRouter::Needle);
     let _ = std::fs::remove_file(&log);
 }
@@ -3218,7 +3220,7 @@ fn more_action_phrasings_route_instantly_and_timer_lengths_must_match() {
     assert!(route("is dark mode better for your eyes?").is_none());
     assert_ne!(route("turn it up").unwrap().1["action"], json!("set"));
 
-    use fern::tools::{fast_router::duration_in, needle::validate_call};
+    use phi::tools::{fast_router::duration_in, needle::validate_call};
     assert_eq!(duration_in("set a timer for 10 minutes"), Some(600));
     assert_eq!(duration_in("hello there"), None);
     let timer = |secs: u64| ToolCall {
@@ -3237,7 +3239,7 @@ fn more_action_phrasings_route_instantly_and_timer_lengths_must_match() {
 
 #[test]
 fn streamed_tool_calls_are_assembled_and_text_answers_stop_early() {
-    use fern::model::backend::{ToolStream, ToolStreamParser};
+    use phi::model::backend::{ToolStream, ToolStreamParser};
     let mut p = ToolStreamParser::default();
     for line in [
         r#"data: {"choices":[{"delta":{"role":"assistant","content":null}}]}"#,
@@ -3268,7 +3270,7 @@ fn streamed_tool_calls_are_assembled_and_text_answers_stop_early() {
     );
     assert!(p.finish().calls.is_empty());
 
-    use fern::tools::productivity::with_day;
+    use phi::tools::productivity::with_day;
     assert_eq!(with_day("2pm", Some("thursday")), "thursday at 2pm");
     assert_eq!(
         with_day("tomorrow at 2pm", Some("thursday")),
@@ -3359,7 +3361,7 @@ async fn disputing_a_change_looks_the_item_up_again() {
     assert_eq!(reply, "that event no longer exists in your calendar");
     assert!(backend.captured_calls().is_empty());
 
-    use fern::tools::needle::{is_read_only_call, result_ttl};
+    use phi::tools::needle::{is_read_only_call, result_ttl};
     let check = ToolCall {
         name: "calendar".to_owned(),
         arguments: json!({ "action": "check", "id": "e1" }),
@@ -3398,7 +3400,7 @@ async fn rename_by_it_and_by_title_with_undo() {
         .unwrap();
     assert_eq!(reply, "renamed 'piano practice' to 'piano recital' on Work");
 
-    use fern::model::engine::rename_follow_up;
+    use phi::model::engine::rename_follow_up;
     for (q, want) in [
         ("call it piano lesson", Some("piano lesson")),
         (
@@ -3497,7 +3499,7 @@ async fn relative_moves_by_it_and_by_title() {
         "7pm"
     );
 
-    use fern::tools::fast_router::shift_minutes_in;
+    use phi::tools::fast_router::shift_minutes_in;
     assert_eq!(shift_minutes_in("back an hour"), Some(60));
     assert_eq!(shift_minutes_in("an hour and a half later"), Some(90));
     assert_eq!(shift_minutes_in("up by 20 minutes"), Some(-20));
@@ -3546,7 +3548,7 @@ async fn time_ranges_set_the_start_and_end() {
         matches!(try_fast_route("12 * 3"), Some(FastRoute::ToolCalls(c)) if c[0].name == "calculator")
     );
 
-    use fern::tools::fast_router::{resolve_time_range, time_range_in};
+    use phi::tools::fast_router::{resolve_time_range, time_range_in};
     let pair = |a: &str, b: &str| Some((a.to_owned(), b.to_owned()));
     assert_eq!(time_range_in("7-10"), pair("7", "10"));
     assert_eq!(time_range_in("7 to 10 pm"), pair("7", "10 pm"));
@@ -3581,7 +3583,7 @@ async fn time_ranges_set_the_start_and_end() {
 
 #[test]
 fn new_calendar_params_are_validated() {
-    use fern::tools::needle::validate_call;
+    use phi::tools::needle::validate_call;
     let cal = |args: Value| ToolCall {
         name: "calendar".to_owned(),
         arguments: args,
@@ -3699,7 +3701,7 @@ async fn add_it_back_restores_a_deleted_event() {
     assert_eq!(reply, "undone: restored");
     assert_eq!(calendar.events.lock().unwrap()[0].1, "piano practice");
 
-    use fern::model::engine::is_undo_request;
+    use phi::model::engine::is_undo_request;
     for q in [
         "add it back",
         "bring it back",
@@ -3717,7 +3719,7 @@ async fn add_it_back_restores_a_deleted_event() {
 
 #[test]
 fn days_keep_times_and_unsaid_days_are_dropped() {
-    use fern::tools::productivity::{drop_unsaid_day, has_clock_time, resolve_time_near, upcoming};
+    use phi::tools::productivity::{drop_unsaid_day, has_clock_time, resolve_time_near, upcoming};
     // A model's "tomorrow" the user never said is dropped (only when a time remains).
     assert_eq!(
         drop_unsaid_day(
@@ -3829,7 +3831,7 @@ async fn it_understands_days_times_and_wrapped_moves() {
 
 #[tokio::test]
 async fn schedule_questions_always_look_at_the_calendar() {
-    use fern::tools::fast_router::{expand_shorthand, schedule_lookup};
+    use phi::tools::fast_router::{expand_shorthand, schedule_lookup};
     assert_eq!(
         expand_shorthand("what do i have tn?"),
         "what do i have tonight?"
@@ -3893,7 +3895,7 @@ async fn schedule_questions_always_look_at_the_calendar() {
 
 #[test]
 fn clock_times_are_told_apart_from_days_and_words() {
-    use fern::tools::productivity::has_clock_time;
+    use phi::tools::productivity::has_clock_time;
     for timed in [
         "6",
         "6:30",
@@ -3924,7 +3926,7 @@ fn clock_times_are_told_apart_from_days_and_words() {
 
 #[test]
 fn typos_in_days_and_scheduling_words_are_fixed() {
-    use fern::tools::fast_router::{correct_typo, expand_shorthand};
+    use phi::tools::fast_router::{correct_typo, expand_shorthand};
     for (typo, fixed) in [
         ("wendesday", "wednesday"),
         ("thrusday", "thursday"),
@@ -4041,7 +4043,7 @@ async fn the_tool_model_catches_schedule_questions_the_keywords_miss() {
 #[test]
 fn a_time_without_a_day_resolves_to_the_next_one() {
     use chrono::{Duration, Local, Timelike};
-    use fern::tools::productivity::dayless_time;
+    use phi::tools::productivity::dayless_time;
     let (phrase, when) = dayless_time("add piano practice at 6:30 pm to work").unwrap();
     assert_eq!(phrase, "6:30 pm");
     assert_eq!((when.hour(), when.minute()), (18, 30));
@@ -4099,7 +4101,7 @@ async fn small_talk_after_a_question_does_not_consult_the_tool_model() {
             |_| Ok(ToolOutput::Direct("sunny".into())),
         )
     };
-    // Fern ends small talk with a question that shares a word with a tool.
+    // Phi ends small talk with a question that shares a word with a tool.
     let backend = Arc::new(MockBackend::new("nice. want to hear the weather?"));
     let mut model = Model::with_components(
         Arc::clone(&backend) as Arc<dyn LlmBackend>,
@@ -4174,7 +4176,7 @@ async fn tool_connections_are_warmed_for_what_is_being_typed() {
 
 #[test]
 fn weather_places_and_forecasts_parse() {
-    use fern::tools::web::{Place, describe_open_meteo, place_from_wttr, weather_code_text};
+    use phi::tools::web::{Place, describe_open_meteo, place_from_wttr, weather_code_text};
     let wttr = json!({ "nearest_area": [{
         "areaName": [{ "value": "Springfield" }],
         "country": [{ "value": "United States of America" }],
@@ -4230,7 +4232,7 @@ fn weather_places_and_forecasts_parse() {
         ("Tokyo", 34.23, 139.29)
     );
     // Weather follow-ups: a time isn't a place.
-    use fern::tools::fast_router::follow_up_route;
+    use phi::tools::fast_router::follow_up_route;
     assert!(follow_up_route("how about now", "weather").is_none());
     assert!(follow_up_route("and tomorrow?", "weather").is_none());
     assert_eq!(
@@ -4398,7 +4400,7 @@ async fn item_edits_stay_off_without_llm_tool_calls() {
 #[test]
 fn bare_hours_and_am_pm_resolve_like_people_mean_them() {
     use chrono::{NaiveDate, Timelike};
-    use fern::tools::productivity::{assume_daytime, parse_datetime_input, resolve_time_near};
+    use phi::tools::productivity::{assume_daytime, parse_datetime_input, resolve_time_near};
     let hour = |raw: &str| assume_daytime(parse_datetime_input(raw).unwrap(), raw).hour();
     // 1-7 without am/pm is the evening; 8-11 the morning; explicit wins.
     assert_eq!(hour("tomorrow at 6"), 18);
@@ -4422,7 +4424,7 @@ fn bare_hours_and_am_pm_resolve_like_people_mean_them() {
 #[test]
 fn parts_of_the_day_are_understood() {
     use chrono::{Duration, Local, Timelike};
-    use fern::tools::productivity::parse_datetime_input;
+    use phi::tools::productivity::parse_datetime_input;
     let tomorrow = Local::now().date_naive() + Duration::days(1);
     let at = |raw: &str| {
         let dt = parse_datetime_input(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
@@ -4443,7 +4445,7 @@ fn parts_of_the_day_are_understood() {
 
 #[test]
 fn reminders_split_title_and_time_at_the_longest_time() {
-    let route = |q: &str| match fern::tools::try_fast_route(q) {
+    let route = |q: &str| match phi::tools::try_fast_route(q) {
         Some(FastRoute::ToolCalls(c)) => c[0].arguments.clone(),
         _ => panic!("no route for {q}"),
     };
@@ -4492,13 +4494,13 @@ async fn how_about_now_repeats_the_last_weather_lookup() {
     let last = model.stats().last_turn.clone().unwrap();
     assert_eq!(last.tools_invoked, vec!["weather".to_owned()]);
     assert_eq!(seen.lock().unwrap().len(), 1, "cached, not fetched again");
-    assert!(fern::tools::fast_router::asks_for_now("and right now"));
-    assert!(!fern::tools::fast_router::asks_for_now("and tomorrow?"));
+    assert!(phi::tools::fast_router::asks_for_now("and right now"));
+    assert!(!phi::tools::fast_router::asks_for_now("and tomorrow?"));
 }
 
 #[test]
 fn new_requests_that_mention_a_day_are_not_follow_ups() {
-    use fern::tools::fast_router::follow_up_route;
+    use phi::tools::fast_router::follow_up_route;
     assert!(follow_up_route("set up a meeting with jo tomorrow 10am", "calendar").is_none());
     assert!(follow_up_route("and add lunch tomorrow at noon", "calendar").is_none());
     assert!(follow_up_route("i'm so tired tomorrow will be long", "calendar").is_none());
@@ -4510,7 +4512,7 @@ fn new_requests_that_mention_a_day_are_not_follow_ups() {
 
 #[test]
 fn command_typos_and_a_leading_ad_are_fixed() {
-    use fern::tools::fast_router::{correct_typo, expand_shorthand};
+    use phi::tools::fast_router::{correct_typo, expand_shorthand};
     assert_eq!(correct_typo("cancle"), Some("cancel"));
     assert_eq!(correct_typo("volumn"), Some("volume"));
     assert_eq!(correct_typo("wether"), Some("weather"));
@@ -4527,7 +4529,7 @@ fn command_typos_and_a_leading_ad_are_fixed() {
 
 #[test]
 fn reasoning_before_a_tool_call_is_cut_off() {
-    use fern::model::backend::{ToolStream, ToolStreamParser};
+    use phi::model::backend::{ToolStream, ToolStreamParser};
     let mut parser = ToolStreamParser::default();
     let line = |delta: &str| format!("data: {{\"choices\":[{{\"delta\":{delta}}}]}}");
     assert_eq!(
@@ -4542,7 +4544,7 @@ fn reasoning_before_a_tool_call_is_cut_off() {
 
 #[test]
 fn changes_to_named_items_and_tools_in_context_pass_the_checks() {
-    use fern::tools::needle::validate_call;
+    use phi::tools::needle::validate_call;
     let call = |name: &str, args: Value| ToolCall {
         name: name.to_owned(),
         arguments: args,
@@ -4600,7 +4602,7 @@ async fn change_requests_offer_the_calendar_even_without_its_words() {
 #[test]
 fn moving_to_a_part_of_the_day_keeps_the_day() {
     use chrono::Timelike;
-    use fern::tools::productivity::resolve_time_near;
+    use phi::tools::productivity::resolve_time_near;
     let fri_10am = chrono::NaiveDate::from_ymd_opt(2026, 12, 18)
         .unwrap()
         .and_hms_opt(10, 0, 0)
@@ -4669,7 +4671,7 @@ async fn which_one_answers_complete_the_waiting_edit() {
 
 #[test]
 fn music_requests_route_to_play_pause_or_play_by_name() {
-    let route = |q: &str| match fern::tools::try_fast_route(q) {
+    let route = |q: &str| match phi::tools::try_fast_route(q) {
         Some(FastRoute::ToolCalls(c)) => Some((c[0].name.clone(), c[0].arguments.clone())),
         _ => None,
     };
@@ -4699,7 +4701,7 @@ fn music_requests_route_to_play_pause_or_play_by_name() {
     );
     // Names after "play" aren't spell-fixed ("weeknd" isn't "weekend").
     assert_eq!(
-        fern::tools::fast_router::expand_shorthand("play the weeknd"),
+        phi::tools::fast_router::expand_shorthand("play the weeknd"),
         "play the weeknd"
     );
     // Not music.
@@ -4709,7 +4711,7 @@ fn music_requests_route_to_play_pause_or_play_by_name() {
 
 #[tokio::test]
 async fn the_media_tool_plays_pauses_and_plays_by_name() {
-    use fern::{MediaControlTool, SystemBackend, system::MediaAction};
+    use phi::{MediaControlTool, SystemBackend, system::MediaAction};
     #[derive(Default)]
     struct Player {
         seen: Mutex<Vec<String>>,
@@ -4756,11 +4758,11 @@ fn half_instant_compound_requests_go_to_the_model_whole() {
     // Only the reminder half is instant: routing the whole as a reminder
     // would drop the event.
     assert!(
-        fern::tools::try_fast_route("add dentist friday at 2 and remind me thursday to confirm")
+        phi::tools::try_fast_route("add dentist friday at 2 and remind me thursday to confirm")
             .is_none()
     );
     // Both halves instant: both calls.
-    match fern::tools::try_fast_route("pause the music and set a timer for 5 minutes") {
+    match phi::tools::try_fast_route("pause the music and set a timer for 5 minutes") {
         Some(FastRoute::ToolCalls(calls)) => assert_eq!(calls.len(), 2),
         other => panic!("{other:?}"),
     }
@@ -4768,7 +4770,7 @@ fn half_instant_compound_requests_go_to_the_model_whole() {
 
 #[test]
 fn creating_a_named_event_passes_the_checks_without_the_word_calendar() {
-    use fern::tools::needle::validate_call;
+    use phi::tools::needle::validate_call;
     let create = |title: &str| ToolCall {
         name: "calendar".to_owned(),
         arguments: json!({ "action": "create", "title": title, "start": "friday at 2" }),
@@ -4784,7 +4786,7 @@ fn creating_a_named_event_passes_the_checks_without_the_word_calendar() {
 
 #[test]
 fn a_leading_its_reads_as_it_is() {
-    match fern::tools::try_fast_route("its too quiet") {
+    match phi::tools::try_fast_route("its too quiet") {
         Some(FastRoute::ToolCalls(c)) => assert_eq!(c[0].arguments["action"], "up"),
         other => panic!("{other:?}"),
     }
@@ -4793,18 +4795,18 @@ fn a_leading_its_reads_as_it_is() {
 #[test]
 fn calls_use_saved_memories_for_home_and_people() {
     struct Flat;
-    impl fern::tools::semantic::Embed for Flat {
+    impl phi::tools::semantic::Embed for Flat {
         fn embed(&self, _: &str) -> Vec<f32> {
             vec![1.0]
         }
     }
-    let path = std::env::temp_dir().join(format!("fern-refs-{}.json", std::process::id()));
+    let path = std::env::temp_dir().join(format!("phi-refs-{}.json", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let store = MemoryStore::load(&path).unwrap();
     store.set("home city", "denver").unwrap();
     store.set("paris trip", "march 3").unwrap();
     let mut needle = Needle::without_engine().with_embedder(Arc::new(Flat));
-    needle.register_tool(fern::WeatherTool::new());
+    needle.register_tool(phi::WeatherTool::new());
     needle.set_memory(store);
     let weather = |location: &str| ToolCall {
         name: "weather".to_owned(),
@@ -4824,8 +4826,8 @@ fn calls_use_saved_memories_for_home_and_people() {
 
 #[tokio::test]
 async fn facts_said_in_passing_are_offered_to_memory() {
-    use fern::context::facts::Autosave;
-    let path = std::env::temp_dir().join(format!("fern-autosave-{}.json", std::process::id()));
+    use phi::context::facts::Autosave;
+    let path = std::env::temp_dir().join(format!("phi-autosave-{}.json", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("declined.json"));
     let store = MemoryStore::load(&path).unwrap();
@@ -4916,8 +4918,8 @@ async fn facts_said_in_passing_are_offered_to_memory() {
 
 #[tokio::test]
 async fn repeated_hints_lead_to_one_question_about_home() {
-    use fern::context::facts::Autosave;
-    let path = std::env::temp_dir().join(format!("fern-hints-{}.json", std::process::id()));
+    use phi::context::facts::Autosave;
+    let path = std::env::temp_dir().join(format!("phi-hints-{}.json", std::process::id()));
     for f in ["hints.json", "declined.json"] {
         let _ = std::fs::remove_file(path.with_extension(f));
     }
@@ -4960,7 +4962,7 @@ async fn repeated_hints_lead_to_one_question_about_home() {
 
 #[tokio::test]
 async fn this_means_the_page_on_screen() {
-    use fern::context::screen::{ScreenItem, ScreenSource};
+    use phi::context::screen::{ScreenItem, ScreenSource};
     struct Tab;
     impl ScreenSource for Tab {
         fn current(&self) -> BoxFuture<'_, Option<ScreenItem>> {
@@ -4996,7 +4998,7 @@ async fn this_means_the_page_on_screen() {
     let mut needle = Needle::without_engine().with_screen(Arc::new(Tab));
     needle.register_tool(Recorder(
         "read_page",
-        fern::tools::ReadPageTool::new().schema().clone(),
+        phi::tools::ReadPageTool::new().schema().clone(),
         Arc::clone(&seen),
     ));
     needle.register_tool(Recorder("reminders", reminders_schema, Arc::clone(&seen)));
@@ -5034,8 +5036,8 @@ async fn this_means_the_page_on_screen() {
 
 #[tokio::test]
 async fn conversations_worth_recalling_are_summarized_when_they_end() {
-    use fern::context::facts::Autosave;
-    let path = std::env::temp_dir().join(format!("fern-summary-{}.json", std::process::id()));
+    use phi::context::facts::Autosave;
+    let path = std::env::temp_dir().join(format!("phi-summary-{}.json", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let store = MemoryStore::load(&path).unwrap();
     let session = |reply: &str, mode: Autosave| {
@@ -5081,7 +5083,7 @@ async fn conversations_worth_recalling_are_summarized_when_they_end() {
 
 #[tokio::test]
 async fn requests_the_tool_model_works_out_are_learned() {
-    let path = std::env::temp_dir().join(format!("fern-learned-{}.json", std::process::id()));
+    let path = std::env::temp_dir().join(format!("phi-learned-{}.json", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let backend = Arc::new(MockBackend::new("ok"));
     let mut model = Model::with_components(
@@ -5103,10 +5105,10 @@ async fn requests_the_tool_model_works_out_are_learned() {
     assert_eq!(seen.lock().unwrap().len(), 1);
     // Small talk next: nothing learned from it, and the example stays.
     model.prompt("thanks").await.unwrap();
-    let learned = fern::tools::learned::Learned::load(&path);
+    let learned = phi::tools::learned::Learned::load(&path);
     assert_eq!(
         learned.examples,
-        vec![fern::tools::learned::LearnedExample {
+        vec![phi::tools::learned::LearnedExample {
             tool: "calendar".into(),
             text: "pencil in piano practice tomorrow at 6pm on my calendar".into(),
             action: Some("create".into()),
@@ -5118,7 +5120,7 @@ async fn requests_the_tool_model_works_out_are_learned() {
 #[test]
 fn todays_weekday_means_today_while_the_time_is_ahead() {
     use chrono::NaiveDate;
-    use fern::tools::productivity::parse_datetime_from;
+    use phi::tools::productivity::parse_datetime_from;
     // Tuesday Dec 15 2026, 6:30 am.
     let now = NaiveDate::from_ymd_opt(2026, 12, 15)
         .unwrap()
@@ -5142,8 +5144,8 @@ fn todays_weekday_means_today_while_the_time_is_ahead() {
 
 #[test]
 fn facts_asked_to_be_saved_are_read_without_the_ask() {
-    use fern::context::facts::{requested_fact, stated_fact};
-    let kv = |f: Option<fern::context::facts::Fact>| f.map(|f| (f.key, f.value));
+    use phi::context::facts::{requested_fact, stated_fact};
+    let kv = |f: Option<phi::context::facts::Fact>| f.map(|f| (f.key, f.value));
     let pair = |k: &str, v: &str| Some((k.to_owned(), v.to_owned()));
     assert_eq!(
         kv(requested_fact("my name is alex update it")),
@@ -5178,7 +5180,7 @@ fn facts_asked_to_be_saved_are_read_without_the_ask() {
 
 #[test]
 fn respellings_of_a_value_just_said_are_corrections() {
-    use fern::context::facts::corrected_value;
+    use phi::context::facts::corrected_value;
     assert_eq!(corrected_value("alex", "alxe").as_deref(), Some("alex"));
     assert_eq!(
         corrected_value("no, it's alex", "alxe").as_deref(),
@@ -5192,7 +5194,7 @@ fn respellings_of_a_value_just_said_are_corrections() {
 
 #[test]
 fn memory_keys_drop_my() {
-    use fern::context::memory::canonical_key;
+    use phi::context::memory::canonical_key;
     assert_eq!(canonical_key("my name"), "name");
     assert_eq!(canonical_key("user's home city"), "home city");
     assert_eq!(canonical_key("name"), "name");
@@ -5202,7 +5204,7 @@ fn memory_keys_drop_my() {
 #[test]
 fn weather_days_are_worked_out_from_the_words() {
     use chrono::NaiveDate;
-    use fern::tools::web::forecast_days;
+    use phi::tools::web::forecast_days;
     // Tuesday.
     let today = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
     let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
@@ -5224,7 +5226,7 @@ fn weather_days_are_worked_out_from_the_words() {
 
 #[test]
 fn forecasts_read_as_a_line_per_day() {
-    use fern::tools::web::{Place, describe_forecast};
+    use phi::tools::web::{Place, describe_forecast};
     let place = Place {
         name: "Boston".into(),
         latitude: 42.36,
@@ -5258,8 +5260,8 @@ fn forecasts_read_as_a_line_per_day() {
 #[tokio::test]
 #[ignore = "network"]
 async fn weather_forecasts_live() {
-    use fern::tools::Tool;
-    let tool = fern::tools::web::WeatherTool::new();
+    use phi::tools::Tool;
+    let tool = phi::tools::web::WeatherTool::new();
     for args in [
         serde_json::json!({"location": "boston", "day": "tomorrow at 4pm"}),
         serde_json::json!({"location": "boston"}),
@@ -5277,8 +5279,8 @@ async fn weather_forecasts_live() {
 #[test]
 fn follow_ups_merge_new_details_into_the_last_call() {
     let mut needle = Needle::without_engine();
-    needle.register_tool(fern::tools::web::WeatherTool::new());
-    needle.register_tool(fern::VolumeTool::new());
+    needle.register_tool(phi::tools::web::WeatherTool::new());
+    needle.register_tool(phi::VolumeTool::new());
     let weather = ToolCall {
         name: "weather".into(),
         arguments: json!({ "location": "" }),
@@ -5315,7 +5317,7 @@ fn follow_ups_merge_new_details_into_the_last_call() {
 
 #[test]
 fn plain_questions_about_a_memory_find_it() {
-    use fern::context::facts::asked_memory;
+    use phi::context::facts::asked_memory;
     let keys: Vec<String> = [
         "name",
         "home city",
@@ -5355,7 +5357,7 @@ fn plain_questions_about_a_memory_find_it() {
 
 #[test]
 fn a_move_needs_more_evidence_than_a_first_home_city() {
-    use fern::context::facts::{HINT_THRESHOLD, Hints, MOVE_THRESHOLD, STRONG_HINT};
+    use phi::context::facts::{HINT_THRESHOLD, Hints, MOVE_THRESHOLD, STRONG_HINT};
     let mut hints = Hints::default();
     // "here in austin" twice: enough for a first guess, not for a move.
     assert_eq!(
@@ -5378,8 +5380,8 @@ fn a_move_needs_more_evidence_than_a_first_home_city() {
 #[tokio::test]
 #[ignore = "network"]
 async fn local_news_live() {
-    use fern::tools::Tool;
-    let tool = fern::tools::reading::NewsTool::new(Vec::new());
+    use phi::tools::Tool;
+    let tool = phi::tools::reading::NewsTool::new(Vec::new());
     let out = tool.execute(serde_json::json!({"place": "boston"})).await;
     println!(
         "{:?}",
@@ -5391,7 +5393,7 @@ async fn local_news_live() {
 
 #[test]
 fn research_claims_are_checked_against_their_sources() {
-    use fern::tools::reading::{refine_query, unsupported_claims};
+    use phi::tools::reading::{refine_query, unsupported_claims};
     let sources = "sources:\n[1] A (https://a.example)\n[2] B (https://b.example)\n\npassages:\n[1] Standing desks reduced lower back pain in a 2018 trial of 120 office workers.\n[2] Experts recommend alternating between sitting and standing every 30 minutes.";
     // Backed up: nothing flagged.
     assert!(unsupported_claims("A 2018 trial found standing desks reduced back pain [1]. Alternate sitting and standing every 30 minutes [2].", sources).is_empty());
@@ -5415,8 +5417,8 @@ fn research_claims_are_checked_against_their_sources() {
 #[tokio::test]
 #[ignore = "network"]
 async fn research_live() {
-    use fern::tools::Tool;
-    let tool = fern::tools::reading::ResearchTool::new(fern::WebSearchTool::new());
+    use phi::tools::Tool;
+    let tool = phi::tools::reading::ResearchTool::new(phi::WebSearchTool::new());
     let out = tool
         .execute(serde_json::json!({"question": "are standing desks good for back pain"}))
         .await;
@@ -5428,8 +5430,8 @@ async fn research_live() {
 
 #[tokio::test]
 async fn this_means_the_selection_or_the_document_on_screen() {
-    use fern::context::screen::{ScreenItem, ScreenSource};
-    let dir = std::env::temp_dir().join(format!("fern-doc-{}", std::process::id()));
+    use phi::context::screen::{ScreenItem, ScreenSource};
+    let dir = std::env::temp_dir().join(format!("phi-doc-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let doc = dir.join("notes.md");
     std::fs::write(
@@ -5455,8 +5457,8 @@ async fn this_means_the_selection_or_the_document_on_screen() {
         }
     }
     let mut needle = Needle::without_engine().with_screen(Arc::new(Editor(doc.clone())));
-    needle.register_tool(fern::tools::ReadPageTool::new());
-    needle.register_tool(fern::WebSearchTool::new());
+    needle.register_tool(phi::tools::ReadPageTool::new());
+    needle.register_tool(phi::WebSearchTool::new());
     // "search this": the selected words.
     let search = needle
         .with_screen_references(ToolCall {
@@ -5492,7 +5494,7 @@ async fn this_means_the_selection_or_the_document_on_screen() {
 
 #[test]
 fn a_misspelled_name_is_retried_as_the_closest_listed_one() {
-    use fern::tools::needle::closest_listed_value;
+    use phi::tools::needle::closest_listed_value;
     let call = ToolCall {
         name: "calendar".into(),
         arguments: json!({ "action": "create", "title": "gym", "start": "6pm", "calendar": "wrok" }),
@@ -5514,8 +5516,8 @@ fn a_misspelled_name_is_retried_as_the_closest_listed_one() {
 
 #[tokio::test]
 async fn no_i_meant_teaches_the_right_tool() {
-    use fern::tools::learned::{Learned, LearnedExample};
-    let path = std::env::temp_dir().join(format!("fern-learned-fix-{}.json", std::process::id()));
+    use phi::tools::learned::{Learned, LearnedExample};
+    let path = std::env::temp_dir().join(format!("phi-learned-fix-{}.json", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let backend = Arc::new(MockBackend::new("ok"));
     let mut model = Model::with_components(
@@ -5574,16 +5576,16 @@ async fn no_i_meant_teaches_the_right_tool() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Caramel-2 installed; plays audio"]
 async fn caramel_voice_speaks_a_reply() {
-    let dir = fern::voice::caramel::default_dir();
-    assert_eq!(fern::voice::caramel::missing(&dir), None);
-    let quality = std::env::var("FERN_CARAMEL_QUALITY").unwrap_or_else(|_| "best".to_owned());
-    let tts = fern::TtsEngine::new(None).with_caramel(dir, "caramel-2-female", &quality);
+    let dir = phi::voice::caramel::default_dir();
+    assert_eq!(phi::voice::caramel::missing(&dir), None);
+    let quality = std::env::var("PHI_CARAMEL_QUALITY").unwrap_or_else(|_| "best".to_owned());
+    let tts = phi::TtsEngine::new(None).with_caramel(dir, "caramel-2-female", &quality);
     let started = std::time::Instant::now();
     tts.prepare();
     // Loads and warms up in the background; replies before then wait for it.
     // Progress while it loads, for the status bar.
     let mut stages = Vec::new();
-    while let Some(fern::voice::VoiceState::Loading(what, _)) = tts.caramel_state() {
+    while let Some(phi::voice::VoiceState::Loading(what, _)) = tts.caramel_state() {
         if stages.last() != Some(&what) {
             stages.push(what);
         }

@@ -5,9 +5,9 @@
 //! ```bash
 //! cargo test --release --test routing_audit -- --ignored --nocapture
 //! ```
-#![cfg(fern_macos)]
+#![cfg(phi_macos)]
 
-use fern::{FastRoute, try_fast_route};
+use phi::{FastRoute, try_fast_route};
 
 const CASES: &[(&str, &str)] = &[
     // time/date (instant)
@@ -123,11 +123,11 @@ const CASES: &[(&str, &str)] = &[
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Needle weights; run with --ignored"]
 async fn audit() {
-    let config = fern::FernConfig::load().unwrap();
-    let memory = fern::MemoryStore::load(std::env::temp_dir().join("fern_audit_mem.json")).unwrap();
-    let (tools, _) = fern::build_tools(&config, &memory, ".".into());
+    let config = phi::PhiConfig::load().unwrap();
+    let memory = phi::MemoryStore::load(std::env::temp_dir().join("phi_audit_mem.json")).unwrap();
+    let (tools, _) = phi::build_tools(&config, &memory, ".".into());
     let mut needle =
-        fern::Needle::load_with_config(&config.weights_path, config.to_needle_config()).unwrap();
+        phi::Needle::load_with_config(&config.weights_path, config.to_needle_config()).unwrap();
     for t in tools {
         needle.register_tool_arc(t);
     }

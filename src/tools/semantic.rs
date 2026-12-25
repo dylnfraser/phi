@@ -156,7 +156,7 @@ pub fn load_embedder(dir: impl AsRef<Path>) -> Result<Arc<dyn Embed>, String> {
     }
 }
 
-/// The embedder Fern loaded, for anything else that compares meanings
+/// The embedder Phi loaded, for anything else that compares meanings
 /// (passages of a page against a question). Set by `Needle::with_embedder`.
 static SHARED: std::sync::OnceLock<Arc<dyn Embed>> = std::sync::OnceLock::new();
 
@@ -165,7 +165,7 @@ pub fn share(embedder: &Arc<dyn Embed>) {
     let _ = SHARED.set(Arc::clone(embedder));
 }
 
-/// The embedder Fern loaded, if any.
+/// The embedder Phi loaded, if any.
 pub fn shared() -> Option<Arc<dyn Embed>> {
     SHARED.get().cloned()
 }

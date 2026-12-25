@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::{
     BoxFuture,
     context::Ambient,
-    error::FernError,
+    error::PhiError,
     tools::{
         Tool, ToolOutput, ToolSchema, Undo, UndoSlot, productivity::parse_datetime_input,
         semantic::Embed,
@@ -48,7 +48,7 @@ pub struct MemoryEntry {
     pub expires_at: Option<i64>,
     #[serde(default)]
     pub access_count: u32,
-    /// For memories Fern saved without being asked: what the user said.
+    /// For memories Phi saved without being asked: what the user said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub learned_from: Option<String>,
 }
@@ -87,7 +87,7 @@ enum RawMemoryValue {
 }
 
 /// Persistent, thread-safe, tiered ambient memory store backed by atomic JSON
-/// persistence (default `~/.config/fern/memory.json`).
+/// persistence (default `~/.config/phi/memory.json`).
 ///
 /// - `Core` memories stay pinned in the static leading system prompt (KV-cache friendly).
 /// - `Normal` and `Ephemeral` memories are retrieved on-demand via zero-LLM
@@ -101,7 +101,7 @@ pub struct MemoryStore {
 impl MemoryStore {
     /// Loads persisted memories from `path` (supporting both legacy flat JSON and
     /// rich `MemoryEntry` JSON) and automatically prunes any expired entries.
-    pub fn load(path: impl AsRef<Path>) -> Result<Self, FernError> {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, PhiError> {
         let path = path.as_ref().to_path_buf();
         let now = now_unix();
         let mut pruned = false;
@@ -144,7 +144,7 @@ impl MemoryStore {
 
     /// Saves or updates a fact using `MemoryTier::Normal` (or preserving its existing
     /// tier if already present) and persists to disk.
-    pub fn set(&self, alias: impl Into<String>, value: impl Into<String>) -> Result<(), FernError> {
+    pub fn set(&self, alias: impl Into<String>, value: impl Into<String>) -> Result<(), PhiError> {
         let key = alias.into();
         let existing_tier = self
             .entries
@@ -163,7 +163,7 @@ impl MemoryStore {
         value: impl Into<String>,
         tier: MemoryTier,
         expires_at: Option<i64>,
-    ) -> Result<(), FernError> {
+    ) -> Result<(), PhiError> {
         let key = alias.into();
         let val = value.into();
         let now = now_unix();
@@ -183,7 +183,7 @@ impl MemoryStore {
     }
 
     /// Deletes a fact by alias and persists to disk.
-    pub fn remove(&self, alias: &str) -> Result<Option<String>, FernError> {
+    pub fn remove(&self, alias: &str) -> Result<Option<String>, PhiError> {
         let removed = {
             let mut guard = self.entries.write().unwrap_or_else(|p| p.into_inner());
             guard.remove(alias).map(|e| e.value)
@@ -226,7 +226,7 @@ impl MemoryStore {
     }
 
     /// Notes that `key` was saved without being asked, from `message`.
-    pub fn mark_learned(&self, key: &str, message: &str) -> Result<(), FernError> {
+    pub fn mark_learned(&self, key: &str, message: &str) -> Result<(), PhiError> {
         {
             let mut guard = self.entries.write().unwrap_or_else(|p| p.into_inner());
             match guard.get_mut(key) {
@@ -237,7 +237,7 @@ impl MemoryStore {
         self.save()
     }
 
-    /// Memories Fern saved without being asked, with what the user said.
+    /// Memories Phi saved without being asked, with what the user said.
     pub fn learned(&self) -> Vec<(String, MemoryEntry)> {
         self.entries_snapshot()
             .into_iter()
@@ -258,7 +258,7 @@ impl MemoryStore {
     }
 
     /// Removes all expired entries and persists if any were removed.
-    pub fn prune_expired(&self) -> Result<usize, FernError> {
+    pub fn prune_expired(&self) -> Result<usize, PhiError> {
         let now = now_unix();
         let removed = {
             let mut guard = self.entries.write().unwrap_or_else(|p| p.into_inner());
@@ -285,7 +285,7 @@ impl MemoryStore {
     }
 
     /// Deletes all expired entries AND all stale non-`Core` entries older than `stale_after_days`.
-    pub fn prune_stale(&self, stale_after_days: i64) -> Result<usize, FernError> {
+    pub fn prune_stale(&self, stale_after_days: i64) -> Result<usize, PhiError> {
         let now = now_unix();
         let removed = {
             let mut guard = self.entries.write().unwrap_or_else(|p| p.into_inner());
@@ -371,7 +371,7 @@ impl MemoryStore {
     }
 
     /// Atomically writes all entries to disk.
-    pub fn save(&self) -> Result<(), FernError> {
+    pub fn save(&self) -> Result<(), PhiError> {
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -587,7 +587,7 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-/// Built-in tool that lets Fern dynamically save, list, delete, or prune
+/// Built-in tool that lets Phi dynamically save, list, delete, or prune
 /// A memory's name as saved: "my name" and "user's name" are "name".
 pub fn canonical_key(key: &str) -> String {
     let k = key.trim();

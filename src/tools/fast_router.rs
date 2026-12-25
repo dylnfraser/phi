@@ -84,15 +84,15 @@ fn split_compound_clauses(query: &str) -> Option<Vec<&str>> {
 }
 
 /// Strips politeness and wake words that don't change the command:
-/// "hey fern, can you skip this song please" -> "skip this song".
+/// "hey phi, can you skip this song please" -> "skip this song".
 pub fn strip_politeness(query: &str) -> &str {
     const LEADING: [&str; 14] = [
-        "hey fern, ",
-        "hey fern ",
-        "ok fern, ",
-        "ok fern ",
-        "fern, ",
-        "fern ",
+        "hey phi, ",
+        "hey phi ",
+        "ok phi, ",
+        "ok phi ",
+        "phi, ",
+        "phi ",
         "can you please ",
         "could you please ",
         "can you ",

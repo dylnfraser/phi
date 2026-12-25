@@ -1,7 +1,7 @@
 //! The Caramel-2 voice (optional, `tts_engine = "caramel"`): a natural
 //! sounding local voice from <https://github.com/naklecha/caramel-2>, run by a
-//! small Python helper that keeps the model loaded and plays sentences as Fern
-//! writes them. Fern speaks with the system voice while the helper loads, and
+//! small Python helper that keeps the model loaded and plays sentences as Phi
+//! writes them. Phi speaks with the system voice while the helper loads, and
 //! whenever it isn't installed or fails.
 
 use std::{
@@ -22,7 +22,7 @@ use tokio::{
 
 /// The helper, written next to the install when the voice starts.
 const HELPER: &str = include_str!("caramel_voice.py");
-const HELPER_NAME: &str = "fern_caramel_voice.py";
+const HELPER_NAME: &str = "phi_caramel_voice.py";
 
 /// The voices Caramel-2 has.
 pub const VOICES: &[&str] = &["caramel-2-female", "caramel-2-male"];
@@ -31,16 +31,16 @@ pub const VOICES: &[&str] = &["caramel-2-female", "caramel-2-male"];
 /// `high` (16), `best` (16, plus mastering as the audio is made). Higher sounds smoother and less strained, but takes longer.
 pub const QUALITIES: &[&str] = &["fast", "balanced", "high", "best"];
 
-/// Where Caramel-2 is installed by default: `~/.local/share/fern/caramel-2`.
+/// Where Caramel-2 is installed by default: `~/.local/share/phi/caramel-2`.
 pub fn default_dir() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default()
-        .join(".local/share/fern/caramel-2")
+        .join(".local/share/phi/caramel-2")
 }
 
 /// What's missing for the Caramel voice in `dir`, if anything (for
-/// `fern --doctor` and to decide whether to start it).
+/// `phi --doctor` and to decide whether to start it).
 pub fn missing(dir: &Path) -> Option<String> {
     if !cfg!(target_os = "macos") {
         return Some("Caramel-2 runs on Apple Silicon Macs only".to_owned());
@@ -124,8 +124,8 @@ impl CaramelVoice {
             })
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            // FERN_CARAMEL_DEBUG=1: the helper's timings, on Fern's stderr.
-            .stderr(if std::env::var_os("FERN_CARAMEL_DEBUG").is_some() {
+            // PHI_CARAMEL_DEBUG=1: the helper's timings, on Phi's stderr.
+            .stderr(if std::env::var_os("PHI_CARAMEL_DEBUG").is_some() {
                 Stdio::inherit()
             } else {
                 Stdio::null()

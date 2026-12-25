@@ -20,7 +20,7 @@ fn build_web_client() -> Client {
         // Keep warmed connections around between questions.
         .pool_idle_timeout(Duration::from_secs(300))
         .tcp_keepalive(Duration::from_secs(60))
-        .user_agent("fern-assistant/0.1")
+        .user_agent("phi-assistant/0.1")
         .build()
         .unwrap_or_else(|_| Client::new())
 }

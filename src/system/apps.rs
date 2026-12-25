@@ -612,7 +612,7 @@ Exec=/usr/share/code/code --new-window %F
     const SNAPSHOT: &str = "X\tC:\\Users\\u\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe\tVisual Studio Code\r
 P\tsvchost\t\t\r
 P\tmsedge\tChrome download page - Microsoft Edge\tMicrosoft Edge\r
-P\tCode\tmain.rs - fern - Visual Studio Code\tVisual Studio Code\r
+P\tCode\tmain.rs - phi - Visual Studio Code\tVisual Studio Code\r
 ";
 
     #[test]

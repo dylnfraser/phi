@@ -1,5 +1,5 @@
 //! Named, composable groups of tools. Pick them with `toolsets = [...]` in
-//! `fern.toml` (or `FERN_TOOLSETS`), and drop single tools with `disabled_tools`.
+//! `phi.toml` (or `PHI_TOOLSETS`), and drop single tools with `disabled_tools`.
 //!
 //! | toolset  | tools                                                                       | platforms |
 //! |----------|-----------------------------------------------------------------------------|-----------|
@@ -20,10 +20,10 @@ use std::{
 };
 
 use crate::{
-    AppLauncherTool, CalDavCalendarTool, CalDavRemindersTool, CalculatorTool, FernConfig,
-    FileSearchTool, GitStatusTool, MediaControlTool, MemoryStore, MemoryTool, ScreenOcrTool,
-    ShellTool, SystemStateTool, TimerTool, Tool, VolumeTool, WeatherTool, WebSearchTool,
-    WikipediaTool, system::default_backend,
+    AppLauncherTool, CalDavCalendarTool, CalDavRemindersTool, CalculatorTool, FileSearchTool,
+    GitStatusTool, MediaControlTool, MemoryStore, MemoryTool, PhiConfig, ScreenOcrTool, ShellTool,
+    SystemStateTool, TimerTool, Tool, VolumeTool, WeatherTool, WebSearchTool, WikipediaTool,
+    system::default_backend,
 };
 
 /// A named group of related tools.
@@ -82,7 +82,7 @@ impl Toolset {
 
     /// Whether this toolset was compiled in for the current platform.
     pub const fn available(self) -> bool {
-        cfg!(fern_macos) || !matches!(self, Self::Apple)
+        cfg!(phi_macos) || !matches!(self, Self::Apple)
     }
 
     /// Names of every toolset compiled in for this platform.
@@ -100,7 +100,7 @@ impl Toolset {
 /// Unknown or unavailable toolset names are returned in the second element so
 /// the caller can warn about them.
 pub fn build_tools(
-    config: &FernConfig,
+    config: &PhiConfig,
     memory: &MemoryStore,
     workdir: PathBuf,
 ) -> (Vec<Arc<dyn Tool>>, Vec<String>) {
@@ -132,7 +132,7 @@ pub fn build_tools(
 
 fn toolset_tools(
     set: Toolset,
-    config: &FernConfig,
+    config: &PhiConfig,
     memory: &MemoryStore,
     workdir: &Path,
 ) -> Vec<Arc<dyn Tool>> {
@@ -194,8 +194,8 @@ fn toolset_tools(
     }
 }
 
-#[cfg(fern_macos)]
-fn apple_tools(config: &FernConfig) -> Vec<Arc<dyn Tool>> {
+#[cfg(phi_macos)]
+fn apple_tools(config: &PhiConfig) -> Vec<Arc<dyn Tool>> {
     use crate::apple::{CalendarTool, NotesTool, RemindersTool, ShortcutsTool};
     vec![
         Arc::new(ShortcutsTool::new()),
@@ -205,7 +205,7 @@ fn apple_tools(config: &FernConfig) -> Vec<Arc<dyn Tool>> {
     ]
 }
 
-#[cfg(not(fern_macos))]
-fn apple_tools(_: &FernConfig) -> Vec<Arc<dyn Tool>> {
+#[cfg(not(phi_macos))]
+fn apple_tools(_: &PhiConfig) -> Vec<Arc<dyn Tool>> {
     Vec::new()
 }

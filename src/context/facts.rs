@@ -1,10 +1,10 @@
 //! Noticing lasting facts the user states in passing ("i live in denver",
-//! "my sister's name is maya"), so Fern can offer to remember them without
+//! "my sister's name is maya"), so Phi can offer to remember them without
 //! being asked. Deliberately narrow: a wrong memory is worse than a missed
 //! one, so only clear first-person statements about a known kind of personal
 //! fact count, and passwords, money, and health details never do.
 
-/// What Fern does with facts the user states in passing.
+/// What Phi does with facts the user states in passing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Autosave {
     /// Offer to remember them ("want me to remember ...?").
@@ -44,7 +44,7 @@ pub struct Fact {
 }
 
 impl Fact {
-    /// The fact as Fern would say it back: "your home city is denver".
+    /// The fact as Phi would say it back: "your home city is denver".
     pub fn sentence(&self) -> String {
         format!("your {} is {}", self.key, self.value)
     }
@@ -287,7 +287,7 @@ pub fn requested_fact(text: &str) -> Option<Fact> {
     stated_fact(t)
 }
 
-/// A correction of `said`, a value Fern just said back: "alex" (or "no,
+/// A correction of `said`, a value Phi just said back: "alex" (or "no,
 /// it's alex") after "your name is alxe". Only a close respelling counts,
 /// so an unrelated short reply isn't taken as one.
 pub fn corrected_value(text: &str, said: &str) -> Option<String> {
@@ -537,7 +537,7 @@ struct Evidence {
     days: Vec<String>,
 }
 
-/// Evidence needed before Fern asks about a candidate.
+/// Evidence needed before Phi asks about a candidate.
 pub const HINT_THRESHOLD: u32 = 4;
 /// A clear hint ("here in denver") and a weak one (a weather lookup).
 pub const STRONG_HINT: u32 = 3;

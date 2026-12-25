@@ -1,14 +1,14 @@
-"""Fern's helper for the Caramel-2 voice (https://github.com/naklecha/caramel-2).
+"""Phi's helper for the Caramel-2 voice (https://github.com/naklecha/caramel-2).
 
-Fern writes this file next to a Caramel-2 install and runs it with that
-install's Python. It keeps the model loaded, speaks sentences as Fern sends
+Phi writes this file next to a Caramel-2 install and runs it with that
+install's Python. It keeps the model loaded, speaks sentences as Phi sends
 them, and plays each one as soon as enough of it is ready to play without a
 gap, while the next sentence is generated.
 
 Protocol (one JSON object per line):
   stdin:  {"say": "text", "id": 3}   queue a sentence
           {"stop": true}             drop everything queued and stop playing
-  stdout: loading                    the model is loading (progress, for Fern to show)
+  stdout: loading                    the model is loading (progress, for Phi to show)
           warming                    the model is loaded and warming up
           ready                      the model is loaded and warmed up
           done 3                     sentence 3 finished playing (or was dropped)
@@ -226,7 +226,7 @@ def main() -> None:
     speed = max(0.3, made / max(time.perf_counter() - started, 1e-3))
 
     out_lock = threading.Lock()
-    debug = bool(__import__("os").environ.get("FERN_CARAMEL_DEBUG"))
+    debug = bool(__import__("os").environ.get("PHI_CARAMEL_DEBUG"))
     t_start = time.perf_counter()
 
     def log(msg: str) -> None:

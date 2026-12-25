@@ -1,7 +1,7 @@
 //! macOS-only tests (compiled with the `macos` feature on macOS).
-#![cfg(fern_macos)]
+#![cfg(phi_macos)]
 
-use fern::{
+use phi::{
     CalendarTool, RemindersTool, Tool, apple::applescript_date_block,
     context::system::parse_pmset_battery, tools::productivity::parse_datetime_input,
 };

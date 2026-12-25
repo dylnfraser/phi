@@ -93,7 +93,7 @@ impl VolumeTool {
     }
 
     /// Reads the volume back and reports what it really is now. Fails when it
-    /// isn't what was asked for, so Fern never reports a change that didn't happen.
+    /// isn't what was asked for, so Phi never reports a change that didn't happen.
     async fn confirm(&self, wanted: u8, verb: &str) -> Result<String, String> {
         let Ok(actual) = self.backend.get_volume().await else {
             return Ok(format!("volume {verb} {wanted}%"));
@@ -623,7 +623,7 @@ impl Tool for ScreenOcrTool {
 
     fn execute(&self, _args: Value) -> BoxFuture<'_, Result<ToolOutput, String>> {
         Box::pin(async move {
-            let path = env::temp_dir().join(format!("fern_ocr_{}.png", std::process::id()));
+            let path = env::temp_dir().join(format!("phi_ocr_{}.png", std::process::id()));
             self.backend.capture_screen(path.clone()).await?;
             let result = ocr::recognize(path.clone(), self.ocr).await;
             let _ = std::fs::remove_file(&path);

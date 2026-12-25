@@ -8,7 +8,7 @@
 //! cargo test --release --test memory_bench -- --ignored --nocapture
 //! ```
 
-use fern::{MemoryIndex, MemoryStore, tools::semantic::load_embedder};
+use phi::{MemoryIndex, MemoryStore, tools::semantic::load_embedder};
 
 const MEMORIES: &[(&str, &str)] = &[
     ("wifi password", "hunter2"),
@@ -68,7 +68,7 @@ const QUESTIONS: &[(&str, Option<&str>)] = &[
 
 fn store(name: &str) -> MemoryStore {
     let path = std::env::temp_dir().join(format!(
-        "fern-memory-bench-{name}-{}.json",
+        "phi-memory-bench-{name}-{}.json",
         std::process::id()
     ));
     let _ = std::fs::remove_file(&path);
@@ -138,7 +138,7 @@ fn recall() {
         .unwrap();
     println!(
         "threshold picked on the even half: {best:.2} (default {:.2})",
-        fern::context::memory::RECALL_MIN_SIMILARITY
+        phi::context::memory::RECALL_MIN_SIMILARITY
     );
     for (name, rows) in [
         ("even (tuning)", half(false)),
@@ -152,14 +152,14 @@ fn recall() {
         );
         let (f, t5, fh) = score(
             &rows,
-            &by_meaning(fern::context::memory::RECALL_MIN_SIMILARITY),
+            &by_meaning(phi::context::memory::RECALL_MIN_SIMILARITY),
         );
         println!(
             "{name}: meaning   right first {f}/{answerable}, in top 5 {t5}/{answerable}, unrelated pulled something {fh}/{unrelated}"
         );
-        // What Fern uses: matches by meaning first, then keyword matches.
+        // What Phi uses: matches by meaning first, then keyword matches.
         let both = |q: &str| -> Vec<String> {
-            let mut got = by_meaning(fern::context::memory::RECALL_MIN_SIMILARITY)(q);
+            let mut got = by_meaning(phi::context::memory::RECALL_MIN_SIMILARITY)(q);
             for k in keywords(q) {
                 if !got.contains(&k) {
                     got.push(k);
@@ -174,7 +174,7 @@ fn recall() {
         );
     }
     for (q, want) in QUESTIONS {
-        let got = by_meaning(fern::context::memory::RECALL_MIN_SIMILARITY)(q);
+        let got = by_meaning(phi::context::memory::RECALL_MIN_SIMILARITY)(q);
         let ok = match want {
             Some(k) => got.first().map(String::as_str) == Some(*k),
             None => got.is_empty(),

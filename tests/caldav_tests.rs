@@ -1,7 +1,7 @@
 //! CalDAV parsing, building, and tool validation tests (no network).
 
 use chrono::{Local, NaiveDate, TimeZone, Timelike, Utc};
-use fern::{
+use phi::{
     Tool,
     tools::caldav::{
         CalDavCalendarTool, CalDavConfig, CalDavRemindersTool, Collection, build_vevent,
@@ -283,7 +283,7 @@ async fn tools_validate_arguments_and_missing_urls() {
             .execute(json!({ "action": "today" }))
             .await
             .unwrap_err(),
-        "set caldav_calendar_url or caldav_server in fern.toml"
+        "set caldav_calendar_url or caldav_server in phi.toml"
     );
     for action in ["delete", "move", "rename"] {
         assert_eq!(
@@ -315,7 +315,7 @@ async fn tools_validate_arguments_and_missing_urls() {
             .execute(json!({ "action": "move", "title": "Standup", "shift_minutes": -30 }))
             .await
             .unwrap_err(),
-        "set caldav_calendar_url or caldav_server in fern.toml"
+        "set caldav_calendar_url or caldav_server in phi.toml"
     );
     assert_eq!(
         calendar
@@ -329,7 +329,7 @@ async fn tools_validate_arguments_and_missing_urls() {
             .execute(json!({ "action": "rename", "start": "today at 3pm", "new_title": "Sync" }))
             .await
             .unwrap_err(),
-        "set caldav_calendar_url or caldav_server in fern.toml"
+        "set caldav_calendar_url or caldav_server in phi.toml"
     );
     assert_eq!(
         calendar
@@ -343,7 +343,7 @@ async fn tools_validate_arguments_and_missing_urls() {
             .execute(json!({ "action": "check", "id": "a1" }))
             .await
             .unwrap_err(),
-        "set caldav_calendar_url or caldav_server in fern.toml"
+        "set caldav_calendar_url or caldav_server in phi.toml"
     );
     assert!(
         calendar
@@ -373,14 +373,14 @@ async fn tools_validate_arguments_and_missing_urls() {
             .execute(json!({ "action": "list" }))
             .await
             .unwrap_err(),
-        "set caldav_tasks_url or caldav_server in fern.toml"
+        "set caldav_tasks_url or caldav_server in phi.toml"
     );
     assert_eq!(
         reminders
             .execute(json!({ "action": "create", "title": "Pay rent" }))
             .await
             .unwrap_err(),
-        "set caldav_tasks_url or caldav_server in fern.toml"
+        "set caldav_tasks_url or caldav_server in phi.toml"
     );
 
     // Same ids and actions as the Apple tools.
@@ -436,9 +436,9 @@ fn local(y: i32, m: u32, d: u32, h: u32, min: u32) -> chrono::NaiveDateTime {
 }
 
 fn event<'a>(
-    events: &'a [fern::tools::caldav::IcalComponent],
+    events: &'a [phi::tools::caldav::IcalComponent],
     uid: &str,
-) -> &'a fern::tools::caldav::IcalComponent {
+) -> &'a phi::tools::caldav::IcalComponent {
     events
         .iter()
         .find(|e| e.text("UID").as_deref() == Some(uid))
@@ -558,7 +558,7 @@ BEGIN:VEVENT\r\nUID:3\r\nDTSTART:20261215T170000\r\nSUMMARY:Team sync\r\nEND:VEV
 BEGIN:VEVENT\r\nUID:4\r\nDTSTART:20261216T090000\r\nSUMMARY:Team sync\r\nEND:VEVENT\r\n\
 END:VCALENDAR\r\n";
     let events = parse_ical_components(ical, "VEVENT");
-    let uids = |m: Vec<&fern::tools::caldav::IcalComponent>| -> Vec<String> {
+    let uids = |m: Vec<&phi::tools::caldav::IcalComponent>| -> Vec<String> {
         m.into_iter().map(|e| e.text("UID").unwrap()).collect()
     };
 
@@ -586,7 +586,7 @@ END:VCALENDAR\r\n";
     let morning = local(2026, 12, 15, 9, 0);
     assert!(match_events(&day, |e| e, "sync", Some(morning)).is_empty());
     assert_eq!(
-        uids(fern::tools::caldav::match_events_in(
+        uids(phi::tools::caldav::match_events_in(
             &day,
             |e| e,
             "sync",

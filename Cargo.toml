@@ -1,5 +1,5 @@
 [package]
-name = "fern"
+name = "phi"
 version = "0.1.0"
 edition = "2024"
 
@@ -35,7 +35,7 @@ libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Apple ecosystem hooks. Each is optional and gated behind a Cargo feature so
-# Fern can be built without them (tools then fall back to AppleScript).
+# Phi can be built without them (tools then fall back to AppleScript).
 eventkit-rs = { version = "0.9", default-features = false, features = ["events", "reminders"], optional = true }
 embed_plist = { version = "1.2", optional = true }
 objc2 = { version = "0.6", optional = true }
